@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=6.12.112
-dl="${LINUX_TARBALL:-$HOME/orca/projects/500L/build/openwrt-port/openwrt/dl/linux-$version.tar.xz}"
+dl="${LINUX_TARBALL:-$PWD/work/downloads/linux-$version.tar.xz}"
 export STAGING_DIR="$PWD/work/sdk/staging_dir"
 export CROSS_COMPILE="${CROSS_COMPILE:-$(echo "$STAGING_DIR"/toolchain-*/bin)/aarch64-openwrt-linux-}"
 export ARCH=arm64

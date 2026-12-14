@@ -29,7 +29,7 @@ if [ ! -d work/sdk/staging_dir ]; then
 fi
 ```
 
-本机默认从 `~/orca/projects/500L/build/openwrt-port/openwrt/dl/` 读取已有的两份上游源码。其他环境可通过 `UBOOT_TARBALL` 指定 `u-boot-2025.10.tar.bz2`，通过 `LINUX_TARBALL` 指定 `linux-6.12.112.tar.xz`，均用绝对路径。脚本会校验 SHA-256。后者仅用于 QEMU。
+将两份上游源码压缩包放在项目的 `work/downloads/` 下。也可通过 `UBOOT_TARBALL` 指定 `u-boot-2025.10.tar.bz2`，通过 `LINUX_TARBALL` 指定 `linux-6.12.112.tar.xz`，均用绝对路径。脚本会校验 SHA-256。后者仅用于 QEMU。
 
 ```bash
 # 使用本次构建输出的目录，替换下面的摘要前缀

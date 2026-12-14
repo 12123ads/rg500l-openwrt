@@ -5,7 +5,7 @@ export STAGING_DIR="$PWD/work/sdk/staging_dir"
 export CROSS_COMPILE="${CROSS_COMPILE:-$(echo "$STAGING_DIR"/toolchain-*/bin)/aarch64-openwrt-linux-}"
 v=2025.10
 file=u-boot-$v.tar.bz2
-archive="${UBOOT_TARBALL:-$HOME/orca/projects/500L/build/openwrt-port/openwrt/dl/$file}"
+archive="${UBOOT_TARBALL:-$PWD/work/downloads/$file}"
 src="$PWD/work/uboot/u-boot-$v"
 out="$PWD/work/uboot/rg"
 echo "b4f032848e56cc8f213ad59f9132c084dbbb632bc29176d024e58220e0efdf4a  $archive" | sha256sum -c -

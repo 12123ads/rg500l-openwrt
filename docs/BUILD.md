@@ -21,6 +21,8 @@ make
 
 使用 Linux x86_64 普通用户，在区分大小写且不含空格的路径下编译。需要可用的用户命名空间和 bubblewrap。主机依赖包括 GCC/G++、GNU Make、Git、rsync、flex、bison、gawk、ncurses、pkg-config、file、patch、curl、tar、gzip、xz、Python 3.11.4+ 和 cryptography、OpenSSL、dtc、fdtget、fdtput、kmod 的 modprobe、qemu-aarch64、mksquashfs、unsquashfs 和 ubinize。
 
+如果旧版 SDK 的 Python 环境缺少 distutils，可用 `bash scripts/host.sh make compile` 在本地虚拟环境补足依赖。
+
 本机使用 Python 3.14、squashfs-tools 4.7.5 和 mtd-utils 2.3.1。`.tools/usr/bin/` 下三个文件系统工具优先于系统版本，仍需兼容的宿主动态库。`mksquashfs` 必须支持 `-repro-time`。压缩器差异可能引起基准不符。若指定 `SPFT=/工具目录`，还会在隔离的 `/dev` 中检查 SP Flash Tool V6 能否解析 XML。未安装该工具不影响离线编译。
 
 ## 构建过程与源码位置
