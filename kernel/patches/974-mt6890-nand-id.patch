@@ -1,0 +1,12 @@
+--- a/drivers/mtd/nand/raw/nand_ids.c
++++ b/drivers/mtd/nand/raw/nand_ids.c
+@@ -26,6 +26,9 @@
+ 	 * listed by full ID. We list them first so that we can easily identify
+ 	 * the most specific match.
+ 	 */
++	{"JSFDDQ5QHAFGD-405",
++		{ .id = {0xad, 0xa3, 0x81, 0x16, 0x20} },
++		  SZ_4K, SZ_1K, SZ_256K, 0, 5, 256, NAND_ECC_INFO(12, SZ_512) },
+ 	{"TC58NVG0S3E 1G 3.3V 8-bit",
+ 		{ .id = {0x98, 0xd1, 0x90, 0x15, 0x76, 0x14, 0x01, 0x00} },
+ 		  SZ_2K, SZ_128, SZ_128K, 0, 8, 64, NAND_ECC_INFO(1, SZ_512), },

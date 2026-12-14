@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RG500L-EU · 网页救援</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf1f2;color:#142f38;font:16px/1.65 system-ui,sans-serif}main{max-width:660px;margin:6vh auto;padding:20px}
+header,footer,section{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{font:600 14px monospace;letter-spacing:1px;margin-bottom:22px}
+#mode{background:#d5e5e6;color:#215f66;padding:5px 10px;border-radius:6px;font:14px system-ui}
+article{border:1px solid #d6dfe0;background:white;border-radius:18px;overflow:hidden}
+.box{padding:clamp(18px,5vw,36px)}h1{font-size:27px;margin:0}p{margin:.5em 0 1.2em;color:#4e646c}
+section{background:#f0f6f5;border-radius:12px;padding:16px}small{font-size:14px;color:#4b666b}b{display:block}
+input{width:100%;font-size:15px;color:#374f55;padding:18px 0;cursor:pointer}
+button,input::file-selector-button{padding:11px 16px;border-radius:8px;border:0;cursor:pointer;font:600 15px system-ui}
+button{color:white;background:#006962}button:disabled,input:disabled{opacity:.44;cursor:default}
+input::file-selector-button{background:#e6edef;margin-right:12px;color:#203c45}button:focus-visible,input:focus-visible{outline:3px solid #fbac48}
+progress{width:100%;height:9px;accent-color:#008972}#status{display:block;min-height:55px;margin:10px 0;overflow-wrap:anywhere}
+#write{background:#ac401c}aside{background:#fff5e6;color:#85441a;padding:16px 26px;font-size:14px}
+footer{font:13px monospace;color:#50686b;margin-top:18px}
+</style>
+<main>
+<header>RG500L-EU / MT6890 <span id="mode">正在检查分区</span></header>
+<article>
+<div class="box">
+<h1>恢复 OpenWrt</h1>
+<p>选择本机签名的 .rgu 升级包。先上传到内存，核验通过后再确认刷写。</p>
+<section><div><small>写入目标</small><b>A 槽 · 256 MiB</b></div><div><small>保持不变</small><b>B 槽和引导程序</b></div></section>
+<input id="file" type="file" accept=".rgu" aria-label="选择救援包" disabled>
+<progress id="bar" value="0" max="100" aria-label="进度"></progress>
+<output id="status" aria-live="polite">正在连接救援系统…</output>
+<button id="upload" disabled>上传并校验</button>
+<button id="write" hidden>确认刷写 A 槽</button>
+<button id="restart" hidden>重启设备</button>
+</div>
+<aside>刷写会清除 A 槽的设置和文件。请全程保持供电和网线连接。此页面不接受线刷 ZIP 或单独的 IMG。</aside>
+</article>
+<footer><span>U-Boot 2025.10 · RAM recovery</span><span>AB256</span></footer>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id), file=el('file'), bar=el('bar'), upload=el('upload'), write=el('write'), restart=el('restart');
+const say=text=>el('status').textContent=text;
+let target='';
+function post(url,data=null){
+ return new Promise((ok,fail)=>{
+  const x=new XMLHttpRequest();
+  x.open('POST',url);
+  x.setRequestHeader('X-RG500L','1');
+  x.onload=()=>x.status===200?ok(x.responseText):fail(Error(x.responseText));
+  x.onerror=()=>fail(Error('连接中断，请保持供电。重新连接后刷新页面查看状态。'));
+  if(data)x.upload.onprogress=e=>{if(e.lengthComputable){bar.value=e.loaded/e.total*100;if(e.loaded===e.total)say('正在验证升级包签名…')}};
+  x.send(data);
+ });
+}
+function done(){
+ bar.value=100;write.hidden=upload.hidden=file.hidden=true;restart.hidden=false;
+ say('A 槽根文件系统和签名已回读校验通过。请松开恢复键，再重启。');
+}
+async function check(){
+ try{
+  const r=await fetch('/status'),mode=await r.text();
+  if(!r.ok)throw Error(mode);
+  if(mode==='done'){el('mode').textContent='校验通过';done();return}
+  el('mode').textContent=mode==='qemu'?'QEMU · 模拟 NAND':'内存救援模式';
+  file.disabled=false;say('等待选择 .rgu 文件');
+ }catch(e){el('mode').textContent='禁止写入';say(e.message)}
+}
+file.onchange=()=>{
+ target='';write.hidden=true;upload.hidden=false;bar.value=0;
+ const f=file.files[0];upload.disabled=!f||!(/\.rgu$/i.test(f.name)&&f.size<=33558388);
+ say(upload.disabled?'请选择有效的 .rgu 文件':f.name+' · '+(f.size/1048576).toFixed(2)+' MiB');
+};
+upload.onclick=async()=>{
+ file.disabled=upload.disabled=true; say('正在上传到内存…');
+ try{
+  target=await post('/upload',file.files[0]);
+  if(!/^\/write\/[a-f0-9]{32}$/.test(target))throw Error('校验响应异常');
+  say('签名通过，尚未写入。请在两分钟内确认，或重新选择文件。');
+  upload.hidden=true;write.hidden=false;
+ }catch(e){say(e.message);bar.value=0}
+ file.disabled=upload.disabled=false;
+};
+write.onclick=async()=>{
+ if(!confirm('确定清除 A 槽并写入 '+file.files[0].name+'？'))return;
+ file.disabled=write.disabled=true;bar.removeAttribute('value');say('正在写入和回读校验，请勿断电…');
+ try{await post(target);done()}
+ catch(e){say(e.message);bar.value=0;file.disabled=write.disabled=false;write.hidden=true;upload.hidden=false}
+};
+restart.onclick=async()=>{restart.disabled=true;try{say(await post('/reboot'))}catch(e){say(e.message)}};
+check();
+</script>
+</html>

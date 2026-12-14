@@ -1,0 +1,7 @@
+{
+  "boot_unsigned": "140362855c67cd062257826817a2dd3a1da37c245ddb94e9c5eda1236d5f2386",
+  "kernel": "f52c1b27e94bc81ab59d2846bcbe33c2b90f6538d10764a54f45442abd2c225c",
+  "rootfs_ubi": "1f5b68c6dd118c4516343e3daf48ed4bab31bb042ec71f8c8fbb4766a539078e",
+  "rootfs_volume": "c455f6fefafefd18e30aeba63bce67bca1e0c7f5e2ff7a3efd61eaae57c99202",
+  "rootfs_signed": "c9e651baa59d480c70f4740adcbf08413475c8a9e10f4d513d1ea6ce48dcd1bc"
+}

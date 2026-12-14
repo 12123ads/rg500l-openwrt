@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+note() { echo "RG500L-PROBE $*" >/dev/kmsg; }
+[ "$(cat /sys/class/ubi/ubi0/mtd_num)" = 29 ]
+[ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ]
+[ "$(cat /sys/class/ubi/ubi0_0/name)" = rootfs ]
+note "UBI mtd=29 ro=1 volume=rootfs"
+sum=$(sha256sum /dev/ubiblock0_0)
+[ "${sum%% *}" = c455f6fefafefd18e30aeba63bce67bca1e0c7f5e2ff7a3efd61eaae57c99202 ]
+[ "$(cat /sys/class/mtd/mtd29/ecc_failures)" = 0 ]
+mount -t squashfs -o ro,nodev,nosuid /dev/ubiblock0_0 /rom
+[ -x /rom/etc/preinit ] || [ -s /rom/etc/preinit ]
+note "verified /rom release=$(cat /rom/etc/openwrt_version) ECC failures=$(cat /sys/class/mtd/mtd29/ecc_failures)"
+if [ -r /sys/class/udc/11201000.usb/state ]; then
+    note "usb state=$(cat /sys/class/udc/11201000.usb/state) speed=$(cat /sys/class/udc/11201000.usb/current_speed)"
+    ubus call network.interface.usb status >/tmp/usb
+    note "usb0 up=$(jsonfilter -i /tmp/usb -e '@.up')"
+fi

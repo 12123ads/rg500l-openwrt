@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# A-only trial. Mark the boot successful without cloning into the fallback.
+START=99
+
+boot() {
+	[ ! -e /proc/bootprof ] || echo -n "Daemons Done" > /proc/bootprof
+	grep -qw 'bootslot=a' /proc/cmdline || return 1
+	[ "$(cat /sys/class/ubi/ubi0/mtd_num)" = 29 ] || return 1
+	grep -q ' /overlay ubifs rw,' /proc/mounts || return 1
+	include /lib/upgrade
+	FLASH_TYPE=$(get_flash_type)
+	[ "$FLASH_TYPE" = nand ] || return 1
+	case "$(get_bootctrl_string)" in
+		0f0001000e000100) return 0 ;;
+		0f0[0-5]00000e000100)
+			set_bootctrl_string 0 00 1 00 1 01 0 00 0 00 0 00 0 00 0 00
+			[ "$(get_bootctrl_string)" = 0f0001000e000100 ]
+			;;
+		*) return 1 ;;
+	esac
+}

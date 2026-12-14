@@ -1,0 +1,46 @@
+#!/bin/sh /etc/rc.common
+# LK counts attempts upwards. Never mark a trial successful on a timer.
+START=01
+state() {
+    # BusyBox hexdump cannot seek on a pipe. Each mirror is 64 NAND pages apart.
+    hexdump -v -s "$((4096 * $1 + 2048))" -n 16 -e '1/1 "%02x"' /dev/mtd3ro
+}
+pending() {
+    grep -qw 'bootslot=b' /proc/cmdline &&
+    [ "$(cat /sys/class/ubi/ubi0/mtd_num)" = 42 ] || return 1
+    case "$(state 0)" in
+        00414230ffffffff0e0001000f0[0-6]0000) return 0 ;;
+    esac
+    return 1
+}
+rollback() {
+    pending || return 0
+    # Only change priority with a confirmed A and identical control mirrors.
+    local before="$(state 0)" i
+    [ "$(cat /sys/class/mtd/mtd3/name)" = misc ] || return 1
+    for i in 64 128 192; do [ "$(state "$i")" = "$before" ] || return 1; done
+    . /lib/upgrade/platform.sh
+    . /lib/upgrade/bootctrl.sh
+    FLASH_TYPE=nand
+    [ "00414230ffffffff$(get_bootctrl_string)" = "$before" ] || return 1
+    pending || return 0
+    set_bootctrl_string 1 0f 1 00 1 01 1 00 1 0e 1 00 1 00 1 00
+    sync
+    for i in 0 64 128 192; do [ "$(state "$i")" = 00414230ffffffff0f0001000e000000 ] || return 1; done
+    /sbin/reboot
+}
+boot() {
+    pending || return 0
+    (
+        sleep 150
+        if pending; then
+            for svc in adbd_usb ql_netd ql_ril_service netifd; do
+                echo "rg500l-trial $svc pid=$(pidof "$svc")" >/dev/kmsg
+            done
+            echo "rg500l-trial WAN=$(uci -q get network.wan.proto) up=$(ifstatus wan | jsonfilter -e '@.up')" >/dev/kmsg
+        fi
+        sleep 270
+        [ ! -e /tmp/rg500l-testing ] || sleep 1200
+        rollback
+    ) </dev/null >/dev/null 2>&1 &
+}

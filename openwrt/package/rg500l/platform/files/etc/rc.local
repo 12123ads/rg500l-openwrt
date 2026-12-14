@@ -1,0 +1,19 @@
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+
+# update rawdata
+if [ -f /etc/init.d/update_rawdata.sh ];then
+    /etc/init.d/update_rawdata.sh
+fi
+
+# add read & write permissions for non-root user.
+if [ -s /etc/config/system ]; then
+    chmod o-w /etc/config/system
+fi
+
+# remove non-root user executable permission from sysupgrade
+if [ -s /sbin/sysupgrade ]; then
+    chmod o-x /sbin/sysupgrade
+fi
+
+exit 0

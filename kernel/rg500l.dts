@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/include/ "mt6890-rg500l-phy13.dts"
+
+/ {
+    chosen {
+        // LK supplies the active slot, console and ramoops memory range.
+        bootargs = "console=ttyS0,921600n1 loglevel=7 panic=8 clk_ignore_unused pd_ignore_unused fw_devlink=permissive ramoops.ftrace_size=4096 ramoops.record_size=4096 ubi.mtd=28 ubi.block=0,0";
+    };
+};
+
+&{/serial@11002000} {
+    /delete-property/ dmas;
+    /delete-property/ dma-names;
+};
+&{/serial@11003000} { status = "disabled"; };
+&{/serial@11004000} { status = "disabled"; };
+&{/sys_timer@10017000} { status = "disabled"; };
+/ {
+    nand_ecc: ecc@11006000 {
+        compatible = "mediatek,mt6880-ecc";
+        reg = <0 0x11006000 0 0x1000>;
+        interrupts = <0 0xc5 4>;
+        clocks = <0x0f 0x76>;
+    };
+};
+
+&{/nfi@11005000} {
+    reg = <0 0x11005000 0 0x1000>;
+    interrupts = <0 0xc4 4>;
+    nand-ecc-engine = <&nand_ecc>;
+    /delete-property/ pinctrl-0;
+    /delete-property/ pinctrl-names;
+    clocks = <0x0f 0x76>, <0x0f 0x78>;
+    clock-names = "nfi_clk", "pad_clk";
+    assigned-clocks = <0x11 0xc8>;
+    assigned-clock-parents = <0x11 0x1d>;
+    #address-cells = <1>;
+    #size-cells = <0>;
+    nand@0 {
+        reg = <0>;
+        nand-ecc-strength = <12>;
+        nand-ecc-step-size = <512>;
+        /include/ "ab256.dtsi"
+    };
+};
+
+&{/power-controller@10006000} {
+    compatible = "mediatek,mt6890-scpsys", "syscon", "simple-mfd";
+    rg_power: power-controller {
+        compatible = "mediatek,mt6890-power-controller";
+        access-controllers = <0x0f>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        #power-domain-cells = <1>;
+
+        power-domain@c {
+            reg = <12>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            #power-domain-cells = <1>;
+            power-domain@b {
+                reg = <11>;
+                #power-domain-cells = <0>;
+            };
+        };
+    };
+};
+
+&{/usb@11201000} {
+    dr_mode = "peripheral";
+    maximum-speed = "high-speed";
+    phys = <0x64 3>;
+    power-domains = <&rg_power 11>;
+    /delete-property/ usb-role-switch;
+    /delete-property/ mediatek,usb3-drd;
+    /delete-property/ pinctrl-0;
+    /delete-property/ pinctrl-names;
+    /delete-node/ port;
+    /delete-node/ xhci0@11200000;
+};
+&{/usb-phy@11e30000/usb2-phy0@11e30000} {
+    /delete-property/ nvmem-cells;
+    /delete-property/ nvmem-cell-names;
+    /delete-property/ nvmem-cell-masks;
+};
+&{/usb-phy@11e30000/usb3-phy0@11e30700} { status = "disabled"; };
+&{/extcon_usb} {
+    status = "disabled";
+    /delete-node/ port;
+};
+
+&rg_power {
+    power-domain@7 { reg = <7>; #power-domain-cells = <0>; };
+    power-domain@d {
+        reg = <13>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        #power-domain-cells = <1>;
+        power-domain@e { reg = <14>; #power-domain-cells = <0>; };
+    };
+    power-domain@f {
+        reg = <15>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        #power-domain-cells = <1>;
+        power-domain@10 { reg = <16>; #power-domain-cells = <0>; };
+    };
+};
+&{/pinctrl@10005000} { compatible = "mediatek,mt6880-pinctrl", "mediatek,mt68xx-pinctrl"; };
+&{/sgmiiphy@11ED0000} { power-domains = <&rg_power 13>; };
+&{/sgmiisys@10060000} { power-domains = <&rg_power 14>; };
+&{/sgmiiphy@11EE0000} { power-domains = <&rg_power 15>; };
+&{/sgmiisys@10070000} { power-domains = <&rg_power 16>; };
+&{/mddriver} { power-domains = <&rg_power 7>; };
+&{/ethernet@15100000} {
+    power-domains = <&rg_power 16>;
+    interrupt-names = "fe0", "fe1", "fe2";
+    pinctrl-names = "default";
+    pinctrl-0 = <0x73 0x74>;
+    /delete-property/ pinctrl-1;
+    /delete-property/ pinctrl-2;
+    mac@0 { phy-mode = "2500base-x"; };
+    mac@1 { phy-mode = "2500base-x"; };
+};
+&addr1 { phy-mode = "2500base-x"; };
+&addr3 { phy-mode = "2500base-x"; };
+&{/dvfsrc@10012000} { mediatek,vcore-level = <2>; };
+&{/mddriver} {
+    // This CCCI driver consumes CCIF0, CCIF1, WDT (vendor DT puts WDT first).
+    interrupts = <0 194 4>, <0 195 4>, <0 78 1>;
+    mediatek,modem_capability = <2>; // MODEM_CAP_TXBUSY_STOP
+    clocks = <0xf 44>, <0xf 47>, <0xf 36>, <0xf 37>;
+    clock-names = "infra-ccif-ap", "infra-ccif-md", "infra-ccif1-ap", "infra-ccif1-md";
+};

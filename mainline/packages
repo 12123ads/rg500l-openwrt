@@ -1,0 +1,5 @@
+base-files busybox libc libgcc1 apk-mbedtls ca-bundle dnsmasq dropbear fstools fwtool getrandom jsonfilter libgcc logd mtd netifd odhcp6c odhcpd-ipv6only openwrt-keyring procd procd-seccomp uci uclient-fetch urandom-seed urngd usign ubus ubusd ubox ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci libustream-mbedtls rpcd luci-base luci-mod-admin-full luci-theme-bootstrap luci-compat uhttpd uhttpd-mod-ubus
+luci-i18n-base-zh-cn rpcd-mod-rrdns
+rg500l-kernel-modules firewall4 luci-app-firewall luci-i18n-firewall-zh-cn ucode-mod-rtnl ucode-mod-nl80211 ucode-mod-math libusb-1.0-0
+luci-app-package-manager luci-i18n-package-manager-zh-cn ip-full
+openssl-util libopenssl-legacy

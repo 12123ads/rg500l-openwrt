@@ -1,0 +1,5 @@
+#!/bin/sh
+. /lib/functions/uci-defaults.sh
+board_config_update
+ucidef_set_led_default "system" "System" "5g_evb_wifi_mesh" "1"
+board_config_flush

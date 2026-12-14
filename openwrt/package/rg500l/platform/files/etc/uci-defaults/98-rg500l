@@ -1,0 +1,12 @@
+#!/bin/sh
+uci set system.@system[0].hostname='RG500L'
+uci set system.@system[0].ql_wan_lan_auto_adapt='0'
+uci commit system
+(
+    umask 077
+    cd /etc/nginx || exit 1
+    openssl req -config /etc/ssl/openssl.cnf -x509 -nodes -newkey rsa:2048 -days 3650 -sha256 -subj /CN=RG500L \
+        -keyout nginx.key -out nginx.cer || exit 1
+    chmod 600 nginx.key
+) || exit 1
+exit 0

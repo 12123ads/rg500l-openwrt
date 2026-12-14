@@ -1,0 +1,23 @@
+config interface 'loopback'
+    option device 'lo'
+    option proto 'static'
+    option ipaddr '127.0.0.1'
+    option netmask '255.0.0.0'
+
+config interface 'usb'
+    option device 'usb0'
+    option proto 'static'
+    option ipaddr '192.168.77.1'
+    option netmask '255.255.255.0'
+
+config interface 'port0'
+    option device 'eth0'
+    option proto 'static'
+    option ipaddr '192.168.76.1'
+    option netmask '255.255.255.0'
+
+config interface 'port1'
+    option device 'eth1'
+    option proto 'static'
+    option ipaddr '192.168.78.1'
+    option netmask '255.255.255.0'

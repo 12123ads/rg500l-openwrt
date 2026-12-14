@@ -1,0 +1,60 @@
+--- a/target/linux/mediatek/Makefile
++++ b/target/linux/mediatek/Makefile
+@@ -5,7 +5,7 @@
+ ARCH:=arm
+ BOARD:=mediatek
+ BOARDNAME:=MediaTek ARM
+-SUBTARGETS:=mt6990 filogic mt7622 mt7623 mt7629
++SUBTARGETS:=mt6890 mt6990 filogic mt7622 mt7623 mt7629
+ FEATURES:=dt-overlay emmc fpu gpio nand pci pcie rootfs-part separate_ramdisk squashfs usb
+ 
+ KERNEL_PATCHVER:=6.18
+--- a/toolchain/gcc/Config.version
++++ b/toolchain/gcc/Config.version
+@@ -8,6 +8,7 @@
+ 
+ config GCC_VERSION
+ 	string
++	default "12.3.0" if TARGET_mediatek_mt6890
+ 	default EXTERNAL_GCC_VERSION	if EXTERNAL_TOOLCHAIN && !NATIVE_TOOLCHAIN
+ 	default "13.4.0"	if GCC_VERSION_13
+ 	default "15.3.0"	if GCC_VERSION_15
+--- a/include/download.mk
++++ b/include/download.mk
+@@ -10,7 +10,7 @@
+ 
+ ifdef PKG_SOURCE_VERSION
+   ifndef PKG_VERSION
+-    PKG_VERSION := $(if $(PKG_SOURCE_DATE),$(subst -,.,$(PKG_SOURCE_DATE)),0)~$(call version_abbrev,$(PKG_SOURCE_VERSION))
++    PKG_VERSION := $(if $(PKG_SOURCE_DATE),$(PKG_SOURCE_DATE)-)$(call version_abbrev,$(PKG_SOURCE_VERSION))
+   endif
+   PKG_SOURCE_SUBDIR ?= $(PKG_NAME)-$(PKG_VERSION)
+   PKG_SOURCE ?= $(PKG_SOURCE_SUBDIR).tar.zst
+--- a/include/package-defaults.mk
++++ b/include/package-defaults.mk
+@@ -23,7 +23,7 @@
+   SOURCE:=$(patsubst $(TOPDIR)/%,%,$(if $(__pkg_source_makefile),$(__pkg_source_makefile),$(CURDIR)))
+   ifneq ($(PKG_VERSION),)
+     ifneq ($(PKG_RELEASE),)
+-      VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)
++      VERSION:=$(PKG_VERSION)-$(PKG_RELEASE)
+     else
+       VERSION:=$(PKG_VERSION)
+     endif
+--- a/include/package.mk
++++ b/include/package.mk
+@@ -62,14 +62,6 @@
+   endif
+ endif
+ 
+-# loongarch64 sets CONFIG_PAGE_SIZE_16KB, all other targets set CONFIG_PAGE_SIZE_4KB only.
+-ifeq ($(ARCH),loongarch64)
+-  TARGET_CFLAGS += -Wl,-z,max-page-size=16384
+-  TARGET_LDFLAGS += -zmax-page-size=16384
+-else
+-  TARGET_CFLAGS += -Wl,-z,max-page-size=4096
+-  TARGET_LDFLAGS += -zmax-page-size=4096
+-endif
+ 
+ include $(INCLUDE_DIR)/hardening.mk
+ include $(INCLUDE_DIR)/prereq.mk

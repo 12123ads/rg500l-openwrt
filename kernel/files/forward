@@ -1,0 +1,47 @@
+#!/bin/sh
+# Keep DHCP clients' existing routes. Use a temporary on-link IPv4 address per
+# test port, translated to an external ICMP target only during this RAM boot.
+set -eu
+dev=$1
+nft() { chroot /modemroot /usr/sbin/nft "$@"; }
+nft -f - <<EOF
+table ip probe4 {
+    chain prerouting {
+        type nat hook prerouting priority -100; policy accept;
+        iifname "eth0" ip daddr 192.168.76.2 ip protocol icmp dnat to 1.1.1.1
+        iifname "usb0" ip daddr 192.168.77.2 ip protocol icmp dnat to 1.1.1.1
+        iifname "eth1" ip daddr 192.168.78.2 ip protocol icmp dnat to 1.1.1.1
+    }
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+        oifname "$dev" ip daddr 1.1.1.1 ct status dnat ip protocol icmp accept
+        iifname "$dev" oifname "eth0" ip saddr 1.1.1.1 ct state established counter accept
+        iifname "$dev" oifname "eth1" ip saddr 1.1.1.1 ct state established counter accept
+        iifname "$dev" oifname "usb0" ip saddr 1.1.1.1 ct state established counter accept
+    }
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "$dev" masquerade
+    }
+}
+EOF
+echo 1 >/proc/sys/net/ipv4/ip_forward
+for pair in eth0:76 usb0:77 eth1:78; do
+    iface=${pair%:*}
+    [ "$(cat /sys/class/net/"$iface"/carrier)" = 1 ] || continue
+    ip -4 addr add "192.168.${pair#*:}.2/32" dev "$iface"
+done
+# /dial keeps private APN and call data mode 0600. Only publish the
+# validated interface name, readable by the unprivileged HTTP server.
+echo "$dev" >/tmp/forward.txt
+chmod 644 /tmp/forward.txt
+mv /tmp/forward.txt /tmp/www/forward.txt
+sleep 12
+nft -n list chain ip probe4 forward | awk '/counter packets/ {
+    for (i=1; i<=NF; i++) {
+        if ($i=="oifname") iface=$(i+1)
+        if ($i=="packets") print iface, $(i+1)
+    }
+}' | while read -r iface count; do
+    echo "RG500L-PROBE forwarded $iface replies=$count" >/dev/kmsg
+done

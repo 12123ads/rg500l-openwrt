@@ -1,0 +1,75 @@
+#!/bin/sh
+#
+# Copyright (c) 2015 The Linux Foundation. All rights reserved.
+# Copyright (c) 2011-2015 OpenWrt.org
+#
+
+. /lib/functions/uci-defaults.sh
+. /lib/functions/system.sh
+
+gem6xxx_setup_interfaces()
+{
+	local board="$1"
+
+	case "$board" in
+	cyber,rg500l-eu-aa)
+		ucidef_set_interface_wan "ccmni2"
+		ucidef_set_interface_lan 'eth0 eth1 rndis0'
+		;;
+	quectel,rg600l_euaa_evb)
+		ucidef_set_interface_wan 'ccmni2'
+		ucidef_set_interface_lan 'eth0 eth1 rndis0'
+		;;
+	stc,d5h)
+		ucidef_set_interface_wan 'eth1'
+		ucidef_add_switch "switch0" \
+			"0:lan" "4:lan" "5@eth0"
+		;;
+	zlt,x28pro)
+		ucidef_set_interface_wan 'eth1'
+		ucidef_add_switch "switch0" \
+			"1:lan" "2:lan" "4:lan" "5@eth0"
+		;;
+	zyxel,nr5103ev2)
+# 		ucidef_set_interface_wan 'eth1'
+		ucidef_add_switch "switch0" \
+			"0:lan" "1:wan" "6@eth0"
+		;;
+	*)
+		;;
+	esac
+}
+
+gem6xxx_setup_macs()
+{
+	local board="$1"
+	local lan_mac=""
+	local wan_mac=""
+	local lan2_mac=""
+
+	case "$board" in
+	cyber,rg500l-eu-aa|\
+	quectel,rg600l_euaa_evb|\
+	stc,d5h|\
+	zlt,x28pro|\
+	zyxel,nr5103ev2)
+		read lan_mac < /mnt/vendor/nvcfg/mac0
+		read wan_mac < /mnt/vendor/nvcfg/mac1
+		read lan2_mac < /mnt/vendor/nvcfg/pcie_mac
+		;;
+	*)
+		;;
+	esac
+
+	[ -n "$lan_mac" ] && ucidef_set_interface_macaddr "lan" $lan_mac
+	[ -n "$wan_mac" ] && ucidef_set_interface_macaddr "wan" $wan_mac
+	[ -n "$lan2_mac" ] && ucidef_set_interface_macaddr "lan" "$lan2_mac"
+}
+
+board_config_update
+board=$(cat /tmp/sysinfo/device_name)
+gem6xxx_setup_interfaces $board
+gem6xxx_setup_macs $board
+board_config_flush
+
+exit 0

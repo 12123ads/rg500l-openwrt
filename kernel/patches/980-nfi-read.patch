@@ -1,0 +1,127 @@
+--- a/drivers/mtd/nand/raw/mtk_nand.c
++++ b/drivers/mtd/nand/raw/mtk_nand.c
+@@ -267,7 +267,7 @@
+ 
+ 	/* wait for the master to finish the last transaction */
+ 	ret = readl_poll_timeout(nfc->regs + NFI_MASTER_STA, val,
+-				 !(val & MASTER_STA_MASK), 50,
++				 !(val & (nfc->caps->mt6880_layout ? GENMASK(1, 0) : MASTER_STA_MASK)), 50,
+ 				 MTK_RESET_TIMEOUT);
+ 	if (ret)
+ 		dev_warn(dev, "master active in reset [0x%x] = 0x%x\n",
+@@ -937,6 +937,56 @@
+ 	return stats.bitflips;
+ }
+ 
++/* MT6880: use the FIFO instead of starting a DMA transaction on the AP bus. */
++static int mt6880_read_pio(struct mtd_info *mtd, struct nand_chip *chip, u8 *buf,
++			  unsigned int start, unsigned int sectors, int len, int raw)
++{
++	struct mtk_nfc *nfc = nand_get_controller_data(chip);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++	u32 cfg = CNFG_OP_CUST | CNFG_READ_EN, val;
++	int i, ret;
++
++	if (!raw) {
++		cfg |= CNFG_AUTO_FMT_EN | CNFG_HW_ECC_EN;
++		nfc->ecc_cfg.mode = ECC_NFI_MODE;
++		nfc->ecc_cfg.sectors = sectors;
++		nfc->ecc_cfg.op = ECC_DECODE;
++		ret = mtk_ecc_enable(nfc->ecc, &nfc->ecc_cfg);
++		if (ret)
++			return ret;
++	}
++	nfi_writel(nfc, cfg, NFI_CNFG);
++	nfi_writel(nfc, (sectors << CON_SEC_SHIFT) | CON_BRD, NFI_CON);
++	nfi_writel(nfc, STAR_EN, NFI_STRDATA);
++	for (i = 0; i < len; i += 4) {
++		ret = readl_poll_timeout_atomic(nfc->regs + NFI_PIO_DIRDY,
++						val, val & PIO_DI_RDY, 0, 20000);
++		if (ret) {
++			dev_err(nfc->dev, "PIO timeout raw=%d i=%d cnt=%x status=%x\n",
++				raw, i, nfi_readl(nfc, NFI_ADDRCNTR), nfi_readl(nfc, NFI_STA));
++			break;
++		}
++		val = nfi_readl(nfc, NFI_DATAR);
++		memcpy(buf + i, &val, sizeof(val));
++	}
++	if (raw)
++		dev_info_once(nfc->dev, "BBT PIO test: %4ph\n", buf);
++	if (!raw) {
++		if (!ret)
++			ret = mtk_ecc_wait_done(nfc->ecc, ECC_DECODE);
++		if (!ret) {
++			ret = mtk_nfc_update_ecc_stats(mtd, buf, start, sectors);
++			mtk_nfc_read_fdm(chip, start, sectors);
++			if (priv->bad_mark.sec >= start && priv->bad_mark.sec < start + sectors)
++				priv->bad_mark.bm_swap(mtd, buf - start * chip->ecc.size, 0);
++		}
++		mtk_ecc_disable(nfc->ecc);
++	}
++	nfi_writel(nfc, 0, NFI_CNFG);
++	nfi_writel(nfc, 0, NFI_CON);
++	return ret;
++}
++
+ static int mtk_nfc_read_subpage(struct mtd_info *mtd, struct nand_chip *chip,
+ 				u32 data_offs, u32 readlen,
+ 				u8 *bufpoi, int page, int raw)
+@@ -961,7 +1011,11 @@
+ 	len = sectors * chip->ecc.size + (raw ? sectors * spare : 0);
+ 	buf = bufpoi + start * chip->ecc.size;
+ 
+-	nand_read_page_op(chip, page, column, NULL, 0);
++	rc = nand_read_page_op(chip, page, column, NULL, 0);
++	if (rc)
++		return rc;
++	if (nfc->caps->mt6880_layout)
++		return mt6880_read_pio(mtd, chip, buf, start, sectors, len, raw);
+ 
+ 	addr = dma_map_single(nfc->dev, buf, len, DMA_FROM_DEVICE);
+ 	rc = dma_mapping_error(nfc->dev, addr);
+@@ -1419,7 +1473,7 @@
+ 	nand->controller = &nfc->controller;
+ 	/* Read-only bring-up until the vendor flash BBT is supported. */
+ 	if (nfc->caps->mt6880_layout) {
+-		nand->options |= NAND_ROM;
++		nand->options |= NAND_ROM | NAND_NO_SUBPAGE_WRITE;
+ 		ret = mt6880_init_bbt(dev, nand);
+ 		if (ret)
+ 			return ret;
+@@ -1428,7 +1482,8 @@
+ 	nand_set_flash_node(nand, np);
+ 	nand_set_controller_data(nand, nfc);
+ 
+-	nand->options |= NAND_USES_DMA | NAND_SUBPAGE_READ;
++	if (!nfc->caps->mt6880_layout)
++		nand->options |= NAND_USES_DMA | NAND_SUBPAGE_READ;
+ 
+ 	/* set default mode in case dt entry is missing */
+ 	nand->ecc.engine_type = NAND_ECC_ENGINE_TYPE_ON_HOST;
+--- a/drivers/mtd/nand/ecc-mtk.c
++++ b/drivers/mtd/nand/ecc-mtk.c
+@@ -330,7 +330,7 @@
+ 		return ret;
+ 	}
+ 
+-	if (config->mode != ECC_NFI_MODE || op != ECC_ENCODE) {
++	if (!ecc->caps->mt6880_init && (config->mode != ECC_NFI_MODE || op != ECC_ENCODE)) {
+ 		init_completion(&ecc->done);
+ 		reg_val = ECC_IRQ_EN;
+ 		/*
+@@ -385,6 +385,15 @@
+ {
+ 	int ret;
+ 
++	if (ecc->caps->mt6880_init && op == ECC_DECODE) {
++		u32 done;
++		ret = readl_poll_timeout_atomic(ecc->regs + ecc->caps->ecc_regs[ECC_DECDONE],
++						done, done & ecc->sectors, 1, 20000);
++		if (ret)
++			dev_err(ecc->dev, "ECC PIO timeout: done=%x mask=%x cfg=%x\n",
++				done, ecc->sectors, readl(ecc->regs + ECC_DECCNFG));
++		return ret;
++	}
+ 	ret = wait_for_completion_timeout(&ecc->done, msecs_to_jiffies(500));
+ 	if (!ret) {
+ 		dev_err(ecc->dev, "%s timeout - interrupt did not arrive)\n",

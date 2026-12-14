@@ -1,0 +1,22 @@
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -18,6 +18,11 @@
+ 	  This driver supports MediaTek frequency hopping and
+ 	  spread spectrum clocking features.
+ 
++config COMMON_CLK_MT6890
++	bool "Clock driver for MediaTek MT6890"
++	depends on ARM64 && ARCH_MEDIATEK
++	select COMMON_CLK_MEDIATEK
++
+ config COMMON_CLK_MT2701
+ 	bool "Clock driver for MediaTek MT2701"
+ 	depends on (ARCH_MEDIATEK && ARM) || COMPILE_TEST
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_COMMON_CLK_MT6890) += clk-mt6890.o clk-bringup-mt6890.o
+ obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mtk.o clk-pll.o clk-gate.o clk-apmixed.o clk-cpumux.o reset.o clk-mux.o
+ obj-$(CONFIG_COMMON_CLK_MEDIATEK_FHCTL) += clk-fhctl.o clk-pllfh.o
+ 

@@ -1,0 +1,68 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2010 OpenWrt.org
+
+START=00
+
+mount_userdata() {
+    if [ ! -d /sys/class/ubi/ubi1 ]; then
+        /usr/sbin/ubiattach /dev/ubi_ctrl -p /dev/mtd/user_data -d 1 || {
+            echo '[RG500L] user_data unavailable, leaving intact' > /dev/kmsg
+            return 1
+        }
+    fi
+    [ "$(cat /sys/class/ubi/ubi1/mtd_num)" = "$(awk -F '[: ]' '/"user_data"/ {sub(/^mtd/,"",$1);print $1}' /proc/mtd)" ] || return 1
+    for name in data customer; do
+        for label in /sys/class/ubi/ubi1_*/name; do
+            [ -f "$label" ] && [ "$(cat "$label")" = "$name" ] || continue
+            mount -t ubifs -o noatime,nodiratime,nosuid,nodev "ubi1:$name" "/$name" ||
+                echo "[RG500L] could not mount $name, leaving intact" > /dev/kmsg
+        done
+    done
+}
+
+start() {
+	/etc/setup_link.sh
+
+	[ ! -d  "/mnt/vendor/nvcfg" ] && mkdir -p /mnt/vendor/nvcfg
+	[ ! -d  "/mnt/vendor/nvdata" ] && mkdir -p /mnt/vendor/nvdata
+	[ ! -d  "/mnt/vendor/nvram" ] && mkdir -p /mnt/vendor/nvram
+	[ ! -d  "/mnt/vendor/proinfo" ] && mkdir -p /mnt/vendor/proinfo
+	[ ! -d  "/mnt/vendor/protect_f" ] && mkdir -p /mnt/vendor/protect_f
+	[ ! -d  "/mnt/vendor/protect_s" ] && mkdir -p /mnt/vendor/protect_s
+	[ ! -d  "/mnt/vendor/mdota" ] && mkdir -p /mnt/vendor/mdota
+	[ ! -d  "/mnt/vendor/mdota2" ] && mkdir -p /mnt/vendor/mdota2
+	[ ! -d  "/customer" ] && mkdir /customer
+	[ ! -d  "/data" ] && mkdir /data
+	[ ! -d  "/home/guest" ] && mkdir -p /home/guest && chown guest:guest /home/guest
+
+	# expdb provided by setup_link.sh
+
+	# ===========================================================================================
+	# <user_data> partition mount check
+	# ===========================================================================================
+	mount_userdata
+
+    mount -a
+
+	[ ! -f  "/mnt/vendor/nvcfg/e2p" ] && cp /etc/wireless/mediatek/e2p /mnt/vendor/nvcfg/e2p
+	[ ! -f  "/mnt/vendor/nvcfg/e2p-2g" ] && cp /etc/wireless/mediatek/e2p-2g /mnt/vendor/nvcfg/e2p-2g
+	[ ! -f  "/mnt/vendor/nvcfg/e2p-5g" ] && cp /etc/wireless/mediatek/e2p-5g /mnt/vendor/nvcfg/e2p-5g
+
+	[ ! -d  "/mnt/vendor/nvdata/md_cmn" ] && mkdir -p /mnt/vendor/nvdata/md_cmn
+	[ ! -f  "/mnt/vendor/nvram/raw" ] && /bin/dd if=/dev/zero of=/mnt/vendor/nvram/raw bs=1024 seek=24575 count=1
+	[ ! -f  "/mnt/vendor/nvram/proinfo_raw" ] && /bin/dd if=/dev/zero of=/mnt/vendor/nvram/proinfo_raw bs=1024 seek=511 count=1
+	[ ! -f  "/mnt/vendor/proinfo/raw" ] && /bin/ln -s /mnt/vendor/nvram/proinfo_raw /mnt/vendor/proinfo/raw
+
+	[ -x /sbin/restorecon ] && {
+		restorecon -r /mnt/vendor/nvcfg
+		restorecon -r /mnt/vendor/nvdata
+		restorecon -r /mnt/vendor/nvram
+		restorecon -r /mnt/vendor/protect_f
+		restorecon -r /mnt/vendor/protect_s
+		restorecon -r /mnt/vendor/mdota
+		restorecon -r /mnt/vendor/mdota2
+		restorecon -r /data
+	}
+
+	chcon -t bin_t /usr/bin/ping
+}

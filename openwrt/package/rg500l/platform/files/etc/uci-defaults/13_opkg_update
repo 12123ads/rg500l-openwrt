@@ -1,0 +1,25 @@
+#!/bin/sh
+
+cat <<-EOF >/etc/opkg.conf
+dest root /
+dest ram /tmp
+lists_dir ext /var/opkg-lists
+option overlay_root /overlay
+option check_signature
+arch all 1
+arch noarch 1
+arch aarch64_cortex-a55_neon-vfpv4 10
+arch aarch64_cortex-a55 30
+arch aarch64_cortex-a53_neon-vfpv4 40
+arch aarch64_cortex-a53 60
+EOF
+
+cat <<-EOF >/etc/opkg/distfeeds.conf
+src/gz openwrt_base https://downloads.openwrt.org/releases/23.05.3/packages/aarch64_cortex-a53/base
+src/gz openwrt_luci https://downloads.openwrt.org/releases/23.05.3/packages/aarch64_cortex-a53/luci
+src/gz openwrt_packages https://downloads.openwrt.org/releases/23.05.3/packages/aarch64_cortex-a53/packages
+src/gz openwrt_routing https://downloads.openwrt.org/releases/23.05.3/packages/aarch64_cortex-a53/routing
+src/gz openwrt_telephony https://downloads.openwrt.org/releases/23.05.3/packages/aarch64_cortex-a53/telephony
+EOF
+
+exit 0

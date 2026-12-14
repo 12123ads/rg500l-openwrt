@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+note() { echo "RG500L-PROBE $*" >/dev/kmsg; }
+[ "$(cat /proc/1/comm)" = procd ]
+ubus call system board >/tmp/board
+note "PID 1 procd, ubus system.board OK"
+if ! grep -qw rgtest=qemu /proc/cmdline; then /usb || note "USB not ready"; fi
+[ "$(uci -q get rg.kernel.mode)" = probe ]
+ubus call service add '{"name":"log","instances":{"main":{"command":["/sbin/logd"]}}}'
+ubus call service add '{"name":"network","instances":{"main":{"command":["/sbin/netifd","-S"]}}}'
+i=0
+while [ "$i" -lt 10 ]; do
+    if ubus call network.interface.loopback status >/tmp/lo 2>/dev/null &&
+        [ "$(jsonfilter -i /tmp/lo -e '@.up')" = true ] &&
+        ubus list log | grep -qx log; then
+        note "BusyBox UCI logd netifd loopback OK"
+        if ! grep -qw rgtest=qemu /proc/cmdline; then /ports || note "ports failure"; /storage; /report; fi
+        touch /tmp/rg-ready
+        exit 0
+    fi
+    i=$((i+1))
+    sleep 1
+done
+note "services not ready"

@@ -1,0 +1,135 @@
+#!/bin/sh /etc/rc.common
+
+. /usr/share/libubox/jshn.sh
+
+START=99
+USE_PROCD=1
+
+get_device_idx() {
+	local i=0
+	while true; do
+		result=$(uci -q get network.@device[$i].name)
+		[ -z "$result" ] && return
+
+		if [ "$result" == "br-lan" ]; then
+			let device_id=$i
+			logger -t device_id "device_id is $device_id"
+			break
+		fi
+
+		let i++
+	done
+}
+
+check_sim() {
+
+	# TBD: Check this step is necessary
+	mipc_wan_cli --nw_radio_state_set 1
+
+	apn_data=`(mipc_wan_cli --apn_provision_by_sim)`
+	[ -z "$apn_data" ] && return
+	json_load "$apn_data"
+	json_get_var apn apn
+	logger -t apn "apn is $apn"
+	[ -z "$apn" ] && return
+
+	json_get_var auth_type auth_type
+	json_get_var user user
+	json_get_var password password
+	json_get_var protocol protocol
+	json_get_var iaapn iaapn
+	json_get_var iaprotocol iaprotocol
+	json_get_var roaming_protocol roaming_protocol
+	json_get_var rattype rattype
+	json_get_var plmn plmn
+	json_get_var mtu mtu
+
+	logger -t apn "$1 & $plmn"
+	[ "$plmn" = "$1" ] && return
+
+	ifdown wan
+
+	if uci -q get network.wan6 >/dev/null; then
+		uci set network.wan6.device="ccmni"
+	fi
+	uci batch <<-EOF
+		set network.wan.proto='ql_datacall'
+		set network.wan.device="ccmni"
+		set network.wan.apn="$apn"
+		set network.wan.auth="$auth_type"
+		set network.wan.username="$user"
+		set network.wan.password="$password"
+		set network.wan.iptype="$protocol"
+		set network.wan.iaapn="$iaapn"
+		set network.wan.iaiptype="$iaprotocol"
+		set network.wan.roamingtype="$roaming_protocol"
+		set network.wan.rattype="$rattype"
+		set network.wan.plmn="$plmn"
+		set network.wan.mtu="$mtu"
+		commit network
+	EOF
+	logger -t apn "APN provision done"
+
+	# Only update the cellular interface here.
+	ifup wan
+	ifup lan
+
+	# Test SIM is MCC: 1 MNC:01
+	if [[ "$plmn" == "1001" ]] ; then
+		logger -t apn "Run test SIM configuration"
+
+		uci set system.ntp.enabled='0'
+		uci set dhcp.@dnsmasq[0].rebind_protection='0'
+		uci set firewall.@zone[1].input='ACCEPT'
+		uci set firewall.@zone[1].forward='ACCEPT'
+		uci set network.wan.retry='1000'
+		uci commit
+		reload_config
+	fi
+
+    # add wifi to br-lan
+	ubus -t 5 wait_for network.interface.lan
+    for wifi in $(iwpriv | grep Available | grep -Eo '^[a-zA-Z0-9]+');
+    do
+        if [ $(ifconfig | grep -c $wifi ) == 1 ] ; then
+            brctl addif br-lan $wifi
+        fi
+    done
+}
+
+boot() {
+	echo "start mtk apn provision service"
+
+	# Meta mode handling
+	bootmode=$(hexdump -v /proc/device-tree/chosen/atag,boot | awk '{print $6}')
+	if [ ${bootmode} = "0001" ] ;
+	then
+		exit 1
+	fi
+
+	CFG="/etc/config/network"
+	[ -s "${CFG}" ] || exit 1
+
+	# add by Chris.Wu 2022.03.25 : Add an adaptive switch
+	auto="$(uci -q get system.@system[0].ql_wan_lan_auto_adapt)"
+	[ $auto = "1" ] && exit 1
+
+	# Skip to run when the proto is mipc
+	proto="$(uci -q get network.wan.proto)"
+	[ $proto = "mipc" ] && exit 1
+	[ $proto = "ql_mipc" ] && exit 1
+	[ $proto = "ql_datacall" ] && exit 1
+
+	plmn="$(uci -q get network.wan.plmn)"
+	auto_conf="$(uci -q get network.wan.auto_conf)"
+	[ -z "$plmn" ] && plmn=""
+	[ -z "$auto_conf" ] && auto_conf="1"
+
+	if [ "$auto_conf" = "1" ] ; then
+		echo "Initalize APN parameters"
+		check_sim "${plmn}" &
+		exit 1
+	else
+		echo "No auto SIM conf."
+	fi
+}

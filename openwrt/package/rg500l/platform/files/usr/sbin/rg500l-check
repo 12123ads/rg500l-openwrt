@@ -1,0 +1,15 @@
+#!/bin/sh
+printf 'Expected eth0/1 MDIO 1/3 (ADDR1_3b001 ADDR3_3b011)\n'
+for net in eth0 eth1; do
+    path=/sys/class/net/$net
+    printf '%s: ' "$net"
+    readlink -f "$path/phydev"
+    for key in phydev/phy_id carrier speed duplex; do
+        [ -r "$path/$key" ] && printf '%s %s\n' "$key" "$(cat "$path/$key" 2>/dev/null)"
+    done
+done
+for file in /sys/class/usb_role/*/role /sys/class/udc/*/current_speed /sys/class/leds/*/brightness /sys/class/input/input*/name; do
+    [ -r "$file" ] && printf '%s %s\n' "$file" "$(cat "$file")"
+done
+grep -E 'rootfs|user_data' /proc/mtd
+grep -E 'ubiblock|ubifs|overlay' /proc/mounts

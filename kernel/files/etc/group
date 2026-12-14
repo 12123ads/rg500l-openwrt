@@ -1,0 +1,5 @@
+root:!:0:
+daemon:!:1:
+network:!:101:
+nogroup:!:65534:
+dialout:!:20:

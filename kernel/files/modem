@@ -1,0 +1,130 @@
+#!/bin/sh
+# The A partition is verified and mounted read-only by /storage.
+# Only run the modem processes. No vendor init, modules or firmware updates.
+set -eu
+note() { echo "RG500L-PROBE $*" >/dev/kmsg; }
+trap 'note "modem stage=$stage exit=$?"' EXIT
+stage=tmpfs
+mkdir -p /dev/block /dev/mtd /mnt/vendor /ram
+mount -t tmpfs -o size=160m,mode=0700 tmpfs /ram
+mkdir -p /ram/upper /ram/work /modemroot
+stage=root-overlay
+mount -t overlay -o lowerdir=/rom,upperdir=/ram/upper,workdir=/ram/work overlay /modemroot
+stage=partitions
+# mtdNro siblings have no name attribute. Only enumerate the primary devices.
+for j in /sys/class/mtd/mtd[0-9]*/name; do
+    j=${j%/name}
+    n=$(cat "$j/name")
+    case "$n" in
+        proinfo|nvcfg|nvram|nvdata|protect1|protect2|mcf1_a|mcf2_a|md1img_a|md1dsp_a) ;;
+        *) continue ;;
+    esac
+    id=${j##*mtd}
+    stage=link-$n
+    [ -b /dev/mtdblock"$id" ] && [ -c /dev/mtd"$id"ro ] || exit 1
+    ln -s /dev/mtdblock"$id" /dev/block/"$n"
+    ln -s /dev/mtd"$id"ro /dev/mtd/"$n"
+    case "$n" in
+        *_a) ln -s "$n" /dev/block/"${n%_a}"; ln -s "$n" /dev/mtd/"${n%_a}";;
+    esac
+done
+for pair in nvcfg:nvcfg nvdata:nvdata nvram:nvram protect1:protect_f protect2:protect_s mcf1:mdota mcf2:mdota2; do
+    src=${pair%:*}
+    dst=${pair#*:}
+    stage=mount-$dst
+    fs=yaffs2
+    case "$src" in mcf*) fs=jffs2;; esac
+    mkdir -p /ram/"$dst".ro /ram/"$dst".upper /ram/"$dst".work /mnt/vendor/"$dst"
+    mount -t "$fs" -o ro,nodev,nosuid,noexec /dev/block/"$src" /ram/"$dst".ro
+    stage=overlay-$dst
+    mount -t overlay -o lowerdir=/ram/"$dst".ro,upperdir=/ram/"$dst".upper,workdir=/ram/"$dst".work overlay /mnt/vendor/"$dst"
+    note "$dst RAM overlay, files=$(ls /mnt/vendor/"$dst"|wc -l)"
+done
+stage=check
+[ -s /mnt/vendor/nvram/raw ] && [ -s /mnt/vendor/nvram/proinfo_raw ] || exit 1
+mkdir -p /mnt/vendor/proinfo /mnt/vendor/nvdata/md_cmn /modemroot/data /modemroot/customer
+ln -s /mnt/vendor/nvram/proinfo_raw /mnt/vendor/proinfo/raw
+for d in dev proc sys tmp mnt; do
+    stage=bind-$d
+    mount -o bind /"$d" /modemroot/"$d"
+done
+# Nested bind mounts are not cloned by a plain bind.
+for d in nvcfg nvdata nvram protect_f protect_s mdota mdota2; do
+    stage=bind-$d
+    mount -o bind /mnt/vendor/"$d" /modemroot/mnt/vendor/"$d"
+done
+stage=md
+[ -w /sys/power/wake_lock ] && [ -w /sys/power/wake_unlock ] || exit 1
+[ -s /mnt/vendor/nvdata/md/NVRAM/INFO_FILE ] || exit 1
+[ -c /dev/ccci_fs ] && [ -c /dev/ccci_monitor ] || exit 1
+start() {
+    service=$1; shift
+    chroot /modemroot /usr/bin/"$service" "$@" </dev/null >"/tmp/$service.log" 2>&1 &
+}
+[ -S /tmp/run/ubus/ubus.sock ] || exit 1
+[ -e /tmp/run/ubus.sock ] || ln -s ubus/ubus.sock /tmp/run/ubus.sock
+start nvram_daemon
+stage=nvram-ready
+for i in 1 2 3 4 5; do
+    [ -s /tmp/nvram_init ] && break
+    sleep 1
+done
+[ "$(head -c 1 /tmp/nvram_init)" = 1 ] || exit 1
+stage=handshake
+start ccci_fsd 0 1 100
+sleep 1
+start ccci_mdinit 0
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 2
+    md=$(head -c 5 /sys/kernel/ccci/boot)
+    note "handshake $md"
+    if [ "$i" = 2 ] || [ "$i" = 10 ]; then
+        grep -Ei 'ccif|dpmaif|md_wdt' /proc/interrupts | while read -r irq; do note "$irq"; done
+    fi
+    [ "$md" != md1:4 ] || break
+done
+[ "$md" = md1:4 ] || exit 1
+start mtk_netagent
+sleep 2
+start ql_netd
+start ql_ril_service
+start atci_service
+start atcid
+start mipc_submonitor
+mipc() { timeout 4 chroot /modemroot /usr/bin/mipc_wan_cli "$@" 2>/tmp/mipc.err || :; }
+at() { mipc --at_cmd "$1" | tr -d '\r'; }
+stage=service
+for i in 1 2 3 4 5 6 7; do
+    sleep 3
+    note "md=$(head -c 5 /sys/kernel/ccci/boot) ccci_fs=$(pidof ccci_fsd) init=$(pidof ccci_mdinit) agent=$(pidof mtk_netagent) ril=$(pidof ql_ril_service)"
+    [ "$(head -c 5 /sys/kernel/ccci/boot)" = md1:4 ] || continue
+    sim=$(timeout 3 chroot /modemroot /usr/bin/ql_datacall --show_sim_status 2>/dev/null || :)
+    nw=$(timeout 3 chroot /modemroot /usr/bin/ql_datacall --check_nw_status 2>/dev/null || :)
+    case "$sim" in QL_SIM_STATUS_*) note "SIM $sim";; esac
+    case "$nw" in QL_NW_SERVICE_*) note "service $nw";; esac
+    radio=$(timeout 3 chroot /modemroot /usr/bin/ql_datacall --nw_radio_state_get 2>/dev/null || :)
+    note "radio=$radio netd=$(pidof ql_netd)"
+    msim=$(mipc --show_sim_status | grep -o 'MIPC_SIM_STATUS_[A-Z_]*' || :)
+    mnw=$(mipc --check_nw_status | grep -o 'MIPC_NW_REGISTER_STATE_[A-Z_]*' || :)
+    note "MIPC sim=$msim nw=$mnw"
+    stage=registration
+    pin=$(at 'AT+CPIN?')
+    case "$pin" in *'+CPIN: READY'*) ready=yes;; *) ready=no;; esac
+    regreply=$(at 'AT+C5GREG?')
+    opsreply=$(at 'AT+COPS?')
+    reg=$(echo "$regreply" | grep '^+C5GREG:' | cut -d, -f2)
+    rat=$(echo "$opsreply" | grep '^+COPS:' | cut -d, -f4)
+    note "atcid=$(pidof atcid) CPIN ready=$ready lengths=${#pin},${#regreply},${#opsreply}"
+    note "C5GREG=$reg RAT=$rat"
+    if [ "$i" = 2 ]; then
+        for proc in mtk_netagent ql_netd ql_ril_service atcid mipc_submonitor; do
+            node=$(ls -l /proc/$(pidof "$proc")/fd/ 2>/dev/null | grep -o 'ttyCMIPC[0-9]*' || :)
+            note "$proc uses $node"
+        done
+        note "APN bytes=$(timeout 5 chroot /modemroot /usr/bin/ql_datacall --apn_provision_by_sim | wc -c)"
+    fi
+    case "$sim" in QL_SIM_STATUS_READY|QL_SIM_STATUS_COMPLETE_READY) ;; *) continue;; esac
+    [ "$ready" = yes ] && [ "$nw" = QL_NW_SERVICE_FULL ] || continue
+    case "$reg:$rat" in 1:11|5:11) stage=data; /dial; exit 0;; esac
+done
+exit 1

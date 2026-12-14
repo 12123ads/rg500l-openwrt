@@ -1,0 +1,44 @@
+--- a/drivers/mtd/nand/ecc-mtk.c
++++ b/drivers/mtd/nand/ecc-mtk.c
+@@ -53,6 +53,7 @@
+ 	u8 ecc_mode_shift;
+ 	u32 parity_bits;
+ 	int pg_irq_sel;
++	bool mt6880_init;
+ };
+ 
+ struct mtk_ecc {
+@@ -261,6 +262,9 @@
+ 
+ 	mtk_ecc_wait_idle(ecc, ECC_DECODE);
+ 	writel(ECC_OP_DISABLE, ecc->regs + ECC_DECCON);
++	/* MT6880 nfiecc_init sets bit 0 at 0x21c after disabling both engines. */
++	if (ecc->caps->mt6880_init)
++		writel(BIT(0), ecc->regs + 0x21c);
+ }
+ 
+ static struct mtk_ecc *mtk_ecc_get(struct device_node *np)
+@@ -510,7 +514,23 @@
+ 	.pg_irq_sel = 1,
+ };
+ 
++static const struct mtk_ecc_caps mtk_ecc_caps_mt6880 = {
++	.err_mask = GENMASK(4, 0),
++	.err_shift = 8,
++	.ecc_strength = ecc_strength_mt7986,
++	.ecc_regs = mt2712_ecc_regs,
++	.num_ecc_strength = ARRAY_SIZE(ecc_strength_mt7986),
++	.ecc_mode_shift = 5,
++	.parity_bits = 14,
++	.pg_irq_sel = 1,
++	.mt6880_init = true,
++};
++
+ static const struct of_device_id mtk_ecc_dt_match[] = {
++	{
++		.compatible = "mediatek,mt6880-ecc",
++		.data = &mtk_ecc_caps_mt6880,
++	},
+ 	{
+ 		.compatible = "mediatek,mt2701-ecc",
+ 		.data = &mtk_ecc_caps_mt2701,

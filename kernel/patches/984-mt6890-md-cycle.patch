@@ -1,0 +1,17 @@
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -709,6 +709,14 @@
+ 
+ 	pd->genpd.power_off = scpsys_power_off;
+ 	pd->genpd.power_on = scpsys_power_on;
++
++	/*
++	 * CCCI owns MD1 and cycles the bootloader-powered domain at its
++	 * first handshake. Unbound SGMII consumers can defer sync_state
++	 * indefinitely on this board. Keep all other domains unchanged.
++	 */
++	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MT6890_MD))
++		pd->genpd.flags |= GENPD_FLAG_NO_STAY_ON;
+ 
+ 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_ACTIVE_WAKEUP))
+ 		pd->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
