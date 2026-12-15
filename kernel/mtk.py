@@ -50,14 +50,14 @@ def der_items(raw):
         start = end
 
 
-def certificates(block):
+def certificates(block, *, last=True):
     cursor = 0
     certs = []
     for num, keyid in enumerate((ROOT, IMAGE), 1):
         require(len(block) >= cursor + 512 and block[cursor:cursor+4] == MARK and
                 block[cursor+8:cursor+40].rstrip(b"\0") == f"cert{num}".encode(), "bad cert wrapper")
         if num == 2:
-            require(u32(block, cursor+64) == 1, "segment ordering")
+            require(type(last) is bool and u32(block, cursor+64) == int(last), "segment ordering")
         size = u32(block, cursor+4)
         start = cursor + 512
         end = start + size
@@ -78,8 +78,8 @@ def certificates(block):
     return certs
 
 
-def check_pair(pair, payload, header):
-    _, cert2 = certificates(pair)
+def check_pair(pair, payload, header, *, last=True):
+    _, cert2 = certificates(pair, last=last)
     attrs = cert2[3]
     require(attrs[OID+b"\x02\x01"][1] == b"\0" + sha(payload), "payload hash")
     expected = sha(header) if header else b"\0"
@@ -94,8 +94,8 @@ class TestSigner:
             require(fingerprint(key.public_key()) == wanted, name + " test key mismatch")
             self.keys.append(key)
 
-    def sign_pair(self, template, data, header):
-        certs = certificates(template)
+    def sign_pair(self, template, data, header, *, last=True):
+        certs = certificates(template, last=last)
         output = bytearray(template)
         for idx, (start, end, _, fields) in enumerate(certs):
             if idx:
@@ -110,7 +110,7 @@ class TestSigner:
             tbs = bytes(output[start+4:start+8+int.from_bytes(output[start+6:start+8], "big")])
             output[end-256:end] = self.keys[idx].sign(tbs, PSS, hashes.SHA256())
         pair = bytes(output)
-        check_pair(pair, data, header)
+        check_pair(pair, data, header, last=last)
         return pair
 
 

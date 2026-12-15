@@ -24,6 +24,7 @@ firmware/SOAK.md
 firmware/UPGRADE.md
 firmware/UPGRADE_SIM.md
 firmware/__init__.py
+firmware/aonly.py
 firmware/backup.py
 firmware/bench.py
 firmware/board.sh
@@ -160,6 +161,7 @@ kernel/files/storage
 kernel/files/usb
 
 tests/__init__.py
+tests/test_aonly.py
 tests/test_bench.py
 tests/test_boot.py
 tests/test_firmware_native.py
