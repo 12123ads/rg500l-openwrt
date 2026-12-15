@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . kernel/env.sh
-qemu="$PWD/work/uboot/qemu/usr"
+qemu="$PWD/work/qemu/usr"
 cmd=(qemu-system-aarch64)
 if [[ -x "$qemu/bin/qemu-system-aarch64" ]]; then
     cmd=(env "LD_LIBRARY_PATH=$qemu/lib" "$qemu/bin/qemu-system-aarch64" -L "$qemu/share/qemu")

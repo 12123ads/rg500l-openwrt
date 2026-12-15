@@ -1,0 +1,5 @@
+# RG500L-only image. Override MediaTek's catch-all which opens eth0
+# unconditionally, even when the generic failsafe network is disabled.
+# Let netifd open each port once, after applying its stable MAC address.
+# Neither the RG500L nor the QEMU test board has a DSA lan1 device.
+:

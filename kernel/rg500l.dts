@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/include/ "mt6890-rg500l-phy13.dts"
+/dts-v1/;
+/include/ "phy13.dtsi"
 
 / {
     chosen {

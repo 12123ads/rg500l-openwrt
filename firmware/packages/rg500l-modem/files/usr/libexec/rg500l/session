@@ -1,0 +1,205 @@
+#!/bin/sh
+# One controlled WAN. netifd owns addresses, DNS and routes. Do not restart LAN.
+. /lib/functions.sh
+. /lib/netifd/netifd-proto.sh
+umask 077
+work=/tmp/rg500l
+mkdir -p "$work"
+iface="$1" requested="$2" family="$3" roaming="$4" mtu="$5" default_route="$6" dns="$7" cost="$8"
+[ "$iface" = wan ] || exit 1
+state() {
+	printf '%s\n' "$1" >"$work/wan.new"
+	mv "$work/wan.new" "$work/wan"
+}
+fail() {
+	state "$1"
+	proto_notify_error "$iface" "$1"
+}
+stop_config() { fail "$1"; proto_block_restart "$iface"; exit 1; }
+# capture runs this in a child. BusyBox timeout execs the vendor command.
+call() { exec timeout -s KILL 14 chroot /modemroot /usr/bin/ql_datacall "$@" 2>/dev/null; }
+field() { jsonfilter -s "$result" -e "@.$1" 2>/dev/null; }
+valid_apn() {
+	[ "${#1}" -le 100 ] || return 1
+	case "$1" in ''|.*|*.|*..*|-*|*-|*[!A-Za-z0-9.-]*) return 1;; esac
+}
+valid4() {
+	echo "$1" | awk -F. 'NF==4 && $1+0>0 && $1+0<224 {for (i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1; ok=1} END {if (!ok) exit 1}'
+}
+valid6() {
+	case "$1" in ''|::|::1|[Ff][Ee][89aAbB]*|[Ff][Ff]*|*[!0-9A-Fa-f:]*) return 1;; *:*) return 0;; *) return 1;; esac
+}
+registered() {
+	[ "$(cat "$work/modem" 2>/dev/null)" = ready ] || { reason=RG_STARTING; return 1; }
+	capture call --show_sim_status || { reason=RG_SIM_MISSING; return 1; }
+	case "$result" in
+		QL_SIM_STATUS_READY|QL_SIM_STATUS_COMPLETE_READY) ;;
+		*PIN*|*PUK*) reason=RG_SIM_LOCKED; return 1;;
+		*) reason=RG_SIM_MISSING; return 1;;
+	esac
+	capture timeout -s KILL 5 chroot /modemroot /usr/bin/mipc_wan_cli --check_nw_status 2>/dev/null ||
+		{ reason=RG_REGISTERING; return 1; }
+	case "$result" in
+		*MIPC_NW_REGISTER_STATE_ROAMING*) [ "$roaming" = 1 ] || { reason=RG_ROAMING; return 1; };;
+		*MIPC_NW_REGISTER_STATE_HOME*) ;;
+		*) reason=RG_REGISTERING; return 1;;
+	esac
+}
+# netifd signals only the session PID and allows five seconds for teardown.
+# Use an interruptible wait even during long backoffs and vendor calls.
+run_child() {
+	local rc
+	"$@" &
+	child=$!
+	wait "$child"
+	rc=$?
+	child=
+	return "$rc"
+}
+capture() {
+	local rc
+	reply=$(mktemp) || return 1
+	run_child "$@" >"$reply"
+	rc=$?
+	result=$(command cat "$reply")
+	rm -f "$reply"
+	reply=
+	return "$rc"
+}
+disconnect() {
+	local rc=0
+	if [ -n "$link" ]; then
+		# A failed up notification may still have reached netifd.
+		proto_init_update "$link" 0
+		proto_send_update "$iface" || rc=1
+		ip link set dev "$link" down 2>/dev/null || :
+		link=
+	fi
+	if [ "$dialed" = 1 ]; then
+		dialed=0
+		timeout -s KILL 3 chroot /modemroot /usr/bin/ql_datacall --data_call_deact 1 >/dev/null 2>&1 || :
+	fi
+	return "$rc"
+}
+stop() {
+	trap - EXIT
+	trap '' HUP TERM INT
+	if [ -n "$child" ]; then
+		kill -KILL "$child" 2>/dev/null || :
+		wait "$child" 2>/dev/null || :
+	fi
+	[ -z "$reply" ] || rm -f "$reply"
+	disconnect
+	state offline
+}
+activate() {
+	local result apn="$requested" size="$mtu" args dev ns server ra=0
+	v4ok=0 v6ok=0
+	if [ "$apn" = - ]; then
+		capture call --apn_provision_by_sim || { reason=RG_NO_APN; return 1; }
+		apn=$(field apn)
+		valid_apn "$apn" || { reason=RG_NO_APN; return 1; }
+		[ "$size" != 0 ] || size=$(field mtu)
+	fi
+	case "$size" in ''|*[!0-9]*) size=1400;; esac
+	[ "$size" -ge 1280 ] && [ "$size" -le 1500 ] || size=1400
+	json_init
+	json_add_int call_id 1
+	json_add_string apn "$apn"
+	json_add_int ip_type "$family"
+	json_add_int roaming_type "$family"
+	json_add_int auth_type 0
+	json_add_string username ''
+	json_add_string 'password' ''
+	json_add_string bearer_bitmask 0xfffdffff
+	json_add_int mtu "$size"
+	json_add_int mode 1
+	args=$(json_dump)
+	state connecting
+	reason=RG_ACTIVATION
+	dialed=1
+	capture call --data_call_act "$args" || return 1
+	[ "$(field result)" = 0 ] || return 1
+	dev=$(field ifname)
+	reason=RG_BAD_LINK
+	case "$dev" in ccmni[0-9]|ccmni1[0-9]|ccmni20) ;; *) return 1;; esac
+	[ -e "/sys/class/net/$dev" ] || return 1
+	link="$dev"
+	v4=$(field v4_addr)
+	v6=$(field v6_addr)
+	[ "$family" = 2 ] || ! valid4 "$v4" || v4ok=1
+	[ "$family" = 1 ] || ! valid6 "$v6" || v6ok=1
+	[ "$v4ok$v6ok" != 00 ] || return 1
+	if [ "$v6ok" = 1 ]; then
+		echo 0 >"/proc/sys/net/ipv6/conf/$dev/disable_ipv6" || return 1
+		[ "$default_route" = 0 ] || ra=2
+	fi
+	# A reused IPv4-only link must not inherit RA routes from a dual-stack call.
+	if [ -e "/proc/sys/net/ipv6/conf/$dev/accept_ra" ]; then
+		echo "$ra" >"/proc/sys/net/ipv6/conf/$dev/accept_ra" || return 1
+	fi
+	ip link set dev "$dev" mtu "$size" up || return 1
+	proto_init_update "$dev" 1
+	if [ "$v4ok" = 1 ]; then
+		proto_add_ipv4_address "$v4" 32
+		[ "$default_route" = 0 ] || proto_add_ipv4_route 0.0.0.0 0 "" "" "$cost"
+	fi
+	if [ "$v6ok" = 1 ]; then
+		proto_add_ipv6_address "$v6" 128
+		[ "$default_route" = 0 ] || proto_add_ipv6_route :: 0 "" "$cost"
+	fi
+	if [ "$dns" != 0 ]; then
+		for ns in v4_dns1 v4_dns2 v6_dns1 v6_dns2; do
+			server=$(field "$ns")
+			case "$ns" in
+				v4*) [ "$v4ok" = 1 ] && valid4 "$server" || continue;;
+				v6*) [ "$v6ok" = 1 ] && valid6 "$server" || continue;;
+			esac
+			proto_add_dns_server "$server"
+		done
+	fi
+	proto_send_update "$iface" || return 1
+	state online
+	return 0
+}
+healthy() {
+	[ "$(cat "/sys/class/net/$link/carrier" 2>/dev/null)" = 1 ] || return 1
+	registered || return 1
+	if [ "$v4ok" = 1 ]; then
+		ip -4 addr show dev "$link" to "$v4/32" scope global | grep -q 'inet ' || return 1
+	fi
+	if [ "$v6ok" = 1 ]; then
+		ip -6 addr show dev "$link" to "$v6/128" scope global | grep -q 'inet6 ' || return 1
+	fi
+	return 0
+}
+case "$family" in 1|2|3) ;; *) stop_config RG_BAD_FAMILY;; esac
+[ "$requested" = - ] || valid_apn "$requested" || stop_config RG_BAD_APN
+child= reply= link= dialed=0
+trap stop EXIT
+trap 'exit 0' HUP TERM INT
+backoff=2
+while :; do
+	if registered; then
+		if activate; then
+			backoff=2
+			missed=0
+			while run_child sleep 12; do
+				reason=RG_LINK_LOST
+				if healthy; then
+					missed=0
+					continue
+				fi
+				[ "$reason" != RG_ROAMING ] || break
+				missed=$((missed+1))
+				[ "$missed" -ge 3 ] && break
+			done
+		fi
+		# Never publish another link over a failed withdrawal. Exiting
+		# makes netifd tear down this protocol instance and flush its IPs.
+		disconnect || exit 1
+	fi
+	fail "$reason"
+	run_child sleep "$backoff"
+	[ "$backoff" -ge 32 ] || backoff=$((backoff*2))
+done

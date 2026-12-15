@@ -1,0 +1,571 @@
+--- a/drivers/mtd/nand/raw/mtk_nand.c
++++ b/drivers/mtd/nand/raw/mtk_nand.c
+@@ -14,6 +14,7 @@
+ #include <linux/mtd/rawnand.h>
+ #include <linux/mtd/mtd.h>
+ #include <linux/module.h>
++#include <linux/init.h>
+ #include <linux/iopoll.h>
+ #include <linux/of.h>
+ #include <linux/sizes.h>
+@@ -130,7 +131,7 @@
+ 	struct mtk_nfc_bad_mark_ctl bad_mark;
+ 	struct mtk_nfc_fdm fdm;
+ 	u32 spare_per_sector;
+-	bool scratch;
++	bool ubi;
+ 	bool io_failed;
+ 	int (*write_oob)(struct mtd_info *, loff_t, struct mtd_oob_ops *);
+ 	int (*erase)(struct mtd_info *, struct erase_info *);
+@@ -524,33 +525,60 @@
+ 	nfi_writel(nfc, mtk_nand->sels[cs], NFI_CSEL);
+ }
+ 
+-/* RG500L-EU AB256 lab kernel only. Never derive the write window from DT. */
+-#define RG_START	0x235c0000U
+-#define RG_END		0x23600000U
+-#define RG_FIRST_PAGE	(RG_START / SZ_4K)
+-#define RG_PAGES	(SZ_256K / SZ_4K)
++/*
++ * RG500L-EU AB256 rootfs_a UBI trial. The fixed 24-LEB root volume lives in
++ * PEB 2..25; only the two layout PEBs and everything after it are writable.
++ * These are physical chip offsets, never DT-relative values.
++ */
++#define RG_UBI_ROOT_PEBS	24
++#define RG_UBI_LAYOUT_PEBS	2
++#define RG_A_START		0x13600000U
++#define RG_A_END		0x23600000U
++#define RG_A_FIRST_WRITE_END	(RG_A_START + RG_UBI_LAYOUT_PEBS * SZ_256K)
++#define RG_A_LAST_WRITE_START	(RG_A_START + (RG_UBI_LAYOUT_PEBS + RG_UBI_ROOT_PEBS) * SZ_256K)
++#define RG_A_PEBS		((RG_A_END - RG_A_START) / SZ_256K)
+ 
+-static bool mt6880_page_allowed(int page)
++static bool mt6880_ubi_page_allowed(unsigned int page)
+ {
+-	return page >= RG_FIRST_PAGE && page < RG_END / SZ_4K;
++	return (page >= RG_A_START / SZ_4K && page < RG_A_FIRST_WRITE_END / SZ_4K) ||
++	       (page >= RG_A_LAST_WRITE_START / SZ_4K && page < RG_A_END / SZ_4K);
+ }
+ 
++static bool mt6880_ubi_erase_page(unsigned int page)
++{
++	return mt6880_ubi_page_allowed(page) && !(page & (SZ_256K / SZ_4K - 1));
++}
++
++/* Called under the NAND lock, immediately before a bus sequence. */
++static bool mt6880_ubi_target_ok(struct nand_chip *chip)
++{
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++
++	return priv->ubi && !(chip->options & NAND_ROM) &&
++	       !chip->cur_cs && !priv->sels[0];
++}
++
+ /*
+  * No program commands (even standalone confirms), feature writes or vendor
+  * opcodes via exec_op. Check the entire operation before issuing any cycles.
+  * Only accept the exact 6.18 nand_erase_op form. Reconstruct the address
+  * locally instead of passing a caller's instruction stream to hardware.
+  */
+-static int mt6880_check_op(const struct nand_operation *op, bool unlocked)
++static int mt6880_check_op(const struct nand_operation *op, bool unlocked,
++			   int *erase_page)
+ {
+ 	const struct nand_op_instr *in = op->instrs;
+ 	const u8 *addr;
+ 	unsigned int i;
+ 
++	if (erase_page)
++		*erase_page = -1;
+ 	if (!in || !op->ninstrs)
+ 		return -EINVAL;
+ 
+ 	if (op->deassert_wp) {
++		int page;
++
+ 		if (!unlocked || op->cs || op->ninstrs != 4 ||
+ 		    in[0].type != NAND_OP_CMD_INSTR ||
+ 		    in[0].ctx.cmd.opcode != NAND_CMD_ERASE1 ||
+@@ -562,8 +590,13 @@
+ 			return -EROFS;
+ 
+ 		addr = in[1].ctx.addr.addrs;
+-		if (!addr || (addr[0] | addr[1] << 8 | addr[2] << 16) != RG_FIRST_PAGE)
++		if (!addr)
+ 			return -EROFS;
++		page = addr[0] | addr[1] << 8 | addr[2] << 16;
++		if (!mt6880_ubi_erase_page(page))
++			return -EROFS;
++		if (erase_page)
++			*erase_page = page;
+ 		return 0;
+ 	}
+ 
+@@ -602,28 +635,30 @@
+ 	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
+ 
+ 	priv->io_failed = true;
+-	priv->scratch = false;
++	priv->ubi = false;
+ 	chip->options |= NAND_ROM;
+ }
+ 
+-static int mt6880_scratch_op(struct nand_chip *chip, int page, const u8 *buf);
++static int mt6880_guarded_op(struct nand_chip *chip, int page, const u8 *buf);
+ 
+ static int mtk_nfc_exec_op(struct nand_chip *chip,
+ 			   const struct nand_operation *op,
+ 			   bool check_only)
+ {
+ 	struct mtk_nfc *nfc = nand_get_controller_data(chip);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
+ 	unsigned int i;
++	int page = -1;
+ 	int ret = 0;
+ 
+ 	if (nfc->caps->mt6880_layout) {
+-		if (op->cs >= to_mtk_nand(chip)->nsels)
++		if (op->cs >= priv->nsels)
+ 			return -EINVAL;
+-		ret = mt6880_check_op(op, to_mtk_nand(chip)->scratch);
++		ret = mt6880_check_op(op, priv->ubi, &page);
+ 		if (ret || check_only)
+ 			return ret;
+ 		if (op->deassert_wp)
+-			return mt6880_scratch_op(chip, RG_FIRST_PAGE, NULL);
++			return mt6880_guarded_op(chip, page, NULL);
+ 	}
+ 	if (check_only)
+ 		return 0;
+@@ -962,18 +997,17 @@
+  * The only destructive bus sequences. NULL means erase. NAND core holds
+  * the controller lock throughout. No pending program state across calls.
+  */
+-static int mt6880_scratch_op(struct nand_chip *chip, int page, const u8 *buf)
++static int mt6880_guarded_op(struct nand_chip *chip, int page, const u8 *buf)
+ {
+-	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
+ 	struct mtk_nfc *nfc = nand_get_controller_data(chip);
+ 	u8 addr[] = { 0, 0, page, page >> 8, page >> 16 };
+ 	u32 val;
+ 	unsigned int i;
+ 	int ret;
+ 
+-	if (!priv->scratch || (chip->options & NAND_ROM) || chip->cur_cs ||
+-	    priv->sels[0] || !mt6880_page_allowed(page) ||
+-	    (!buf && page != RG_FIRST_PAGE))
++	if (!mt6880_ubi_target_ok(chip) ||
++	    (buf ? !mt6880_ubi_page_allowed(page) :
++		   !mt6880_ubi_erase_page(page)))
+ 		return -EROFS;
+ 
+ 	ret = mt6880_status(chip);
+@@ -1017,7 +1051,7 @@
+ fail:
+ 	/* Abort any pending SEQIN, and refuse further writes until reprobe. */
+ 	mt6880_io_error(chip);
+-	dev_err(nfc->dev, "scratch operation failed (%d), writes disabled\n", ret);
++	dev_err(nfc->dev, "guarded operation failed (%d), writes disabled\n", ret);
+ 	nand_reset_op(chip);
+ 	return ret;
+ }
+@@ -1137,7 +1171,7 @@
+ 	if (nfc->caps->mt6880_layout) {
+ 		if (!buf || oob_on)
+ 			return -EROFS;
+-		return mt6880_scratch_op(chip, page, buf);
++		return mt6880_guarded_op(chip, page, buf);
+ 	}
+ 
+ 	return mtk_nfc_write_page(nand_to_mtd(chip), chip, buf, page, 0);
+@@ -1699,29 +1733,6 @@
+ 	return 0;
+ }
+ 
+-/* Check the whole request before the core splits it or masks page numbers. */
+-static int mt6880_write_oob(struct mtd_info *mtd, loff_t to,
+-			    struct mtd_oob_ops *ops)
+-{
+-	struct mtk_nfc_nand_chip *priv = to_mtk_nand(mtd_to_nand(mtd));
+-
+-	if (to < RG_START || to >= RG_END || ops->len > RG_END - to ||
+-	    !IS_ALIGNED(to, SZ_4K) || !IS_ALIGNED(ops->len, SZ_4K) ||
+-	    !ops->len || !ops->datbuf || ops->oobbuf || ops->ooblen ||
+-	    (ops->mode != MTD_OPS_PLACE_OOB && ops->mode != MTD_OPS_AUTO_OOB))
+-		return -EROFS;
+-	return priv->write_oob(mtd, to, ops);
+-}
+-
+-static int mt6880_erase(struct mtd_info *mtd, struct erase_info *instr)
+-{
+-	struct mtk_nfc_nand_chip *priv = to_mtk_nand(mtd_to_nand(mtd));
+-
+-	if (instr->addr != RG_START || instr->len != SZ_256K)
+-		return -EROFS;
+-	return priv->erase(mtd, instr);
+-}
+-
+ static bool mt6880_geometry(struct nand_chip *chip)
+ {
+ 	static const u8 id[] = { 0xad, 0xa3, 0x81, 0x16, 0x20, 0x02 };
+@@ -1740,14 +1751,71 @@
+ 	       priv->bad_mark.pos == 288;
+ }
+ 
+-static bool mt6880_layout_ok(struct device_node *np)
++/* Bbt0 / 1tbB, one version byte, then 4096 two-bit entries, low pair first. */
++#define RG_BBT_MAP	5
++#define RG_BBT_BYTES	(SZ_1G / SZ_256K / 4)
++
++/* Pin the two tail PEBs and version expected by the AB256 test fixture. */
++static bool mt6880_bbt_page(int page)
+ {
++	return page == SZ_1G / SZ_4K - SZ_256K / SZ_4K ||
++	       page == SZ_1G / SZ_4K - 2 * (SZ_256K / SZ_4K);
++}
++
++/* Check the whole UBI request before NAND splits it or masks the page. */
++static bool mt6880_ubi_window(loff_t to, size_t len)
++{
++	u64 end;
++
++	if (!len || !IS_ALIGNED(to, SZ_4K) || !IS_ALIGNED(len, SZ_4K))
++		return false;
++	end = (u64)to + len;
++	if (end < (u64)to)
++		return false;
++	if (to >= RG_A_START && end <= RG_A_FIRST_WRITE_END)
++		return true;
++	return to >= RG_A_LAST_WRITE_START && end <= RG_A_END;
++}
++
++static int mt6880_ubi_write_oob(struct mtd_info *mtd, loff_t to,
++				struct mtd_oob_ops *ops)
++{
++	struct nand_chip *chip = mtd_to_nand(mtd);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++
++	if (!priv->ubi || priv->io_failed || (chip->options & NAND_ROM) ||
++	    priv->sels[0] || !ops || !ops->datbuf || !ops->len ||
++	    ops->oobbuf || ops->ooblen ||
++	    (ops->mode != MTD_OPS_PLACE_OOB && ops->mode != MTD_OPS_AUTO_OOB) ||
++	    !mt6880_ubi_window(to, ops->len))
++		return -EROFS;
++	return priv->write_oob(mtd, to, ops);
++}
++
++static int mt6880_ubi_erase(struct mtd_info *mtd, struct erase_info *instr)
++{
++	struct nand_chip *chip = mtd_to_nand(mtd);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++
++	if (!priv->ubi || priv->io_failed || (chip->options & NAND_ROM) ||
++	    priv->sels[0] || !instr ||
++	    instr->len != SZ_256K || !IS_ALIGNED(instr->addr, SZ_256K) ||
++	    instr->addr < RG_A_START || instr->addr > RG_A_END - SZ_256K ||
++	    !mt6880_ubi_erase_page(instr->addr / SZ_4K))
++		return -EROFS;
++	return priv->erase(mtd, instr);
++}
++
++/* AB256 50-way table with exactly mtd29 rootfs_a writable and in place. */
++static bool mt6880_ubi_layout_ok(struct device_node *np)
++{
+ 	struct device_node *nfi __free(device_node) = of_get_parent(np);
+ 	struct device_node *parts __free(device_node) = of_get_child_by_name(np, "partitions");
+ 	struct device_node *ecc __free(device_node) = NULL;
+-	bool scratch = false, root = false;
++	bool root = false;
+ 	const char *label;
+ 	u32 reg[2], cells, end = 0;
++	unsigned int index = 0;
+ 
+ 	if (!of_machine_is_compatible("cyber,rg500l-eu-aa") ||
+ 	    !nfi || of_get_child_count(nfi) != 1 || !of_device_is_available(np) ||
+@@ -1757,8 +1825,8 @@
+ 	if (!ecc || !of_device_is_compatible(ecc, "mediatek,mt6880-ecc"))
+ 		return false;
+ 
+-	/* Same enumeration as ofpart, including disabled nodes. */
+-	if (!parts || !of_device_is_available(parts) || of_get_child_count(parts) != 51 ||
++	if (!parts || !of_device_is_available(parts) ||
++	    of_get_child_count(parts) != 50 ||
+ 	    !of_device_is_compatible(parts, "fixed-partitions") ||
+ 	    of_property_read_u32(parts, "#address-cells", &cells) || cells != 1 ||
+ 	    of_property_read_u32(parts, "#size-cells", &cells) || cells != 1)
+@@ -1767,55 +1835,61 @@
+ 	for_each_child_of_node_scoped(parts, part) {
+ 		bool ro = of_property_read_bool(part, "read-only");
+ 
+-		if (!of_device_is_available(part) || of_property_read_bool(part, "slc-mode") ||
++		if (!of_device_is_available(part) ||
++		    of_property_read_bool(part, "slc-mode") ||
+ 		    of_property_read_string(part, "label", &label) ||
+ 		    of_property_count_u32_elems(part, "reg") != 2 ||
+ 		    of_property_read_u32_array(part, "reg", reg, 2) ||
+-		    reg[0] != end || !reg[1] || (u64)reg[0] + reg[1] > SZ_1G)
++		    reg[0] != end || !reg[1] ||
++		    (u64)reg[0] + reg[1] > SZ_1G)
+ 			return false;
+ 
+-		end += reg[1];
+-		if (!strcmp(label, "rg_scratch")) {
+-			if (scratch || ro || reg[0] != RG_START || reg[1] != SZ_256K)
++		if (index == 29) {
++			if (ro || strcmp(label, "rootfs_a") ||
++			    reg[0] != RG_A_START || reg[1] != 0x10000000U)
+ 				return false;
+-			scratch = true;
+-			continue;
+-		}
+-		if (!ro)
+-			return false;
+-		if (!strcmp(label, "rootfs_a")) {
+-			if (root || reg[0] != 0x13600000 || end != RG_START)
+-				return false;
+ 			root = true;
++		} else if (!ro || !strcmp(label, "rootfs_a") ||
++			   !strcmp(label, "rg_scratch")) {
++			return false;
+ 		}
++
++		end += reg[1];
++		index++;
+ 	}
+-	return scratch && root && end == 0x3ff00000;
++	return root && index == 50 && end == 0x3ff00000;
+ }
+ 
+-/* Bbt0 / 1tbB, one version byte, then 4096 two-bit entries, low pair first. */
+-#define RG_BBT_MAP	5
+-#define RG_BBT_BYTES	(SZ_1G / SZ_256K / 4)
+-
+-/* Pin the two tail PEBs and version expected by the AB256 test fixture. */
+-static bool mt6880_bbt_page(int page)
++static u8 mt6880_bbt_entry(const u8 *table, unsigned int block)
+ {
+-	return page == SZ_1G / SZ_4K - RG_PAGES ||
+-	       page == SZ_1G / SZ_4K - 2 * RG_PAGES;
++	return (table[RG_BBT_MAP + block / 4] >> (2 * (block % 4))) & 3;
+ }
+ 
+-static bool mt6880_tables_match(const u8 *main, const u8 *mirror)
++static bool mt6880_ubi_tables_match(const u8 *main, const u8 *mirror)
+ {
+-	unsigned int block = RG_START / SZ_256K;
+-	u8 entry = main[RG_BBT_MAP + block / 4] >> (2 * (block % 4));
++	unsigned int first = RG_A_START / SZ_256K;
++	unsigned int last = SZ_1G / SZ_256K - 1;
++	unsigned int i;
+ 
+-	return !memcmp(main, "Bbt0", 4) && !memcmp(mirror, "1tbB", 4) &&
+-	       main[4] == 1 && !memcmp(main + 4, mirror + 4, 1 + RG_BBT_BYTES) &&
+-	       (entry & 3) == 3 &&
+-	       /* Both table PEBs must be good (11) or reserved (01). */
+-	       (main[RG_BBT_MAP + RG_BBT_BYTES - 1] & 0x50) == 0x50;
++	/* Version 1, and byte-for-byte the same table apart from its magic. */
++	if (memcmp(main, "Bbt0", 4) || memcmp(mirror, "1tbB", 4) ||
++	    main[4] != 1 || mirror[4] != 1 ||
++	    memcmp(main + 4, mirror + 4, 1 + RG_BBT_BYTES))
++		return false;
++
++	/* The complete 1024-PEB A rootfs partition must be recorded good. */
++	for (i = 0; i < RG_A_PEBS; i++)
++		if (mt6880_bbt_entry(main, first + i) != 3)
++			return false;
++
++	/* The two fixed table PEBs stay good (11) or reserved (01). */
++	for (i = 0; i < 2; i++)
++		if (!(mt6880_bbt_entry(main, last - i) & 1))
++			return false;
++	return true;
+ }
+ 
+-static bool mt6880_bbt_ok(struct nand_chip *chip)
++static bool mt6880_ubi_bbt_ok(struct nand_chip *chip)
+ {
+ 	struct mtd_info *mtd = nand_to_mtd(chip);
+ 	int pages[] = { chip->bbt_td->pages[0], chip->bbt_md->pages[0] };
+@@ -1823,15 +1897,11 @@
+ 	size_t len;
+ 	int i;
+ 
+-	/*
+-	 * nand_bbt.c can select just one copy and normalize versions in RAM.
+-	 * Force fresh ECC reads of both, including the original versions.
+-	 */
+ 	if (!chip->bbt || ((chip->bbt_td->options | chip->bbt_md->options) &
+ 			   (NAND_BBT_CREATE | NAND_BBT_WRITE)) ||
+ 	    !mt6880_bbt_page(pages[0]) || !mt6880_bbt_page(pages[1]) ||
+-	    pages[0] == pages[1] || mtd_block_isbad(mtd, RG_START)) {
+-		dev_warn(mtd->dev.parent, "scratch BBT metadata rejected\n");
++	    pages[0] == pages[1] || mtd_block_isbad(mtd, RG_A_START)) {
++		dev_warn(mtd->dev.parent, "ubi BBT metadata rejected\n");
+ 		return false;
+ 	}
+ 
+@@ -1843,18 +1913,19 @@
+ 		if (mtd_read(mtd, (loff_t)pages[i] * SZ_4K, SZ_4K, &len,
+ 			     buf + i * SZ_4K) || len != SZ_4K ||
+ 		    mtd->ecc_stats.failed || mtd->ecc_stats.corrected) {
+-			dev_warn(mtd->dev.parent, "scratch BBT read rejected copy %d\n", i);
++			dev_warn(mtd->dev.parent, "ubi BBT read rejected copy %d\n", i);
+ 			return false;
+ 		}
+ 	}
+-	if (!mt6880_tables_match(buf, buf + SZ_4K)) {
+-		dev_warn(mtd->dev.parent, "scratch BBT contents rejected: %5ph %5ph tail=%02x\n",
+-			 buf, buf + SZ_4K, buf[RG_BBT_MAP + RG_BBT_BYTES - 1]);
++	if (!mt6880_ubi_tables_match(buf, buf + SZ_4K)) {
++		dev_warn(mtd->dev.parent, "ubi BBT contents rejected\n");
+ 		return false;
+ 	}
+ 
+-	/* Check both physical SLC markers independently of the BBT. */
+-	for (i = 0; i < 2; i++) {
++	/* Every block's first two pages must still carry erased SLC markers. */
++	for (i = 0; i < RG_A_PEBS * 2; i++) {
++		loff_t off = (loff_t)(i / 2) * SZ_256K +
++			     (i % 2) * SZ_4K;
+ 		u8 marker;
+ 		struct mtd_oob_ops ops = {
+ 			.mode = MTD_OPS_RAW,
+@@ -1862,17 +1933,66 @@
+ 			.ooblen = 1,
+ 		};
+ 
+-		if (mtd_read_oob(mtd, RG_START + i * SZ_4K, &ops) ||
++		if (mtd_read_oob(mtd, RG_A_START + off, &ops) ||
+ 		    ops.oobretlen != 1 || marker != 0xff) {
+-			dev_warn(mtd->dev.parent, "scratch marker rejected page %d\n", i);
++			dev_warn(mtd->dev.parent, "ubi marker rejected page %d\n", i);
+ 			return false;
+ 		}
+ 	}
+ 	return true;
+ }
+ 
+-static void mt6880_setup_scratch(struct nand_chip *chip, struct device_node *np)
++static bool mt6880_ubi_arg(const char *arg, size_t len, const char *prefix)
+ {
++	size_t n = strlen(prefix);
++
++	return len >= n && !memcmp(arg, prefix, n);
++}
++
++/*
++ * UBI must only attach from our own init, after the guarded MTD is open.
++ * Reject auto-attach, alternate init and splitter arguments; the rest of the
++ * live LK command line is never rewritten.
++ */
++static bool mt6880_ubi_bootargs_ok(void)
++{
++	const char *p = saved_command_line;
++	unsigned int bootslot = 0;
++
++	if (!p)
++		return false;
++
++	while (*p) {
++		const char *start;
++		size_t len;
++
++		while (*p == ' ' || *p == '\t' || *p == '\n')
++			p++;
++		if (!*p)
++			break;
++		start = p;
++		while (*p && *p != ' ' && *p != '\t' && *p != '\n')
++			p++;
++		len = p - start;
++
++		if (len == sizeof("bootslot=a") - 1 &&
++		    !memcmp(start, "bootslot=a", len))
++			bootslot++;
++		else if (mt6880_ubi_arg(start, len, "bootslot="))
++			return false;
++
++		if (mt6880_ubi_arg(start, len, "ubi.") ||
++		    mt6880_ubi_arg(start, len, "mtdparts=") ||
++		    mt6880_ubi_arg(start, len, "rgtest=") ||
++		    mt6880_ubi_arg(start, len, "rdinit=") ||
++		    mt6880_ubi_arg(start, len, "init="))
++			return false;
++	}
++	return bootslot == 1;
++}
++
++static void mt6880_setup_ubi(struct nand_chip *chip, struct device_node *np)
++{
+ 	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
+ 	struct mtd_info *mtd = nand_to_mtd(chip);
+ 	int len;
+@@ -1880,35 +2000,42 @@
+ 	/* Markbad can erase before writing the marker. Never enter that path. */
+ 	mtd->_block_markbad = NULL;
+ 	mtd->_panic_write = NULL;
+-	if (!of_find_property(np, "rg500l,scratch-test", &len))
++
++	if (of_find_property(np, "rg500l,scratch-test", &len)) {
++		dev_warn(mtd->dev.parent, "ubi-test rejected: scratch-test present\n");
+ 		return;
+-	if (len || !mt6880_geometry(chip)) {
+-		dev_warn(mtd->dev.parent, "scratch geometry: property=%d id=%*ph len=%u subpage=%u row3=%d spare=%u fdm=%u/%u mark=%u:%u:%u\n",
+-			 len, (int)sizeof(chip->id.data), chip->id.data, chip->id.len,
+-			 chip->subpagesize, !!(chip->options & NAND_ROW_ADDR_3),
+-			 priv->spare_per_sector, priv->fdm.reg_size, priv->fdm.ecc_size,
+-			 chip->badblockpos, priv->bad_mark.sec, priv->bad_mark.pos);
++	}
++	if (!of_find_property(np, "rg500l,ubi-test", &len))
+ 		return;
++	if (len) {
++		dev_warn(mtd->dev.parent, "ubi-test must be an empty boolean\n");
++		return;
+ 	}
+-	if (!mt6880_layout_ok(np)) {
+-		dev_warn(mtd->dev.parent, "scratch partition layout rejected\n");
++	if (!mt6880_ubi_bootargs_ok()) {
++		dev_warn(mtd->dev.parent, "ubi bootargs rejected\n");
+ 		return;
+ 	}
+-	if (!mt6880_bbt_ok(chip) || priv->io_failed) {
+-		dev_warn(mtd->dev.parent, "scratch BBT/ECC: failed=%u corrected=%u io=%d\n",
+-			 mtd->ecc_stats.failed, mtd->ecc_stats.corrected, priv->io_failed);
+-		dev_warn(mtd->dev.parent, "scratch checks failed, keeping NAND read-only\n");
++	if (!mt6880_geometry(chip)) {
++		dev_warn(mtd->dev.parent, "ubi geometry rejected\n");
+ 		return;
+ 	}
++	if (!mt6880_ubi_layout_ok(np)) {
++		dev_warn(mtd->dev.parent, "ubi partition layout rejected\n");
++		return;
++	}
++	if (!mt6880_ubi_bbt_ok(chip) || priv->io_failed) {
++		dev_warn(mtd->dev.parent, "ubi BBT/ECC checks failed, keeping NAND read-only\n");
++		return;
++	}
+ 
+ 	priv->write_oob = mtd->_write_oob;
+ 	priv->erase = mtd->_erase;
+-	mtd->_write_oob = mt6880_write_oob;
+-	mtd->_erase = mt6880_erase;
+-	priv->scratch = true;
++	mtd->_write_oob = mt6880_ubi_write_oob;
++	mtd->_erase = mt6880_ubi_erase;
++	priv->ubi = true;
+ 	chip->options &= ~NAND_ROM;
+ 	mtd->flags = MTD_CAP_NANDFLASH;
+-	dev_warn(mtd->dev.parent, "lab kernel: rg_scratch writes enabled\n");
++	dev_warn(mtd->dev.parent, "lab kernel: guarded rootfs_a UBI writes enabled\n");
+ }
+ 
+ static int mtk_nfc_nand_chip_init(struct device *dev, struct mtk_nfc *nfc,
+@@ -2009,7 +2136,7 @@
+ 	}
+ 
+ 	if (nfc->caps->mt6880_layout)
+-		mt6880_setup_scratch(nand, np);
++		mt6880_setup_ubi(nand, np);
+ 
+ 	ret = mtd_device_register(mtd, NULL, 0);
+ 	if (ret) {

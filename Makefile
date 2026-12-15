@@ -1,195 +1,136 @@
 SHELL := /bin/bash
 export PYTHONDONTWRITEBYTECODE := 1
-export PATH := $(CURDIR)/.tools/usr/bin:$(PATH)
-RG_INPUT ?= $(CURDIR)/private/input
-export RG_INPUT
-SPFT ?= $(firstword $(wildcard $(HOME)/.cache/rg500l-mtk.*/serial-check/SP_Flash_Tool_v6.2124_Linux))
-SPFT_EXTRA ?=
-SPFT_FLAGS = $(if $(SPFT),--spft "$(SPFT)") $(if $(SPFT_EXTRA),--spft "$(SPFT_EXTRA)")
-DEVINFO_FLAG = $(if $(DEVINFO),--devinfo "$(DEVINFO)")
-RUN_TESTS := python3 -m unittest discover -s tests -v
-EDIT_DIR ?= $(CURDIR)/private/rootfs
-.PHONY: all defconfig menuconfig profile compile package custom verify compare test source unpack edit
 
-all: compile
-	$(MAKE) package
+.PHONY: all help test source
+.PHONY: prepare image qemu kernel-probe verify dtbs
+.PHONY: firmware-prepare firmware-config firmware-build firmware-qemu firmware firmware-verify vendor
+.PHONY: firmware-install-image firmware-persist-image firmware-resident-image
+.PHONY: firmware-sim firmware-replay firmware-persistent firmware-migration firmware-ubiprobe
 
-.PHONY: help
+all: kernel-probe
+
 help:
 	@printf '%s\n' \
-	  'RG500L-EU | MT6890 | OpenWrt main (B) + 23.05.3 (A)' \
-      '  make kernel-probe                 构建 6.18 诊断镜像并验证 QEMU 启动' \
-      '  make mainline                     重编主线用户态和 B 槽镜像，保留 A 槽基线' \
-      '  make mainline-image               用已安装的 APK 重打 B 槽镜像' \
-      '  make mainline-verify PACKAGE=...  离线验签并模拟首启' \
-      '  make mainline-device PACKAGE=...  只读比对运行中的 B 槽' \
-      '  make mainline-source              打包本机离线源码与两套编译输入' \
-      '  make mainline-offline             空目录断网重建两槽' \
-	  '  make local-source PACKAGE=...     从运行版生成仅限本机的离线源码包' \
-	  '  make verify-local                 断网解包、重编并验证离线源码包' \
-	  '  make verify-device                用 ADB 只读比对运行中的 A 槽' \
-	  '  make source                       导出不含私有输入的工程源码和 SHA-256' \
-	  '  make test                         运行离线测试' \
-	  '  make dtbs                         编译三份设备树' \
-	  '  make compile                      编译用户态和板级 IPK' \
-	  '  make package                      复用 IPK 重编汇编并打包 Matched A' \
-	  '  make                              从 LG6851F 底包编译运行版 Matched A' \
-	  '  make verify PACKAGE=...           校验展开的 Matched A 或旧版整包' \
-	  '  make compare PACKAGE=...          与对应版本的基准比对' \
-	  '  make edit PACKAGE=...             导出文本到新的 EDIT_DIR' \
-	  '  make unpack PACKAGE=... OUTPUT=...  解包已校验的根文件系统' \
-	  '  make phy13                        构建 A 槽双网口包（OCPU 内核）' \
-	  '  make verify-phy13 PACKAGE=...     校验展开的 PHY13_A 包' \
-	  '  make phy13-matched DEVINFO=...    等同 make，指定同机 nvmem 输入' \
-	  '  make verify-phy13-matched PACKAGE=...  校验展开的 Matched 包' \
-	  '  make custom                       编译 A 槽开发版，应用源码与文本修改' \
-	  '  make current                      旧版整包（有已知故障）' \
-	  '  make recovery-test PACKAGE=...    用旧版整包做 QEMU 模拟' \
-	  '详见 docs/BUILD.md、docs/MAINLINE.md 和 kernel/README.md。'
+	  'RG500L-EU | MT6890 | Linux 6.18.67 + OpenWrt' \
+	  '所有目标只在主机上运行。直接 make 构建 22-clean 诊断镜像。' \
+	  '' \
+	  '原生 OpenWrt（默认 FW_PROFILE=management，FW_JOBS=12）' \
+	  '  make firmware-prepare         准备固定版本的源码、feeds 和板型' \
+	  '  make firmware-config          打开 OpenWrt menuconfig' \
+	  '  make firmware-build           编译原生系统并生成本地软件源' \
+	  '  make firmware-qemu            编译并验证 LuCI、SSH 和防火墙' \
+	  '  make firmware                 构建、签验 RAM 试用镜像并运行 QEMU' \
+	  '  make vendor                   从同机备份提取并检查基带组件' \
+	  '  make firmware FW_PROFILE=cellular  构建包含同机基带组件的 RAM 试用版' \
+	  '  make firmware-verify          复验现有 RAM 镜像和 QEMU 登录' \
+	  '' \
+	  'A 槽镜像（需同机材料，先读 firmware/INSTALL.md）' \
+	  '  make firmware-install-image   生成首次安装包，已扩容的 A 槽勿重做' \
+	  '  make firmware-persist-image   用隔离实验快照副本演练并签验限时持久化镜像' \
+	  '  make firmware-resident-image  按已采集的原厂分区权限构建并签验常驻启动包' \
+	  '' \
+	  '模拟 NAND 与隔离实验' \
+	  '  make firmware-sim             构建模拟内核，验证 UBIFS 和单块擦写' \
+	  '  make firmware-replay          用已签名的 A 槽包验证跨启动恢复' \
+	  '  make firmware-persistent      模拟配置保留和恢复出厂' \
+	  '  make firmware-migration       在两份模拟 NAND 间验证保留、清空和回退' \
+	  '  make firmware-ubiprobe        模拟 UBIFS 跨启动写入并构建隔离实验镜像' \
+	  '' \
+	  '22-clean 诊断内核（详见 kernel/README.md）' \
+	  '  make / make kernel-probe      构建、签验诊断镜像并运行 QEMU' \
+	  '  make prepare                  校验锁定输入，准备工具链和内核源码' \
+	  '  make image                    构建内置 initramfs 的 ARM64 Image' \
+	  '  make qemu                     构建并验证启动，无需签名材料' \
+	  '  make verify                   复验现有诊断镜像并运行 QEMU' \
+	  '  make dtbs                     编译 AB256 只读设备树' \
+	  '' \
+	  '测试与分发' \
+	  '  make test                     运行全套离线测试' \
+	  '  make source                   导出源码包和 SHA-256 到 dist/'
 
-defconfig menuconfig:
-	./scripts/compile.sh $@
-
-profile: defconfig
-	@grep -E '^CONFIG_(TARGET_(PROFILE|ARCH_PACKAGES)|GCC_VERSION)=' work/mt6890.config
-
-compile:
-	./scripts/compile.sh
-
-package:
-	python3 -m rg500l.phy13 --matched $(DEVINFO_FLAG) $(SPFT_FLAGS)
-
-.PHONY: current current-custom
-current: compile
-	python3 -m rg500l.release $(SPFT_FLAGS)
-
-current-custom: compile
-	python3 -m rg500l.release --custom "$(EDIT_DIR)" $(SPFT_FLAGS)
-
-.PHONY: phy13 verify-phy13 phy13-matched verify-phy13-matched
-phy13:
-	python3 -m rg500l.phy13 $(SPFT_FLAGS)
-
-verify-phy13:
-	@test -d "$(PACKAGE)" || { echo 'Set PACKAGE to the extracted PHY13 A directory'; exit 1; }
-	python3 -m rg500l.phy13 --verify "$(PACKAGE)"
-
-phy13-matched: all
-
-verify-phy13-matched:
-	@test -d "$(PACKAGE)" || { echo 'Set PACKAGE to the extracted Matched directory'; exit 1; }
-	python3 -m rg500l.phy13 --matched --verify "$(PACKAGE)" $(DEVINFO_FLAG)
-
-custom: compile
-	python3 -m rg500l.phy13 --matched --custom "$(EDIT_DIR)" $(DEVINFO_FLAG) $(SPFT_FLAGS)
-
-test:
-	$(RUN_TESTS)
-
-verify:
-	@test -d "$(PACKAGE)" || { echo 'Set PACKAGE to the extracted package directory'; exit 1; }
-	@if [[ -f "$(PACKAGE)/build.json" ]]; then \
-	  python3 -m rg500l.release --verify "$(PACKAGE)" && RG_PACKAGE="$(PACKAGE)" $(RUN_TESTS); \
-	else \
-	  python3 -m rg500l.phy13 --matched --verify "$(PACKAGE)" $(DEVINFO_FLAG) && RG_MATCHED="$(PACKAGE)" $(RUN_TESTS); \
-	fi
-
-compare:
-	@test -n "$(PACKAGE)" || { echo "Set PACKAGE to a package directory"; exit 1; }
-	python3 -m rg500l.current "$(PACKAGE)"
-
-unpack:
-	@test -n "$(OUTPUT)" || { echo "Set OUTPUT to a new local directory"; exit 1; }
-	python3 -m rg500l.current "$(PACKAGE)" --unpack "$(OUTPUT)"
-
-edit:
-	@test -n "$(PACKAGE)" || { echo "Set PACKAGE to a package directory"; exit 1; }
-	python3 -m rg500l.current "$(PACKAGE)" --edit "$(EDIT_DIR)"
-
-source:
-	python3 -m rg500l.sourcekit
-
-.PHONY: local-source verify-local verify-device
-local-source:
-	@test -d "$(PACKAGE)" || { echo 'Set PACKAGE to the extracted Matched directory'; exit 1; }
-	python3 -m rg500l.vendor "$(PACKAGE)"
-
-verify-local:
-	bash scripts/check-local.sh
-
-verify-device:
-	python3 -m rg500l.devicecheck
-
-.PHONY: dtbs
-dtbs: work/dts/current.dtb work/dts/backup.dtb work/dts/phy13.dtb
-
-work/dts/phy13.dtb: openwrt/target/linux/gem6xxx/dts/mt6890-rg500l-current.dts
-
-work/dts/%.dtb: openwrt/target/linux/gem6xxx/dts/mt6890-rg500l-%.dts
-	mkdir -p "$(@D)"
-	dtc -q -I dts -O dtb -o "$@" "$<"
-
-.PHONY: upstream
-upstream:
-	python3 scripts/upstream.py $(PACKAGES)
-
-# Standalone LK chainload experiment. Never copied into an SP Flash Tool release.
-.PHONY: recovery recovery-uboot recovery-update recovery-test recovery-demo
-recovery-uboot:
-	./recovery/uboot.sh
-
-recovery: recovery-uboot
-	./recovery/build.sh --board
-
-recovery-update:
-	@test -d "$(PACKAGE)" || { echo 'Set PACKAGE to a verified AB256 package directory'; exit 1; }
-	python3 recovery/pack.py --package "$(PACKAGE)"
-
-work/uboot/linux-6.12.112/arch/arm64/boot/Image: recovery/qemu-linux.sh
-	mkdir -p work/uboot
-	./recovery/qemu-linux.sh
-
-recovery-test: recovery-uboot work/uboot/linux-6.12.112/arch/arm64/boot/Image
-	$(MAKE) recovery-update
-	./recovery/build.sh --qemu --board
-	python3 recovery/handoff.py
-	python3 -u recovery/test.py
-
-recovery-demo: recovery-uboot work/uboot/linux-6.12.112/arch/arm64/boot/Image
-	./recovery/build.sh --qemu
-	python3 recovery/qemu.py
-
-
-# Build targets never flash. Device checks via make are read-only.
-.PHONY: mainline mainline-prepare mainline-image mainline-verify mainline-device mainline-source mainline-offline
-mainline-prepare:
-	python3 -m mainline.prepare
-
-mainline: mainline-prepare
-	@test -f dist/c3cd470198fbe47b/RG500L-EU_OpenWrt_23.05.3_AB256_PHY13_A_Matched.zip || $(MAKE) all
-	+./mainline/compile.sh
-	./mainline/install.sh
-	$(MAKE) mainline-image
-
-mainline-image:
-	python3 -m mainline.image
-
-mainline-verify mainline-device:
-	@test -d "$(PACKAGE)" || { echo "Set PACKAGE to an extracted mainline B directory"; exit 1; }
-	$(if $(filter mainline-verify,$@),python3 -m mainline.verify,python3 -m mainline.trial verify-b) "$(PACKAGE)"
-
-mainline-source: mainline-prepare
-	$(MAKE) all
-	python3 -m rg500l.vendor dist/c3cd470198fbe47b/RG500L-EU_OpenWrt_23.05.3_AB256_PHY13_A_Matched --mainline
-
-mainline-offline:
-	bash scripts/check-local.sh mainline
-
-
-.PHONY: kernel-probe
-kernel-probe: mainline-prepare compile
+prepare:
 	bash kernel/prepare.sh
+
+image: prepare
 	bash kernel/configure.sh
 	bash kernel/packages.sh
 	+bash kernel/image.sh
+
+qemu: image
+	bash kernel/qemu.sh
+
+kernel-probe: image
 	python3 -m kernel.pack
+
+verify:
+	python3 -m kernel.pack --verify
+
+dtbs: work/rgkernel/rg500l.dtb
+
+work/rgkernel/rg500l.dtb: kernel/rg500l.dts kernel/mt6890.dtsi kernel/phy13.dtsi kernel/ab256.dtsi
+	mkdir -p "$(@D)"
+	dtc -q -I dts -O dtb -o "$@" "$<"
+
+test:
+	python3 -m unittest discover -s tests -v
+
+source:
+	python3 -m kernel.sourcekit
+
+FW_JOBS ?= 12
+FW_PROFILE ?= management
+FW_TREE = work/firmware/openwrt
+FW_ENV = SOURCE_DATE_EPOCH=1797201928 DOWNLOAD_MIRROR=https://sources.openwrt.org
+
+firmware-prepare:
+	$(FW_ENV) python3 -m firmware.prepare
+
+firmware-config: firmware-prepare
+	+$(FW_ENV) $(MAKE) -C $(FW_TREE) menuconfig
+
+firmware-build: firmware-prepare
+	python3 -m firmware.stage "$(FW_PROFILE)"
+	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) download
+	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) world
+	python3 -m firmware.feed
+	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) package/install
+	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) target/install
+
+firmware-qemu: firmware-build
+	python3 -m firmware.check $(FW_TREE)/build_dir/target-aarch64_cortex-a53_musl/linux-mediatek_mt6890/Image-initramfs
+
+firmware: firmware-build
+	python3 -m firmware.image
+
+firmware-verify:
+	python3 -m firmware.image --verify
+
+vendor:
+	python3 -m firmware.vendor
+
+firmware-install-image:
+	$(MAKE) firmware FW_PROFILE=cellular
+	python3 -m firmware.disk
+
+firmware-persist-image:
+	python3 -m firmware.persistimage --build
+
+firmware-resident-image:
+	python3 -B -m firmware.resident build
+
+firmware-sim:
+	+bash firmware/sim/prepare.sh
+	bash firmware/sim/test.sh work/firmware/sim/linux
+	python3 -m firmware.nandprobe
+
+firmware-replay:
+	python3 -m firmware.sim.replay
+
+firmware-persistent:
+	python3 -m firmware.sim.persistent
+
+firmware-migration:
+	python3 -m firmware.sim.migration
+
+firmware-ubiprobe:
+	python3 -m firmware.ubiprobe --build

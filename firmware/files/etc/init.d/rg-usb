@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+START=13
+start() {
+	local udc=11201000.usb base=/sys/kernel/config/usb_gadget/rg
+	[ -d /sys/class/udc/"$udc" ] || return 0
+	[ ! -f "$base/UDC" ] || return 0
+	grep -q ' /sys/kernel/config configfs ' /proc/mounts || mount -t configfs configfs /sys/kernel/config || return 1
+	mkdir -p "$base" || return 1
+	(
+		set -e
+		cd "$base"
+		echo 0x1d6b >idVendor
+		echo 0x0104 >idProduct
+		mkdir -p strings/0x409 configs/c.1 functions/ecm.usb0
+		echo 'OpenWrt' >strings/0x409/manufacturer
+		echo 'RG500L-EU USB management' >strings/0x409/product
+		cat /etc/rg500l/usb0 >functions/ecm.usb0/dev_addr
+		cat /etc/rg500l/host >functions/ecm.usb0/host_addr
+		ln -s functions/ecm.usb0 configs/c.1/
+		echo "$udc" >UDC
+	)
+}

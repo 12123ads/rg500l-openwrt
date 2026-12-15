@@ -1,17 +1,8 @@
-# Device-local inputs, signed images, downloaded builds and extracted mainline tree
+# Local credentials, hardware inputs, caches and build outputs
 /private/
 /.tools/
 /work/
 /dist/
-/upstream/
-/mainline/openwrt/
-/openwrt/.config
-/openwrt/.config.old
-/openwrt/build_dir/
-/openwrt/staging_dir/
-/openwrt/dl/
-/openwrt/bin/
-/openwrt/tmp/
 
 # Local credentials, firmware and capture files
 .env
@@ -41,8 +32,3 @@ __pycache__/
 .pytest_cache/
 .venv/
 .DS_Store
-
-# Upstream regression fixtures, not firmware images
-!/openwrt/sources/libubox/tests/cram/inputs/procd-instance-nlbwmon.bin
-!/openwrt/sources/libubox/tests/fuzz/corpus/valid-blobmsg.bin
-!/openwrt/sources/ubus/tests/fuzz/corpus/valid-blobmsg.bin

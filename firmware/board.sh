@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Install the RG500L subtarget into an extracted OpenWrt tree.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tree=$PWD/work/firmware/openwrt
+platform=$tree/target/linux/mediatek
+board=$platform/mt6890
+drivers=$board/files/drivers
+mkdir -p "$tree/files" "$board/dts" "$board/patches-6.18" "$drivers/clk/mediatek" "$drivers/pmdomain/mediatek" "$board/files/include/dt-bindings/clock" "$tree/dl"
+sed -i 's/^SUBTARGETS:=filogic /SUBTARGETS:=mt6890 filogic /' "$platform/Makefile"
+cp firmware/target/{target.mk,config-6.18} "$board/"
+cp firmware/target/mt6890.mk "$platform/image/"
+cp kernel/rg500l.dts kernel/*.dtsi "$board/dts/"
+cp -a kernel/src/. "$board/files/"
+cp kernel/clock/*.c "$drivers/clk/mediatek/"
+cp kernel/clock/*.h "$board/files/include/dt-bindings/clock/"
+cp kernel/mt6890-usb.h "$drivers/pmdomain/mediatek/"
+cp kernel/patches/*.patch "$board/patches-6.18/"
+cp -a firmware/files/. "$tree/files/"
+cp -a firmware/packages/. "$tree/package/"
+if [[ ! -e "$tree/.config" || ${RESET_CONFIG:-0} == 1 ]]; then cp firmware/config "$tree/.config"; fi
+printf 'r39359-16caa1fe55\n' >"$tree/version"
+if [[ -f work/upstream/linux-6.18.67.tar.xz && ! -f "$tree/dl/linux-6.18.67.tar.xz" ]]; then cp --reflink=auto work/upstream/linux-6.18.67.tar.xz "$tree/dl/"; fi
+python3 -B -m firmware.split
+cp -a firmware/target/base-files "$board/"
+# OpenWrt uses the first compatible for board identification.
+sed -i 's/"mediatek,evb6890v1_64_cpe", "mediatek,mt6890", "cyber,rg500l-eu-aa"/"cyber,rg500l-eu-aa", "mediatek,evb6890v1_64_cpe", "mediatek,mt6890"/' "$board/dts/phy13.dtsi"
+sed -i 's/ ubi.mtd=28 ubi.block=0,0//g' "$board/dts/rg500l.dts"
+python3 -B -m firmware.identity
+cp firmware/target/{prepare.mk,prepare-network.sh,ppe-api.diff} "$board/"
+if ! grep -q 'include $(PLATFORM_DIR)/mt6890/prepare.mk' "$platform/Makefile"; then
+    sed -i '/^$(eval $(call BuildTarget))/i include $(PLATFORM_DIR)/mt6890/prepare.mk' "$platform/Makefile"
+fi

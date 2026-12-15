@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+umask 077
+work=/tmp/rg500l
+mkdir -p "$work"
+pids=
+stage() { echo "$1" >"$work/modem.new"; mv "$work/modem.new" "$work/modem"; logger -t rg500l "$1"; }
+stop() {
+	trap - EXIT INT TERM
+	stage stopped
+	if [ -n "$pids" ]; then kill $pids 2>/dev/null || :; fi
+	wait || :
+}
+trap stop EXIT
+trap 'exit 0' TERM INT
+start() {
+	local service="$1"
+	shift
+	chroot /modemroot /usr/bin/"$service" "$@" </dev/null >/dev/null 2>&1 &
+	pids="$pids $!"
+}
+stage mounting
+/usr/libexec/rg500l/mount
+stage nvram
+[ -w /sys/power/wake_lock ] && [ -w /sys/power/wake_unlock ] || exit 1
+start nvram_daemon
+for i in $(seq 1 10); do
+	[ -s /modemroot/tmp/nvram_init ] && break
+	sleep 1
+done
+[ "$(head -c 1 /modemroot/tmp/nvram_init)" = 1 ] || exit 1
+stage handshake
+start ccci_fsd 0 1 100
+sleep 1
+start ccci_mdinit 0
+for i in $(seq 1 16); do
+	[ "$(head -c 5 /sys/kernel/ccci/boot)" = md1:4 ] && break
+	sleep 2
+done
+[ "$(head -c 5 /sys/kernel/ccci/boot)" = md1:4 ] || exit 1
+stage services
+start mtk_netagent
+sleep 2
+for svc in ql_netd ql_ril_service atci_service atcid mipc_submonitor; do start "$svc"; done
+sleep 3
+stage ready
+/usr/libexec/rg500l/radio &
+pids="$pids $!"
+while sleep 10; do
+	[ "$(head -c 5 /sys/kernel/ccci/boot)" = md1:4 ] || exit 1
+	for svc in ccci_fsd mtk_netagent ql_netd ql_ril_service atcid; do
+		pidof "$svc" >/dev/null || { logger -t rg500l "lost $svc"; exit 1; }
+	done
+done

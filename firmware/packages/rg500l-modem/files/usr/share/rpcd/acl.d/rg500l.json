@@ -1,0 +1,7 @@
+{
+  "rg500l": {
+    "description": "RG500L-EU cellular link",
+    "read": { "ubus": { "rg500l": ["status"], "network.interface.wan": ["status"] } },
+    "write": { "ubus": { "rg500l": ["up", "down", "redial"] } }
+  }
+}

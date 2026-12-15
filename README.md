@@ -1,45 +1,66 @@
-# RG500L-EU · OpenWrt on MT6890
+# RG500L-EU · Linux 6.18.67 + OpenWrt
 
-移远 RG500L-EU 的 OpenWrt 板级适配与 Linux 6.18 移植。目标硬件为 MT6890、1 GiB NAND、AB256 分区布局，两个 RJ45 的 PHY 地址分别为 1 和 3。
+移远 RG500L-EU 的原生 OpenWrt 移植，板型为 `mediatek/mt6890`。仅适用于已验证的 MT6890、1 GiB NAND、AB256 布局，保留原厂 LK。项目处于开发阶段，不支持空白设备初始化。
 
-## 实机进度
+[架构与改动定位](firmware/README.md) · [实测基线](ROADMAP.md#当前基线和写入保护) · [安装、升级与恢复](firmware/INSTALL.md) · [诊断内核](kernel/README.md)
 
-| 系统 | 已通过 | 验证边界 |
-| --- | --- | --- |
-| [Linux 6.18.67 自编译内核](kernel/README.md) | 5G 注册、IPv4 和 IPv6 各 24/24、DNS、PHY 3 与 USB ECM 公网转发各 5/5 | A 槽限次试启动，PHY 1 待接线。未验证长时间运行 |
-| [OpenWrt 主线用户空间](docs/MAINLINE.md) | B 槽启动和重启、5G 双栈、千兆有线、RNDIS、LuCI、ADB | 保留 Linux 5.15.150 和配套厂商模块 |
-| [OpenWrt 23.05.3 基线](docs/BUILD.md) | 配套内核和模块、两口分别实测千兆收发、USB 和蜂窝联网 | 用于构建和比对 A 槽固件 |
+**本机首次同根卷升级已通过验收。** 新 A 已常驻，正常重启后 USB SSH 和 LuCI 登录通过，六项配置均与升级前一致。5G NR 网页访问由首版 A 单独验证。
 
-6.18 的转发测试覆盖电脑经有线和 USB 分别到公网的 IPv4 ICMP。模组自身完成了双栈探测。试验结束后自动回到已确认的 B 槽。两套内核对网口的编号不同，请按 PHY 地址核对。
+**保留已确认的 B 槽和同机备份。** 本机 A 槽已扩容，勿重做初装包、重跑试启动或再次确认。支持上传的 LuCI 版本仅暂存镜像，[常驻 A 同根卷升级](firmware/INSTALL.md#常驻-a-同根卷升级)由主机专用维护流程执行。LuCI 和命令行的通用在线刷写仍禁用。
 
-## 从源码开始
+## 原生 OpenWrt
 
-克隆后可以直接在 Linux 上运行下列检查。需要 GNU Make、Python 3.11.4 或更高版本、cryptography、设备树编译器及配套工具。
+在 Linux x86_64 上用普通用户进入不含空格的仓库根目录。所有 Make 目标都在主机上运行，不访问设备。[构建依赖](kernel/README.md#从源码构建) · [固定源码版本](firmware/prepare.py) · [全部构建目标](Makefile)
 
 ```sh
 make help
-make test
-make dtbs
+make firmware-qemu FW_JOBS=8
 ```
 
-完整编译还需要[主机依赖与设备输入](docs/BUILD.md)。仓库只包含源码、补丁、版本锁定信息和测试。厂商分区、校准数据、设备标识文件、签名私钥、SDK、离线包和可刷写镜像均留在本机。默认从 `private/input/` 查找原厂输入，也可以指定 `RG_INPUT`。
+`firmware-qemu` 会自动准备源码、编译管理版并在 QEMU 中检查 LuCI、SSH、firewall4 和 UCI。默认并发为 12。**直接运行 `make` 构建 [22-clean 诊断镜像](kernel/README.md)**，需要本机签名材料。
 
-| 命令 | 用途 |
+| 目标 | 用途 |
 | --- | --- |
-| `make compile` | 下载并校验锁定的 SDK 和底包，编译用户态与板级软件包 |
-| `make` | 使用设备输入生成 23.05.3 Matched 基线 |
-| `make mainline-prepare` | 准备并校验主线源码和固定软件包 |
-| `make mainline` | 构建 B 槽主线用户空间 |
-| `make kernel-probe` | 构建 6.18 诊断镜像，执行 QEMU 启动检查 |
-| `make source` | 生成不含本机私有输入的源码归档 |
+| `make firmware-prepare` | 校验 OpenWrt、packages 和 LuCI 源码，装入板型，已有 `.config` 默认保留 |
+| `make firmware-config` | 打开 menuconfig。仅在要用 [firmware/config](firmware/config) 重置配置时加 `RESET_CONFIG=1` |
+| `make firmware-build` | 编译原生系统，生成本地软件源 |
+| `make firmware` | 构建并签验管理版 RAM 试用镜像，输出到 `work/firmware/ram/` |
+| `make vendor` | 从经核验的同机备份提取基带组件 |
+| `make firmware FW_PROFILE=cellular` | 构建自带同机基带组件的 RAM 试用版 |
+| `make firmware-verify` | 复验已有 RAM 镜像的签名和 QEMU 登录 |
 
-以上命令均在电脑执行，不会刷写设备。试启动会覆盖 `boot_a` 并临时断网，请先阅读[试启动与回退条件](kernel/README.md#实机边界)。不同模组不能直接混刷。旧版 [Current 整包](docs/FLASH.md) 有已知故障，[U-Boot 救援实验](recovery/README.md) 单独维护。
+### A 槽镜像
 
-## 代码与来源
+以下目标依赖同机材料。普通试用版使用内存写层，限时持久化试用版使用 UBIFS，两者都在约 300 秒后重启。专用常驻版在人工确认后才取消回退。
 
-- [kernel/](kernel/) 包含 6.18 内核补丁、设备树、驱动、内存启动环境和 5G 验收工具。MT6890 移植参考了 [dpusta 的 T750 工程](https://github.com/dpusta/telstra-5g-modem-2/tree/8adb9009beeb/kernel-port)。
-- [mainline/](mainline/) 锁定 [OpenWrt main 16caa1fe55](https://github.com/openwrt/openwrt/commit/16caa1fe55f188f1a65d4c72a1ceb9aecc1fb451) 并提供主线用户空间构建与验收脚本。
-- [port/](port/) 将 [LG6851F 底包](https://github.com/13179415360/openwrt-mt6990-lg6851f/tree/a40df9a5afb46716dea799acea69f17480df4d82) 适配到 MT6890。[openwrt/](openwrt/) 保留本工程使用的配方、用户态源码、设备树、板级文件及[上游许可](openwrt/COPYING)。
-- [rg500l/](rg500l/) 负责组装固件、签名和镜像比对。[tests/](tests/) 覆盖构建输入、启动槽保护和联网结果校验。
+| 目标 | 用途 |
+| --- | --- |
+| `make firmware-install-image` | 生成[首次安装](firmware/INSTALL.md#首次安装前的准备和只读检查)用的独立根卷、根签名和 boot，输出到 `work/firmware/install/` |
+| `make firmware-persist-image` | 用隔离实验快照副本演练并签验[限时持久化试用版](firmware/PERSISTENCE.md#限时持久化试用) |
+| `make firmware-resident-image` | 按已采集的原厂分区权限构建并签验 [A 槽常驻启动包](firmware/INSTALL.md#a-槽常驻) |
 
-各组件沿用原文件中的版权声明和许可证。固件依赖的厂商组件须由使用者自行提供。
+## 管理与验证
+
+原生系统的 USB ECM 管理地址为 [192.168.77.1](https://192.168.77.1)，LAN 为 [192.168.78.1](https://192.168.78.1)，由 `eth0`（PHY 1）和 `eth1`（PHY 3）组成。LuCI 用户为 `root`，口令保存在 `private/firmware/admin.pass`，SSH 密钥为 `private/firmware/admin`。蜂窝版按 SIM 选择 APN，默认关闭漫游，WAN 使用拨号返回的 `ccmni*` 接口。
+
+- 实机观测　[健康预检](firmware/HEALTH.md) · [可选长稳观测](firmware/SOAK.md)
+- 主机验证　[模拟 NAND 与配置持久化](firmware/PERSISTENCE.md) · [配置迁移](firmware/MIGRATE.md) · [限时试用包离线验签](firmware/UPGRADE.md) · [升级中断纯内存演练](firmware/UPGRADE_SIM.md)
+- 进度与记录　[开发顺序与验收范围](ROADMAP.md#开发顺序) · [历史网口与试用记录](ROADMAP.md#独立根卷两次短时试用) · [22-clean 诊断记录](kernel/README.md#2026-12-14-本机实测)
+
+## 目录与分发
+
+| 目录 | 内容 |
+| --- | --- |
+| [firmware/](firmware/) | 原生板型、设备文件、基带和 LuCI 软件包、NAND 引导、模拟器与主机工具 |
+| [kernel/](kernel/) | 共享驱动、设备树、补丁和诊断镜像构建工具 |
+| [tests/](tests/) | 离线测试。按改动选用对应模块，如 `python3 -B -m unittest tests.test_install`，全套测试用 `make test` |
+| `work/` | 构建缓存和生成树，也保存本机验收与恢复证据，勿整体清空。修改仓库源码，勿直接编辑 `work/firmware/openwrt/` |
+| `.tools/` | 本地工具 |
+| `private/` | 本机凭据、签名材料和同机备份，禁止分发 |
+| `dist/` | 源码包和本机镜像等导出物，勿整体分发 |
+
+`make source` 按[源码清单](kernel/sourcekit.py)导出 `dist/rg500l-linux-6.18.67-source.tar.gz` 和配套的 `.sha256`。源码包不含本机原始日志、凭据、厂商程序或固件镜像。`docs/archive/` 中的历史方案不随包导出。
+
+## 来源
+
+板级移植参考 [dpusta 的 T750 工程](https://github.com/dpusta/telstra-5g-modem-2/tree/8adb9009beeb/kernel-port)。JFFS2 LZMA 补丁与内核版本取自 [OpenWrt main 16caa1fe55](https://github.com/openwrt/openwrt/commit/16caa1fe55f188f1a65d4c72a1ceb9aecc1fb451)。组件沿用原文件的版权声明和许可证，见 [OpenWrt 许可说明](COPYING)。

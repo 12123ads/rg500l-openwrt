@@ -1,0 +1,25 @@
+#!/bin/sh
+# A small local cache keeps HTTP requests off the modem's AT channel.
+. /usr/share/libubox/jshn.sh
+umask 077
+dir=/tmp/rg500l
+at() { timeout 4 chroot /modemroot /usr/bin/mipc_wan_cli --at_cmd "$1" 2>/dev/null | tr -d '\r'; }
+while sleep 5; do
+	[ "$(cat "$dir/modem" 2>/dev/null)" = ready ] || continue
+	pin=$(at 'AT+CPIN?' | awk '/^\+CPIN: / {print $2;exit}')
+	case "$pin" in READY) sim=ready;; SIM) sim=locked;; *) sim=unknown;; esac
+	radio=$(at 'AT+COPS?' | awk '/^\+COPS: / {print;exit}')
+	op=$(echo "$radio" | cut -d'"' -f2 | cut -c 1-35)
+	case "$op" in *+COPS*|*[!A-Za-z0-9._\ -]*) op="";; esac
+	rat=$(echo "$radio"|awk -F, 'NF==4 && $4~/^[0-9]+$/ {print $4}')
+	strength=$(at 'AT+CSQ'|awk -F'[: ,]+' '/^\+CSQ:/ && $2~/^[0-9]+$/ && $2<=31 {print $2}')
+	json_init
+	json_add_string sim "$sim"
+	json_add_string operator "$op"
+	json_add_string rat "$rat"
+	json_add_string csq "$strength"
+	json_add_int time "$(cut -d. -f1 /proc/uptime)"
+	json_dump > "$dir/radio.new"
+	mv "$dir/radio.new" "$dir/radio"
+	sleep 20
+done

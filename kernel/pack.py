@@ -1,33 +1,27 @@
-"""Self-built Image -> signed Android boot v2. No device access."""
+"""Build and verify the RG500L-EU boot_a image without accessing a device."""
+import argparse
 import gzip
+import hashlib
 import os
+from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
-from pathlib import Path
 
-from rg500l import ROOT, board, firmware, matched, mtk, vendor
-from rg500l.rootfs import require
+from . import mtk
+from .mtk import require
 
-HERE = ROOT / "kernel"
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 OUT = ROOT / "work/rgkernel"
 BOOT = OUT / "boot-verified.img"
 VERSION = b"6.18.67-rg500l"
+PAGE = 2048
+BOOT_SIZE = 32 << 20
 
 
-def device_tree(tmp):
-    # Same 50 MTDs, including the tail reserved by the existing PMT.
-    parts = vendor.partitions(vendor.DATA, None)
-    nodes = ['partitions { compatible = "fixed-partitions"; #address-cells = <1>; #size-cells = <1>;']
-    for name, (start, size) in parts.items():
-        nodes.append(f'partition@{start:x} {{ label = "{name}"; reg = <0x{start:x} 0x{size:x}>; read-only; }};')
-    nodes.append("};")
-    (tmp / "ab256.dtsi").write_text("\n".join(nodes))
-    dtb = tmp / "rg500l.dtb"
-    subprocess.run(["dtc", "-q", "-i", tmp, "-i", board.TARGET / "dts", "-I", "dts", "-O", "dtb",
-                    "-o", dtb, HERE / "rg500l.dts"], check=True)
-    return dtb.read_bytes()
+def device_tree():
+    return subprocess.check_output(["dtc", "-q", "-I", "dts", "-O", "dtb", HERE / "rg500l.dts"])
 
 
 def check_image(image):
@@ -44,51 +38,63 @@ def check_image(image):
         require(option in ik.splitlines(), repr(option))
 
 
+def unsigned(kernel, dtb):
+    """LK expects Android v2, one DT entry and no external ramdisk or second stage."""
+    table = struct.pack(">16I", 0xd7b7ab1e, 64 + len(dtb), 32, 32, 1, 32, PAGE, 0,
+                        len(dtb), 64, 0, 0, 0, 0, 0, 0) + dtb
+    boot_id = hashlib.sha1(usedforsecurity=False)
+    for section in (kernel, b"", b"", b"", table):
+        boot_id.update(section)
+        boot_id.update(struct.pack("<I", len(section)))
+    header = bytearray(PAGE)
+    struct.pack_into("<8s10I16s512s32s", header, 0, b"ANDROID!", len(kernel), 0x40080000,
+                     0, 0x41000000, 0, 0x40f00000, 0x42f00000, PAGE, 2, 0x20000,
+                     b"mt6890", b"bootopt=64S3,32N2,64N2 ", boot_id.digest())
+    struct.pack_into("<IQIIQ", header, 1632, 0, 0, 1660, len(table), 0x41f00000)
+    payload = kernel.ljust(mtk.align(len(kernel), PAGE), b"\0")
+    payload += table.ljust(mtk.align(len(table), PAGE), b"\0")
+    return bytes(header), payload
+
+
 def verify(boot):
-    require(len(boot) < 32 << 20, "A boot partition size")
-    (header, data, _), = mtk.segments(boot, "boot")
-    require(mtk.u32(header, 12) == 0x40080000 and mtk.u32(header, 32) == 0x42f00000,
-            "LK addresses")
-    length = mtk.u32(header, 8)
-    kernel = data[:length]
-    start = mtk.align(length, 2048)
-    table = data[start:start + mtk.u32(header, 1648)]
-    require(board.boot_id(kernel, table) == header[576:596], "boot ID")
-    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
-        require(mtk.boot_tree(boot) == device_tree(Path(tmp)), "wrong board tree")
+    require(PAGE < len(boot) < BOOT_SIZE, "A boot partition size")
+    length = mtk.u32(boot, 8)
+    require(0 < length < len(boot) - PAGE, "invalid kernel length")
+    kernel = boot[PAGE:PAGE + length]
+    header, payload = unsigned(kernel, device_tree())
+    require(boot[:PAGE] == header, "wrong Android v2 header or boot ID")
+    require(boot[PAGE:PAGE + len(payload)] == payload, "wrong board tree or padding")
+    mtk.check_pair(boot[PAGE + len(payload):], payload, header)
     image = gzip.decompress(kernel)
     require(image == (OUT / "Image").read_bytes(), "different Image")
     check_image(image)
     return image
 
 
-def pack():
+def sign():
+    image = (OUT / "Image").read_bytes()
+    check_image(image)
+    header, payload = unsigned(gzip.compress(image, compresslevel=9, mtime=0), device_tree())
+    signer = mtk.TestSigner(ROOT / "private/keys")
+    template = (ROOT / "private/vendor/boot.cert").read_bytes()
+    return header + payload + signer.sign_pair(template, payload, header)
+
+
+def pack(verify_only=False):
     os.umask(0o077)
-    tool = matched.COMPILED / matched.BOOT_TOOL
-    require(firmware.digest(tool) == "e2ea6f2824d6068a823847ec4d6e29178c2d1d6f28028025d611c24945679007",
-            "wrong boot image tool")
-    check_image((OUT / "Image").read_bytes())
+    boot = BOOT.read_bytes() if verify_only else sign()
     with tempfile.TemporaryDirectory(dir=OUT) as folder:
         temp = Path(folder)
-        dtb = device_tree(temp)
-        table = bytearray((vendor.DATA / "table.header").read_bytes())
-        struct.pack_into(">I", table, 4, 64 + len(dtb))
-        struct.pack_into(">I", table, 32, len(dtb))
-        (temp / "dt.img").write_bytes(table + dtb)
-        subprocess.run([sys.executable, tool, "--meta", matched.PROFILE / "boot-v2.json",
-                        "--kernel", OUT / "Image", "--dtb", temp / "dt.img",
-                        "--out", temp / "boot.img"], check=True)
-        raw = (temp / "boot.img").read_bytes()
-        sig = mtk.TestSigner(firmware.KEYS).sign_pair((vendor.DATA / "boot.cert").read_bytes(),
-                                                     raw[2048:], raw[:2048])
-        boot = raw + sig
         (temp / "Image").write_bytes(verify(boot))
         subprocess.run(["bash", HERE / "qemu.sh", temp / "Image"], check=True)
-        candidate = temp / BOOT.name
-        candidate.write_bytes(boot)
-        candidate.replace(BOOT)
-        print("PASS: signed boot, DTB, Image and QEMU", firmware.digest(BOOT))
+        if not verify_only:
+            candidate = temp / BOOT.name
+            candidate.write_bytes(boot)
+            candidate.replace(BOOT)
+    print("PASS: signed boot, DTB, Image and QEMU", hashlib.sha256(boot).hexdigest())
 
 
 if __name__ == "__main__":
-    pack()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify", action="store_true", help="check the existing boot image")
+    pack(parser.parse_args().verify)

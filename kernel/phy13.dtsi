@@ -1,0 +1,46 @@
+// RG500L-EU-AA Ethernet wiring.
+/include/ "mt6890.dtsi"
+
+/ {
+	compatible = "mediatek,evb6890v1_64_cpe", "mediatek,mt6890", "cyber,rg500l-eu-aa";
+
+	sgmiisys@10060000 { mediatek,physpeed = "auto"; };
+	sgmiisys@10070000 { mediatek,physpeed = "auto"; };
+
+	ethernet@15100000 {
+		mac@0 { phy-handle = <&addr1>; };
+		mac@1 {
+			phy-mode = "sgmii";
+			phy-handle = <&addr3>;
+			/delete-node/ fixed-link;
+		};
+		mdio-bus {
+			/delete-node/ mac0_eth;
+			// ADDR1_3b001
+			addr1: eth-phy@1 {
+				compatible = "ethernet-phy-id001c.c849";
+				reg = <1>;
+				phy-mode = "sgmii";
+				link-gpios = <2 63 0>;
+				reset-gpios = <2 64 1>;
+				reset-assert-us = <15000>;
+				reset-deassert-us = <500000>;
+				full-duplex;
+				pause;
+				phandle = <0x75>;
+			};
+			// ADDR3_3b011
+			addr3: eth-phy@3 {
+				compatible = "ethernet-phy-id001c.c849";
+				reg = <3>;
+				phy-mode = "sgmii";
+				link-gpios = <2 65 0>;
+				reset-gpios = <2 66 1>;
+				reset-assert-us = <15000>;
+				reset-deassert-us = <500000>;
+				full-duplex;
+				pause;
+			};
+		};
+	};
+};

@@ -5,11 +5,11 @@ cd "$(dirname "$0")/.."
 . kernel/env.sh
 here=$PWD
 cd work/upstream
-awk '$2 ~ /^downloads\/(base|target)\// {print}' ../../mainline/inputs.sha256 | sha256sum -c --quiet -
+awk '$2 ~ /^downloads\/(base|target)\// {print}' ../../kernel/inputs.sha256 | sha256sum -c --quiet -
 tmp=$(mktemp -d "$out/apk.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp"/{cache,keys,system}
-cp "$here/mainline/keys/openwrt-snapshots.pub" "$tmp/keys/openwrt-snapshots.pem"
+cp "$here/kernel/openwrt-snapshots.pub" "$tmp/keys/openwrt-snapshots.pem"
 "$STAGING_DIR/host/bin/apk" --keys-dir "$tmp/keys" --arch aarch64_cortex-a53 \
     --repositories-file /dev/null --no-network -X "$PWD/downloads/target/packages.adb" \
     -X "$PWD/downloads/base/packages.adb" --root "$tmp/system" --no-logfile --cache-dir "$tmp/cache" \
