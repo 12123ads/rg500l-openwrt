@@ -1,0 +1,49 @@
+--- a/lib/upgrade/stage2
++++ b/lib/upgrade/stage2
+@@ -162,9 +162,8 @@
+ 
+ echo 3 > /proc/sys/vm/drop_caches
+ 
+-if [ -n "$IMAGE" ] && type 'platform_pre_upgrade' >/dev/null 2>/dev/null; then
+-	platform_pre_upgrade "$IMAGE"
+-fi
++[ -n "$IMAGE" ] && type 'platform_pre_upgrade' >/dev/null 2>/dev/null || exit 1
++platform_pre_upgrade "$IMAGE" || exit 1
+ 
+ if [ -n "$(rootfs_type)" ]; then
+ 	v "Switching to ramdisk..."
+@@ -172,4 +171,6 @@
+ fi
+ 
+ # Exec new shell from ramfs
+-exec /bin/busybox ash -c "$COMMAND"
++[ "$COMMAND" = /lib/upgrade/do_stage2 ] || exit 1
++exec /bin/busybox ash /lib/upgrade/do_stage2
++exit 1
+--- a/lib/upgrade/do_stage2
++++ b/lib/upgrade/do_stage2
+@@ -5,21 +5,6 @@
+ include /lib/upgrade
+ 
+ v "Performing system upgrade..."
+-if type 'platform_do_upgrade' >/dev/null 2>/dev/null; then
+-	platform_do_upgrade "$IMAGE"
+-else
+-	default_do_upgrade "$IMAGE"
+-fi
+-
+-if [ -n "$UPGRADE_BACKUP" ] && type 'platform_copy_config' >/dev/null 2>/dev/null; then
+-	platform_copy_config
+-fi
+-
+-v "Upgrade completed"
+-sleep 1
+-
+-v "Rebooting system..."
+-umount -a
+-reboot -f
+-sleep 5
+-echo b 2>/dev/null >/proc/sysrq-trigger
++type platform_do_upgrade >/dev/null 2>&1 || exit 1
++platform_do_upgrade "$IMAGE"
++exit 1

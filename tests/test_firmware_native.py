@@ -29,6 +29,7 @@ class Profile(unittest.TestCase):
                          "CONFIG_KERNEL_DEVTMPFS=y", "CONFIG_PACKAGE_firewall4=y"} <= config)
         board=(HERE/"target/config-6.18").read_text().splitlines()
         for option in ("UBIFS_FS","USB_CONFIGFS_ECM","MTK_ECCCI_DRIVER","MTD_UBI",
+                       "POWER_RESET","REBOOT_MODE","SYSCON_REBOOT_MODE",
                        "REALTEK_PHY","MTK_NET_CCMNI","MEDIATEK_WATCHDOG","PSTORE_CONSOLE"):
             self.assertIn("CONFIG_"+option+"=y",board)
         self.assertNotIn("CONFIG_MTD_NAND_NANDSIM=y",board)

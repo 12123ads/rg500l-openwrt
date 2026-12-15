@@ -2,6 +2,9 @@
 # Install the RG500L subtarget into an extracted OpenWrt tree.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ -n ${RG_FULL_PROFILE:-} ]]; then
+    python3 -B -m firmware.full.build
+fi
 tree=$PWD/work/firmware/openwrt
 platform=$tree/target/linux/mediatek
 board=$platform/mt6890
@@ -18,6 +21,7 @@ cp kernel/mt6890-usb.h "$drivers/pmdomain/mediatek/"
 cp kernel/patches/*.patch "$board/patches-6.18/"
 cp -a firmware/files/. "$tree/files/"
 cp -a firmware/packages/. "$tree/package/"
+install -Dm644 firmware/target/procd-download.patch "$tree/package/system/procd/patches/980-rg-download.patch"
 if [[ ! -e "$tree/.config" || ${RESET_CONFIG:-0} == 1 ]]; then cp firmware/config "$tree/.config"; fi
 printf 'r39359-16caa1fe55\n' >"$tree/version"
 if [[ -f work/upstream/linux-6.18.67.tar.xz && ! -f "$tree/dl/linux-6.18.67.tar.xz" ]]; then cp --reflink=auto work/upstream/linux-6.18.67.tar.xz "$tree/dl/"; fi
@@ -26,8 +30,15 @@ cp -a firmware/target/base-files "$board/"
 # OpenWrt uses the first compatible for board identification.
 sed -i 's/"mediatek,evb6890v1_64_cpe", "mediatek,mt6890", "cyber,rg500l-eu-aa"/"cyber,rg500l-eu-aa", "mediatek,evb6890v1_64_cpe", "mediatek,mt6890"/' "$board/dts/phy13.dtsi"
 sed -i 's/ ubi.mtd=28 ubi.block=0,0//g' "$board/dts/rg500l.dts"
-python3 -B -m firmware.identity
+if [[ ${RG_FULL_PROFILE:-} == aonly ]]; then
+    python3 -B -m firmware.full.production --provision
+else
+    python3 -B -m firmware.identity
+fi
 cp firmware/target/{prepare.mk,prepare-network.sh,ppe-api.diff} "$board/"
 if ! grep -q 'include $(PLATFORM_DIR)/mt6890/prepare.mk' "$platform/Makefile"; then
     sed -i '/^$(eval $(call BuildTarget))/i include $(PLATFORM_DIR)/mt6890/prepare.mk' "$platform/Makefile"
+fi
+if [[ -n ${RG_FULL_PROFILE:-} ]]; then
+    python3 -B -m firmware.full.install
 fi

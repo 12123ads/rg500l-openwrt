@@ -46,6 +46,8 @@ def fetch(name, revision, digest):
 
 
 def prepare():
+    from .full.build import guard
+    guard()
     if any(c.isspace() for c in str(TOP)):
         raise RuntimeError("OpenWrt needs a build path without spaces")
     for name, pair in SOURCES.items():

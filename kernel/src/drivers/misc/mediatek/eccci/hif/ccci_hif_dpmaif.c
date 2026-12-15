@@ -161,6 +161,33 @@ TRACE_EVENT(ccci_skb_rx,
 );
 #endif
 #endif
+
+/* Device memory must not reach the normal RAM dumper. Its byte-copy tail
+ * can become an unaligned 64-bit load on arm64 (e.g. the last 12 WDMA bytes).
+ */
+static void dpmaif_dump_mmio(int md_id, int buf_type, void __iomem *base, int len)
+{
+	int offset;
+
+	if (!base || len <= 0 || !IS_ALIGNED((unsigned long)base, sizeof(u32)) ||
+	    !IS_ALIGNED(len, sizeof(u32)))
+		return;
+
+	ccci_dump_write(md_id, buf_type, 0, "Base:%lx\n", (unsigned long)base);
+	for (offset = 0; offset < len; ) {
+		u32 row[4] = {};
+		int start = offset;
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(row) && offset < len; i++) {
+			row[i] = dpmaif_read32(base, offset);
+			offset += sizeof(u32);
+		}
+		ccci_dump_write(md_id, buf_type, 0, "%03X: %08X %08X %08X %08X\n",
+				start, row[0], row[1], row[2], row[3]);
+	}
+}
+
 static void dpmaif_dump_register(struct hif_dpmaif_ctrl *hif_ctrl, int buf_type)
 {
 	if (hif_ctrl->dpmaif_state == HIFDPMAIF_STATE_PWROFF
@@ -172,71 +199,81 @@ static void dpmaif_dump_register(struct hif_dpmaif_ctrl *hif_ctrl, int buf_type)
 
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF Tx pdn register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
 		hif_ctrl->dpmaif_pd_ul_base + DPMAIF_PD_UL_ADD_DESC,
 		DPMAIF_PD_UL_ADD_DESC_CH4 - DPMAIF_PD_UL_ADD_DESC + 4);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF Tx ao register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+#if defined(_DPMAIF_GEN98_CODA_)
+	/* Gen98 places the weight register before channel status in SRAM. */
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
+		hif_ctrl->dpmaif_ao_ul_sram_base + DPMAIF_AO_UL_CH_WEIGHT1,
+		DPMAIF_AO_UL_CHNL0_STA - DPMAIF_AO_UL_CH_WEIGHT1 + 4);
+#else
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
 		hif_ctrl->dpmaif_ao_ul_base + DPMAIF_AO_UL_CHNL0_STA,
 		DPMAIF_AO_UL_CH_WEIGHT1 - DPMAIF_AO_UL_CHNL0_STA + 4);
+#endif
 
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF Rx pdn register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
 		hif_ctrl->dpmaif_pd_dl_base + DPMAIF_PD_DL_BAT_INIT,
 		DPMAIF_PD_DL_DBG_STA14 - DPMAIF_PD_DL_BAT_INIT + 4);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF Rx ao register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
+#if defined(_DPMAIF_GEN98_CODA_)
+		hif_ctrl->dpmaif_ao_dl_sram_base + DPMAIF_AO_DL_PKTINFO_CONO,
+#else
 		hif_ctrl->dpmaif_ao_dl_base + DPMAIF_AO_DL_PKTINFO_CONO,
+#endif
 		DPMAIF_AO_DL_REORDER_THRES - DPMAIF_AO_DL_PKTINFO_CONO + 4);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF dma_rd config register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
-		hif_ctrl->dpmaif_pd_dl_base + 0x100, 0xC4);
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
+		hif_ctrl->dpmaif_pd_rdma_base, 0xC4);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF dma_wr config register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
-		hif_ctrl->dpmaif_pd_dl_base + 0x200, 0x58 + 4);
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
+		hif_ctrl->dpmaif_pd_wdma_base, 0x58 + 4);
 
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF MISC pdn register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
 		hif_ctrl->dpmaif_pd_misc_base + DPMAIF_PD_AP_UL_L2TISAR0,
 		DPMAIF_AP_MISC_APB_DBG_SRAM - DPMAIF_PD_AP_UL_L2TISAR0 + 4);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF MISC ao register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
 		hif_ctrl->dpmaif_ao_md_dl_base + DPMAIF_MISC_AO_CFG0,
 		DPMAIF_AXI_MAS_SECURE - DPMAIF_MISC_AO_CFG0 + 4);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump MD DPMAIF MISC pd register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
 		hif_ctrl->dpmaif_pd_md_misc_base + DPMAIF_PD_MD_IP_BUSY,
 		DPMAIF_PD_MD_IP_BUSY_MASK - DPMAIF_PD_MD_IP_BUSY + 4);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF reorder pd register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
 		hif_ctrl->dpmaif_pd_ul_base + 0x540,
 		0xBC);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump MD DPMAIF reorder pd register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
 		hif_ctrl->dpmaif_pd_md_misc_base + 0x100,
 		0xCC);
 
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF SRAM pdn register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
-		hif_ctrl->dpmaif_pd_sram_base + 0x00,
-		0x1FF + 4);
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
+		hif_ctrl->dpmaif_pd_sram_base, 0x200);
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump SW CG register\n");
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
-		(void *)(infra_ao_base + SW_CG_2_STA), 0x0F);
-	ccci_util_mem_dump(hif_ctrl->md_id, buf_type,
-		(void *)(infra_ao_base + SW_CG_3_STA), 0x0F);
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
+		infra_ao_base + SW_CG_2_STA, 0x10);
+	dpmaif_dump_mmio(hif_ctrl->md_id, buf_type,
+		infra_ao_base + SW_CG_3_STA, 0x10);
 }
 
 void dpmaif_dump_reg(void)

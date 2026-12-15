@@ -34,6 +34,7 @@ firmware/disk.py
 firmware/early.c
 firmware/exercise.py
 firmware/feed.py
+firmware/fullimage.py
 firmware/health.py
 firmware/identity.py
 firmware/image.py
@@ -75,11 +76,33 @@ firmware/files/lib/preinit/01_rg500l_trial
 firmware/files/lib/preinit/05_set_preinit_iface
 firmware/files/lib/upgrade/platform.sh
 
+firmware/full/build.py
+firmware/full/config.sh
+firmware/full/early.py
+firmware/full/inputs.py
+firmware/full/install.py
+firmware/full/lkverify.h
+firmware/full/luci.patch
+firmware/full/platform.sh
+firmware/full/procd-failure.patch
+firmware/full/production.py
+firmware/full/rg-full-restore
+firmware/full/rgfull.c
+firmware/full/rgfull.h
+firmware/full/spflash.py
+firmware/full/stage2.patch
+firmware/full/sysupgrade.patch
+firmware/full/verify.c
+firmware/full/write.c
+
 firmware/nand/01_rg500l_resident
+firmware/nand/aonlyboot.h
 firmware/nand/confirm.c
+firmware/nand/mt6880-aonly.patch
 firmware/nand/mt6880-pio.patch
 firmware/nand/mt6880-resident.patch
 firmware/nand/mt6880-ubi.patch
+firmware/nand/persistboot-aonly.patch
 firmware/nand/persistboot.c
 firmware/nand/probe.c
 firmware/nand/returnb.c
@@ -103,6 +126,10 @@ firmware/packages/rg500l-modem/files/usr/libexec/rpcd/rg500l
 firmware/packages/rg500l-modem/files/usr/share/rpcd/acl.d/rg500l.json
 
 firmware/sim/common.h
+firmware/sim/full.py
+firmware/sim/fullguest.py
+firmware/sim/fullinit.c
+firmware/sim/fullweb.py
 firmware/sim/init.c
 firmware/sim/medium.h
 firmware/sim/migration.py
@@ -119,6 +146,7 @@ firmware/target/mt6890.mk
 firmware/target/ppe-api.diff
 firmware/target/prepare-network.sh
 firmware/target/prepare.mk
+firmware/target/procd-download.patch
 firmware/target/target.mk
 
 kernel/README.md
@@ -161,10 +189,30 @@ kernel/files/storage
 kernel/files/usb
 
 tests/__init__.py
+tests/fullguard.c
+tests/fullprocd.c
+tests/fullverify.c
+tests/fullwrite.c
 tests/test_aonly.py
 tests/test_bench.py
 tests/test_boot.py
+tests/test_download.py
 tests/test_firmware_native.py
+tests/test_fullcli.py
+tests/test_fullearly.py
+tests/test_fullguard.py
+tests/test_fullguest.py
+tests/test_fullimage.py
+tests/test_fullinit.py
+tests/test_fullinputs.py
+tests/test_fullinstall.py
+tests/test_fullluci.py
+tests/test_fullprocd.py
+tests/test_fullsim.py
+tests/test_fullspflash.py
+tests/test_fullupgrade.py
+tests/test_fullverify.py
+tests/test_fullwrite.py
 tests/test_health.py
 tests/test_install.py
 tests/test_kernel_5g.py

@@ -1,0 +1,104 @@
+--- a/state.c
++++ b/state.c
+@@ -24,6 +24,7 @@
+ #include "container.h"
+ #include "procd.h"
++#include "rg-download.h"
+ #include "syslog.h"
+ #include "plug/hotplug.h"
+ #include "watchdog.h"
+ #include "service/service.h"
+@@ -111,7 +112,7 @@
+ 	 * in linux/kernel/sys.c, which can cause the machine to panic when
+ 	 * the init process exits... */
+ 	if (!vfork()) { /* child */
+-		reboot(reboot_event);
++		rg_reboot(reboot_event);
+ 		_exit(EXIT_SUCCESS);
+ 	}
+ 
+--- a/system.c
++++ b/system.c
+@@ -31,6 +31,8 @@
+ #include <libubox/uloop.h>
+ 
++#include "container.h"
+ #include "procd.h"
++#include "rg-download.h"
+ #include "sysupgrade.h"
+ #include "watchdog.h"
+ #include "service/service.h"
+@@ -484,6 +486,19 @@
+ 	return 0;
+ }
+ 
++static int system_reboot_download(struct ubus_context *ctx, struct ubus_object *obj,
++				  struct ubus_request_data *req, const char *method,
++				  struct blob_attr *msg)
++{
++	if (msg && blob_len(msg))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (is_container() || !rg_download_ready())
++		return UBUS_STATUS_NOT_SUPPORTED;
++
++	procd_shutdown(RG_DOWNLOAD_EVENT);
++	return 0;
++}
++
+ enum {
+ 	WDT_FREQUENCY,
+ 	WDT_TIMEOUT,
+@@ -882,6 +897,7 @@
+ 	UBUS_METHOD_NOARG("board", system_board),
+ 	UBUS_METHOD_NOARG("info",  system_info),
+ 	UBUS_METHOD_NOARG("reboot", system_reboot),
++	UBUS_METHOD_NOARG("reboot_download", system_reboot_download),
+ 	UBUS_METHOD("watchdog", watchdog_set, watchdog_policy),
+ 	UBUS_METHOD("signal", proc_signal, signal_policy),
+ 	UBUS_METHOD("validate_firmware_image", validate_firmware_image, validate_firmware_image_policy),
+--- /dev/null
++++ b/rg-download.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++#include <arpa/inet.h>
++#include <fcntl.h>
++#include <linux/reboot.h>
++#include <stdint.h>
++#include <sys/reboot.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++/* Follow the binding, not just the DT node. The old kernel has the node too. */
++#define RG_MODE "/sys/bus/platform/drivers/syscon-reboot-mode/10007000.watchdog:reboot-mode/of_node/"
++#define RG_DOWNLOAD_EVENT ((int)LINUX_REBOOT_CMD_RESTART2)
++
++static inline int rg_mode_value(const char *path, uint32_t expected)
++{
++	uint32_t value;
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++
++	if (fd < 0)
++		return 0;
++
++	ssize_t n = read(fd, &value, sizeof(value));
++
++	return close(fd) == 0 && n == sizeof(value) && ntohl(value) == expected;
++}
++
++static inline int rg_download_ready(void)
++{
++	return rg_mode_value(RG_MODE "offset", 0x24) &&
++	       rg_mode_value(RG_MODE "mask", 0x0f) &&
++	       rg_mode_value(RG_MODE "mode-download", 9);
++}
++
++static inline int rg_reboot(int event)
++{
++	if (event != RG_DOWNLOAD_EVENT)
++		return reboot(event);
++
++	return syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
++		       LINUX_REBOOT_CMD_RESTART2, "download");
++}

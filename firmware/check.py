@@ -144,6 +144,7 @@ def guest(cmd, env, sshport, log, seconds=135):
                 time.sleep(1)
             else:
                 raise TimeoutError(f"guest SSH or services unavailable, see {log}")
+            run.wait_for_exit = proc.wait
             yield run
         finally:
             if proc.poll() is None:

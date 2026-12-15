@@ -30,6 +30,9 @@ help:
 	  '  make firmware-resident-image  按已采集的原厂分区权限构建并签验常驻启动包' \
 	  '' \
 	  '模拟 NAND 与隔离实验' \
+	  '  make firmware-sysupgrade-qemu 隔离构建并验证单槽完整升级（仅 QEMU）' \
+	  '  make firmware-sysupgrade      用受控单槽输入生成并复验发布包' \
+	  '  make firmware-spflash         在隔离目录构建同机过渡启动包和完整升级包，不连接设备' \
 	  '  make firmware-sim             构建模拟内核，验证 UBIFS 和单块擦写' \
 	  '  make firmware-replay          用已签名的 A 槽包验证跨启动恢复' \
 	  '  make firmware-persistent      模拟配置保留和恢复出厂' \
@@ -82,6 +85,20 @@ FW_PROFILE ?= management
 FW_TREE = work/firmware/openwrt
 FW_ENV = SOURCE_DATE_EPOCH=1797201928 DOWNLOAD_MIRROR=https://sources.openwrt.org
 
+.PHONY: firmware-sysupgrade firmware-sysupgrade-qemu firmware-spflash
+firmware-spflash:
+	@test -n "$(FACTORY)" && test -n "$(OUTPUT)" && test -n "$(RELEASE_SECRET)" && test -n "$(RELEASE_PUBLIC)" || { echo 'STOP: missing transition arguments' >&2; exit 2; }
+	python3 -B -m firmware.full.production --factory "$(FACTORY)" --output "$(OUTPUT)" \
+		--secret-key "$(RELEASE_SECRET)" --public-key "$(RELEASE_PUBLIC)" --jobs "$(FW_JOBS)"
+
+firmware-sysupgrade-qemu:
+	python3 -B -m firmware.sim.full --jobs "$(FW_JOBS)"
+
+firmware-sysupgrade:
+	@test -n "$(AONLY_DIR)" && test -n "$(RELEASE_SECRET)" && test -n "$(RELEASE_PUBLIC)" && test -n "$(OUTPUT)" || { echo 'STOP: missing release arguments' >&2; exit 2; }
+	$(FW_ENV) python3 -B -m firmware.fullimage pack --input "$(AONLY_DIR)" --secret-key "$(RELEASE_SECRET)" --public-key "$(RELEASE_PUBLIC)" "$(OUTPUT)"
+	$(FW_ENV) python3 -B -m firmware.fullimage verify --public-key "$(RELEASE_PUBLIC)" "$(OUTPUT)"
+
 firmware-prepare:
 	$(FW_ENV) python3 -m firmware.prepare
 
@@ -89,11 +106,22 @@ firmware-config: firmware-prepare
 	+$(FW_ENV) $(MAKE) -C $(FW_TREE) menuconfig
 
 firmware-build: firmware-prepare
+ifeq ($(RG_FULL_PROFILE),aonly)
+	@test "$(FW_PROFILE)" = cellular
+	python3 -B -m firmware.full.production --cellular
+else
 	python3 -m firmware.stage "$(FW_PROFILE)"
+endif
 	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) download
 	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) world
 	python3 -m firmware.feed
+ifneq ($(strip $(RG_FULL_PROFILE)),)
+	python3 -B -m firmware.full.install --link
+endif
 	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) package/install
+ifneq ($(strip $(RG_FULL_PROFILE)),)
+	python3 -B -m firmware.full.install --check
+endif
 	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) target/install
 
 firmware-qemu: firmware-build

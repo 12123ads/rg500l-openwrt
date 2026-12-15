@@ -1,0 +1,209 @@
+--- a/upgraded/upgraded.c
++++ b/upgraded/upgraded.c
+@@ -15,8 +15,10 @@
+ #define _GNU_SOURCE
+ 
+ #include <sys/reboot.h>
++#include <sys/wait.h>
+ 
+ #include <fcntl.h>
++#include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -31,35 +33,173 @@
+ #define O_PATH		010000000
+ #endif
+ 
++/*
++ * Fixed failure markers for the stage-2 handoff.  A failed handoff never
++ * reboots: PID 1 stays in uloop with the watchdog started by watchdog_init().
++ */
++#define RG_PHASE_FORK	"fork"
++#define RG_PHASE_EXEC	"exec"
++#define RG_PHASE_STAGE2	"stage2"
++#define RG_PHASE_SIGNAL	"signal"
++#define RG_PHASE_LOST	"lost"
++#define RG_GUARD_MS	1000
++
+ static struct uloop_process upgrade_proc;
++static struct uloop_timeout upgrade_guard;
++static int upgrade_exec_fd = -1;
++static int upgrade_exec_status = -1;
++static bool upgrade_done;
++static bool upgrade_ok;
++static bool upgrade_reported;
+ unsigned int debug = 2;
+ 
++static void upgrade_stop(const char *phase)
++{
++	if (upgrade_reported)
++		return;
++
++	upgrade_reported = true;
++	fprintf(stderr, "RG-FULL STOP %s\n", phase);
++	fflush(stderr);
++}
++
++/* 0: exec replaced stage 2, >0: errno reported by the child, -1: unknown */
++static int upgrade_exec_check(void)
++{
++	ssize_t length;
++	int error = 0;
++
++	if (upgrade_exec_status >= 0)
++		return upgrade_exec_status;
++	if (upgrade_exec_fd < 0)
++		return -1;
++
++	do {
++		length = read(upgrade_exec_fd, &error, sizeof(error));
++	} while (length < 0 && errno == EINTR);
++
++	if (length == 0)
++		upgrade_exec_status = 0;
++	else if (length == (ssize_t)sizeof(error))
++		upgrade_exec_status = error ? error : EIO;
++	else if (length < 0)
++		upgrade_exec_status = errno ? errno : EIO;
++	else
++		upgrade_exec_status = EIO;
++
++	close(upgrade_exec_fd);
++	upgrade_exec_fd = -1;
++
++	return upgrade_exec_status;
++}
++
+ static void upgrade_proc_cb(struct uloop_process *proc, int ret)
+ {
+-	if (ret)
+-		fprintf(stderr, "sysupgrade aborted with return code: %d\n", ret);
+-	uloop_end();
++	int error;
++
++	(void)proc;
++	upgrade_done = true;
++	uloop_timeout_cancel(&upgrade_guard);
++
++	error = upgrade_exec_check();
++	if (error != 0) {
++		if (error > 0)
++			fprintf(stderr, "Failed to exec sysupgrade: %s\n", strerror(error));
++		else
++			fprintf(stderr, "Failed to confirm sysupgrade exec\n");
++		upgrade_stop(RG_PHASE_EXEC);
++		return;
++	}
++
++	if (WIFEXITED(ret) && WEXITSTATUS(ret) == 0) {
++		upgrade_ok = true;
++		uloop_end();
++		return;
++	}
++
++	if (WIFSIGNALED(ret)) {
++		fprintf(stderr, "sysupgrade aborted with signal: %d\n", WTERMSIG(ret));
++		upgrade_stop(RG_PHASE_SIGNAL);
++		return;
++	}
++
++	if (WIFEXITED(ret))
++		fprintf(stderr, "sysupgrade aborted with return code: %d\n", WEXITSTATUS(ret));
++	else
++		fprintf(stderr, "sysupgrade aborted with wait status: %d\n", ret);
++	upgrade_stop(RG_PHASE_STAGE2);
+ }
+ 
++static void upgrade_guard_cb(struct uloop_timeout *timeout)
++{
++	pid_t pid;
++	int status;
++
++	if (upgrade_done)
++		return;
++
++	pid = waitpid(upgrade_proc.pid, &status, WNOHANG);
++	if (pid == upgrade_proc.pid) {
++		/* Reaped before uloop could report it; use the real status. */
++		uloop_process_delete(&upgrade_proc);
++		upgrade_proc_cb(&upgrade_proc, status);
++		return;
++	}
++	if (pid == 0 || (pid < 0 && errno == EINTR)) {
++		uloop_timeout_set(timeout, RG_GUARD_MS);
++		return;
++	}
++
++	/* ECHILD or another error: the result of this run is unknowable. */
++	status = errno;
++	uloop_process_delete(&upgrade_proc);
++	upgrade_done = true;
++	fprintf(stderr, "sysupgrade process lost: %s\n", strerror(status));
++	upgrade_stop(RG_PHASE_LOST);
++}
++
+ static void sysupgrade(char *path, char *command)
+ {
+ 	char *args[] = { "/lib/upgrade/stage2", path, command, NULL };
++	int exec_pipe[2];
+ 
++	upgrade_guard.cb = upgrade_guard_cb;
++
++	if (pipe2(exec_pipe, O_CLOEXEC) < 0) {
++		fprintf(stderr, "Failed to create sysupgrade pipe: %s\n", strerror(errno));
++		upgrade_stop(RG_PHASE_FORK);
++		return;
++	}
++
+ 	upgrade_proc.cb = upgrade_proc_cb;
+ 	upgrade_proc.pid = fork();
+ 	if (upgrade_proc.pid < 0) {
+-		fprintf(stderr, "Failed to fork sysupgrade\n");
++		fprintf(stderr, "Failed to fork sysupgrade: %s\n", strerror(errno));
++		close(exec_pipe[0]);
++		close(exec_pipe[1]);
++		upgrade_stop(RG_PHASE_FORK);
+ 		return;
+ 	}
+ 
+ 	if (!upgrade_proc.pid) {
+-		/* Child */
++		/* Child: report exec failure instead of a bare exit status. */
++		int exec_error;
++
++		close(exec_pipe[0]);
+ 		execvp(args[0], args);
++		exec_error = errno;
++		if (write(exec_pipe[1], &exec_error, sizeof(exec_error)) !=
++		    (ssize_t)sizeof(exec_error)) {
++			_exit(EXIT_FAILURE);
++		}
+ 		fprintf(stderr, "Failed to exec sysupgrade\n");
+ 		_exit(EXIT_FAILURE);
+ 	}
+ 
++	close(exec_pipe[1]);
++	upgrade_exec_fd = exec_pipe[0];
+ 	uloop_process_add(&upgrade_proc);
++	uloop_timeout_set(&upgrade_guard, RG_GUARD_MS);
+ 	uloop_run();
+ }
+ 
+@@ -98,6 +238,16 @@
+ 	watchdog_init(0);
+ 	sysupgrade(argv[1], argv[2]);
+ 
++	if (!upgrade_ok) {
++		/*
++		 * No verified stage-2 success.  Stay as PID 1 in uloop so the
++		 * existing watchdog keeps running; never fall through to the
++		 * reboot below and never return from PID 1.
++		 */
++		for (;;)
++			uloop_run();
++	}
++
+ 	reboot(RB_AUTOBOOT);
+ 
+ 	return 0;

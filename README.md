@@ -1,12 +1,12 @@
 # RG500L-EU · Linux 6.18.67 + OpenWrt
 
-移远 RG500L-EU 的原生 OpenWrt 移植，板型为 `mediatek/mt6890`。仅适用于已验证的 MT6890、1 GiB NAND、AB256 布局，保留原厂 LK。项目处于开发阶段，不支持空白设备初始化。
+移远 RG500L-EU 的原生 OpenWrt 移植，板型为 `mediatek/mt6890`。仅适用于已验证的 MT6890、1 GiB NAND 和原厂 AB256 分区布局。项目处于开发阶段，不支持空白设备初始化。
 
 [架构与改动定位](firmware/README.md) · [实测基线](ROADMAP.md#当前基线和写入保护) · [安装、升级与恢复](firmware/INSTALL.md) · [诊断内核](kernel/README.md)
 
-**本机首次同根卷升级已通过验收。** 新 A 已常驻，正常重启后 USB SSH 和 LuCI 登录通过，六项配置均与升级前一致。5G NR 网页访问由首版 A 单独验证。
+**本机已通过[固定 A 单槽升级](firmware/README.md#固定-a-单槽升级)验收。** LuCI 保留配置升级后，新内核从 NAND 挂载新根，六份配置与机外备份一致，USB SSH 和 LuCI 登录通过。5G NR 网页访问由首版 A 单独验证。
 
-**保留已确认的 B 槽和同机备份。** 本机 A 槽已扩容，勿重做初装包、重跑试启动或再次确认。支持上传的 LuCI 版本仅暂存镜像，[常驻 A 同根卷升级](firmware/INSTALL.md#常驻-a-同根卷升级)由主机专用维护流程执行。LuCI 和命令行的通用在线刷写仍禁用。
+**本机 LK 已固定选 A，B 已清空，无法回退。** 仅配套的单槽系统支持签名 `sysupgrade.bin`。升级前须备份配置并准备独立 MTK 恢复手段。不要重做初装、切槽或使用旧双槽维护工具。
 
 ## 原生 OpenWrt
 
@@ -29,7 +29,15 @@ make firmware-qemu FW_JOBS=8
 | `make firmware FW_PROFILE=cellular` | 构建自带同机基带组件的 RAM 试用版 |
 | `make firmware-verify` | 复验已有 RAM 镜像的签名和 QEMU 登录 |
 
-### A 槽镜像
+### 固定 A 单槽升级
+
+| 目标 | 用途 |
+| --- | --- |
+| `make firmware-sysupgrade-qemu FW_JOBS=8` | 在隔离的 OpenWrt 和模拟 NAND 上验证 LuCI 保留配置、命令行重置及再次启动，需要 Orca 浏览器 |
+| `make firmware-spflash` | 用同机材料构建过渡启动包和正式升级包，参数见[构建说明](firmware/README.md#固定-a-单槽升级) |
+| `make firmware-sysupgrade` | 从已签名的正式 boot、根签名和 SquashFS 生成并复验升级包 |
+
+### 旧双槽 A 槽镜像
 
 以下目标依赖同机材料。普通试用版使用内存写层，限时持久化试用版使用 UBIFS，两者都在约 300 秒后重启。专用常驻版在人工确认后才取消回退。
 
