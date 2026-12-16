@@ -46,6 +46,8 @@ sleep 3
 stage ready
 /usr/libexec/rg500l/radio &
 pids="$pids $!"
+/usr/libexec/rpcd/rg500l.mobile watch &
+pids="$pids $!"
 while sleep 10; do
 	[ "$(head -c 5 /sys/kernel/ccci/boot)" = md1:4 ] || exit 1
 	for svc in ccci_fsd mtk_netagent ql_netd ql_ril_service atcid; do

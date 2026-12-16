@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Optional final include for verified SuperSpeed wiring. Keep U2 and peripheral mode.
+&{/usb@11201000} {
+    maximum-speed = "super-speed";
+    phys = <0x64 3 0x65 4>;
+};
+&{/usb-phy@11e30000/usb3-phy0@11e30700} {
+    status = "okay";
+};

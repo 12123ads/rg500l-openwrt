@@ -5,3 +5,4 @@ TOP = Path(__file__).resolve().parents[1]
 HERE = TOP / "firmware"
 WORK = TOP / "work/firmware"
 PRIVATE = TOP / "private/firmware"
+MODEL_VERSION = 6

@@ -64,7 +64,9 @@ class FullInstall(unittest.TestCase):
         app = self.tree / install.APP
         for path in install.OLD:
             self.assertFalse((app / path).exists())
-        self.assertEqual(set(json.loads((app / install.MENU).read_bytes())), {"admin/network/rg500l"})
+        self.assertEqual(set(json.loads((app / install.MENU).read_bytes())),
+                         {"admin/network/rg500l", "admin/rg500l",
+                          "admin/network/rg500l-mobile", "admin/network/rg500l-sms"})
         self.assertTrue((self.root / "etc/rc.d/S10rg-full-restore").samefile(
             self.root / "etc/init.d/rg-full-restore"))
         self.assertNotIn("reboot", (self.root / "lib/upgrade/do_stage2").read_text())
@@ -81,6 +83,34 @@ class FullInstall(unittest.TestCase):
         self.assertIn("expected directory", self.invoke("--check", success=False))
         (self.root / install.KEYS[0] / "extra").write_bytes(self.public.read_bytes())
         self.assertIn("unexpected trusted key", self.invoke("--link", success=False))
+
+    def test_lan_opens_only_in_failsafe_before_netifd(self):
+        self.invoke()
+        hooks = WORK / "openwrt" / install.BASE / "lib/functions/preinit.sh"
+        preinit = self.root / "lib/preinit"
+        # Exercise the installed hook order with no access to the host network.
+        script = r"""
+. "$1"
+boot_hook_init preinit_main
+boot_hook_init failsafe
+. "$2/05_set_preinit_iface"
+. "$2/10_indicate_preinit"
+set_state() { echo "state $1"; }
+preinit_config_board() { echo board; }
+preinit_ip_config() { echo "configure $1"; }
+preinit_net_echo() { :; }
+ip() { echo "unexpected ip" >&2; }
+boot_run_hook preinit_main
+pi_ifname=eth0
+preinit_ip_event
+echo enter-failsafe
+boot_run_hook failsafe
+"""
+        result = subprocess.run(["bash", "-c", script, "preinit", hooks, preinit],
+                                env={"PATH": os.defpath}, capture_output=True, text=True, check=True)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.splitlines(),
+                         ["state preinit", "enter-failsafe", "configure eth0"])
 
     def test_package_accounts_do_not_replace_root(self):
         original, installed = self.base / "initial", self.base / "installed"

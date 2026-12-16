@@ -32,6 +32,17 @@ def verify(directory):
                     hashlib.sha256(p.read_bytes()).hexdigest()==meta["sha256"],"digest "+name)
 
 
+def install_model(profile, source, system):
+    from .full import runtime
+
+    dest = system / "opt/rg500l/vendor"
+    if profile == "management":
+        require(source is None and not os.path.lexists(dest), "unexpected modem runtime")
+        return
+    require(profile == "cellular" and source is not None, "missing model runtime")
+    runtime.install(source, dest)
+
+
 def install(cellular):
     root=WORK/"openwrt/files/opt/rg500l"
     root.mkdir(parents=True,exist_ok=True)

@@ -1,0 +1,17 @@
+# Observe Linux supply events only. No AT, USB mode or shutdown actions.
+[ "$SUBSYSTEM" = power_supply ] || return 0
+case "$POWER_SUPPLY_NAME" in
+	''|*[!a-zA-Z0-9_.-]*) return 0 ;;
+esac
+case "$ACTION" in
+	add|change)
+		case "$POWER_SUPPLY_ONLINE" in
+			0) state=offline ;;
+			1) state=online ;;
+			*) return 0 ;;
+		esac ;;
+	remove) state=removed ;;
+	*) return 0 ;;
+esac
+logger -t rg-controls "supply $POWER_SUPPLY_NAME $state"
+return 0

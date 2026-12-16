@@ -1,0 +1,6 @@
+{
+  "rgboard": {
+    "description": "RG500L board measurements",
+    "read": { "ubus": { "rgboard": ["sensors"] } }
+  }
+}

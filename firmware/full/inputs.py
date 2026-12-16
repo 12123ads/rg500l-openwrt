@@ -10,6 +10,8 @@ only: the QEMU board is rejected here and uses its own simulated checks.
 import base64
 import binascii
 import hashlib
+from pathlib import PurePosixPath
+import posixpath
 import os
 import re
 import resource
@@ -162,7 +164,79 @@ def _release(data, revision):
             and fields.get(b"REVISION") == revision.encode(), "wrong release fields")
 
 
-def inspect_root(squash, layout, keyname, key):
+MODEL = "etc/rg500l/model"
+VENDOR = "opt/rg500l/vendor"
+
+
+def _runtime(fd, entries, model):
+    from . import runtime
+
+    source = model.runtime_source.absolute()
+    require(source.resolve() == source and ".." not in source.parts, "runtime path")
+    manifest = runtime._manifest(source)
+    prefix = VENDOR + "/"
+    required = runtime.MOUNTS | {"usr/lib"}
+    dirs = required | {str(parent) for name in manifest.keys() | required
+                       for parent in PurePosixPath(name).parents if str(parent) != "."}
+    actual = {name[len(prefix):] for name in entries if name.startswith(prefix)}
+    require(actual == dirs | manifest.keys() | runtime.ALIASES.keys(), "runtime file set")
+    require(entries[VENDOR][0][0] == "d" and
+            all(entries[prefix + name][0][0] == "d" for name in dirs), "runtime directories")
+    for name, target in runtime.ALIASES.items():
+        _link(entries, prefix + name, target)
+    for name, meta in manifest.items():
+        path = prefix + name
+        if "link" in meta:
+            _link(entries, path, posixpath.relpath(meta["link"], posixpath.dirname(name)))
+            continue
+        size = _file(entries, path, maximum=MAX_BINARY)
+        require(size == meta["bytes"], "runtime size")
+        blob = _read(fd, path, size)
+        mode = "-rwxr-xr-x" if blob.startswith(b"\x7fELF") else "-rw-r--r--"
+        require(entries[path][0] == mode and hashlib.sha256(blob).hexdigest() == meta["sha256"],
+                "runtime digest or permissions")
+
+
+def _model_root(fd, entries, model, binary):
+    marker = f"{model.profile}\n{model.mode}\n{model.version}\n".encode()
+    _file(entries, MODEL, maximum=64)
+    require(_read(fd, MODEL, 64) == marker, "model marker")
+    require(f"RG500L-v2:{model.profile}:{model.version}\0".encode() in binary,
+            "incompatible model upgrader")
+    _file(entries, "etc/shadow", maximum=65536)
+    rows = [line.split(b":") for line in _read(fd, "etc/shadow", 65536).splitlines()
+            if line.split(b":", 1)[0] == b"root"]
+    require(len(rows) == 1 and len(rows[0]) == 9
+            and rows[0][1] == model.password_hash.encode(), "root credentials")
+    for name in entries:
+        leaf = name.rsplit("/", 1)[-1]
+        require(not leaf.startswith(("authorized_keys", "ssh_host_", "dropbear_"))
+                and name not in ("etc/uhttpd.crt", "etc/uhttpd.key",
+                                 "etc/rg500l/seed", "etc/rg500l/macs"),
+                "preinstalled device credentials")
+    addresses = {}
+    for port in ("eth0", "eth1", "usb0", "host"):
+        path = "etc/rg500l/" + port
+        if model.mode == "generic":
+            require(path not in entries, "preinstalled device address")
+        else:
+            _file(entries, path, minimum=18, maximum=18)
+            data = _read(fd, path, 18)
+            _mac(port, data)
+            require(data == (model.addresses[port] + "\n").encode(), "wrong migration identity")
+            addresses[port] = data
+    if model.profile == "management":
+        require(VENDOR not in entries, "unexpected modem runtime")
+    else:
+        for name, (minimum, executable) in MODEM.items():
+            _file(entries, name, executable=executable, minimum=minimum)
+        _runtime(fd, entries, model)
+    if addresses:
+        return hashlib.sha256(addresses["usb0"] + addresses["host"]).hexdigest()
+    return None
+
+
+def inspect_root(squash, layout, keyname, key, *, model=None):
     """Verify the trusted read-only root and return (revision, unit_sha256).
 
     ``squash`` is the SquashFS file or the page-aligned bytes produced by
@@ -178,7 +252,13 @@ def inspect_root(squash, layout, keyname, key):
     aligned = root.aligned_squash(squash)
     paths = (RELEASE_DIR, "etc/openwrt_release", "etc/openwrt_version",
              "etc/rg500l/usb0", "etc/rg500l/host", PROFILE, *TRIAL, *HOOKS,
-             *MANAGEMENT, *MODEM)
+             *MANAGEMENT, *MODEM, MODEL)
+    if model is not None:
+        from ..fullimage import ModelPolicy, load_layout, simulation_layout
+        require(isinstance(model, ModelPolicy) and
+                (layout == simulation_layout() or layout == load_layout()), "model layout")
+        paths = ("etc", "root", VENDOR, *HOOKS[:2], "sbin/rgfull", *MANAGEMENT,
+                 "lib/preinit/01_rg500l_trial", *(p for p in MODEM if not p.startswith(("etc/", "opt/"))))
     with upgrade.memory(aligned) as fd:
         entries = _entries(fd, paths)
         required = entries.get(RELEASE_DIR)
@@ -205,8 +285,8 @@ def inspect_root(squash, layout, keyname, key):
         config = _read(fd, "lib/rg500l/config.sh", MAX_HOOK)
         for marker in (b"rg_save_config", b"rg_check_config", b"rg_restore_config"):
             require(marker in config, f"config hook missing {marker.decode()}")
-        require(_read(fd, "sbin/rgfull", MAX_BINARY)[:4] == b"\x7fELF",
-                "rgfull is not a native binary")
+        binary = _read(fd, "sbin/rgfull", MAX_BINARY)
+        require(binary[:4] == b"\x7fELF", "rgfull is not a native binary")
 
         for name, (minimum, executable) in MANAGEMENT.items():
             _file(entries, name, executable=executable, minimum=minimum)
@@ -217,6 +297,15 @@ def inspect_root(squash, layout, keyname, key):
         revision = version[:-1].decode("ascii")
         _release(_read(fd, "etc/openwrt_release", 4096), revision)
 
+        if model is not None:
+            require(revision == upgrade.VERSION, "wrong model revision")
+            if board == SIM_BOARD:
+                require(_read(fd, PROFILE, 16) in (b"old\n", b"new\n"), "simulation version")
+            else:
+                require(PROFILE not in entries and "etc/rg500l/simulated" not in entries,
+                        "simulation root cannot ship")
+            return revision, _model_root(fd, entries, model, binary)
+        require(MODEL not in entries, "explicit model policy required")
         _file(entries, "etc/rg500l/usb0", minimum=18, maximum=18)
         _file(entries, "etc/rg500l/host", minimum=18, maximum=18)
         usb = _read(fd, "etc/rg500l/usb0", 64)

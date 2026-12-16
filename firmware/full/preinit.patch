@@ -1,0 +1,12 @@
+--- a/lib/preinit/10_indicate_preinit
++++ b/lib/preinit/10_indicate_preinit
+@@ -187,2 +187,3 @@
+ preinit_ip_event() {
++	[ -e /tmp/failsafe ] || return 0
+ 	[ "$pi_preinit_no_failsafe" = "y" ] && return
+@@ -239,2 +240,4 @@
+-boot_hook_add preinit_main preinit_ip
++# Cycling eth0 before netifd sets its MAC stalls the MT6890 frame engine.
++# Only bring up the recovery address when failsafe was actually selected.
++boot_hook_add failsafe preinit_ip
+ boot_hook_add preinit_main pi_indicate_preinit

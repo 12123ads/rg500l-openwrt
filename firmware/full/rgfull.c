@@ -173,6 +173,9 @@ static void physical(void)
     dt_string(CHOSEN "action", value, sizeof(value));
     bridge = !strcmp(value, "aonly-bridge");
     CHECK(bridge || !strcmp(value, "aonly"), "action");
+#ifdef RG_MODEL_PROFILE
+    CHECK(!bridge, "action");
+#endif
     dt_string(CHOSEN "layout-sha256", value, sizeof(value));
     CHECK(!strcmp(value, RG_LAYOUT), "layout");
     dt_string(CHOSEN "kernel-sha256", kernel_hash, sizeof(kernel_hash));
@@ -199,7 +202,7 @@ static void board(void)
 #endif
 }
 
-static void health(int index, int control)
+static unsigned health(int index, int control)
 {
     char path[48];
     snprintf(path, sizeof(path), "/dev/mtd%d", index);
@@ -212,7 +215,7 @@ static void health(int index, int control)
           info.erasesize == RG_PEB && info.writesize == RG_PAGE &&
           info.type == MTD_NANDFLASH && !!(info.flags & MTD_WRITEABLE) == !control,
           "raw-geometry");
-    unsigned char confirmed[] = {
+    unsigned char confirmed[32] = {
         0, 'A', 'B', '0', 255, 255, 255, 255, 15, 0, 1, 0, 14, 0, 1, 0
     };
     for (long long off = 0; off < info.size; off += RG_PEB) {
@@ -221,18 +224,30 @@ static void health(int index, int control)
             unsigned char head[sizeof(confirmed)];
             CHECK(info.size == 4 * RG_PEB &&
                   pread(fd, head, sizeof(head), off + 2048) == sizeof(head), "control");
-            /* LK can advance A's counter even after confirmation. */
-            if (!off && head[9] <= 6)
+            /* Preserve the historical diagnostic range. Admission is stricter
+             * because the preloader can choose a different slot above five. */
+            if (!off) {
+                CHECK(head[9] <= 6, "control");
                 confirmed[9] = head[9];
+                if (head[12] == 0) {
+                    /* Cold reconstruction leaves the entire tail erased. */
+                    confirmed[12] = 0;
+                    memset(confirmed + 16, 0xff, sizeof(confirmed) - 16);
+                } else {
+                    /* Historical 15/14 tails are opaque but must agree. */
+                    memcpy(confirmed + 16, head + 16, sizeof(confirmed) - 16);
+                }
+            }
             CHECK(!memcmp(head, confirmed, sizeof(head)), "control");
         }
     }
     CHECK(!ioctl(fd, ECCGETSTATS, &stats) && !stats.failed && !stats.corrected &&
           !stats.badblocks, "raw-ecc");
     CHECK(!close(fd), "raw-close");
+    return confirmed[9];
 }
 
-void rg_media(int *old_root, int *old_data, int *available)
+static unsigned check_partitions(void)
 {
 #if !RG_SIMULATED
     CHECK(COUNT(rg_parts) == 50 && !strcmp(rg_parts[RG_BOOT].name, "boot_a") &&
@@ -268,8 +283,23 @@ void rg_media(int *old_root, int *old_data, int *available)
     CHECK(!fgets(row, sizeof(row), table) && feof(table) && !fclose(table), "mtd-count");
 #if !RG_SIMULATED
     CHECK(misc >= 0, "misc");
-    health(misc, 1);
+    return health(misc, 1);
+#else
+    return 0;
 #endif
+}
+
+static void check_restart_budget(unsigned restarts)
+{
+    /* A WDT reboot can add one after slot selection. Never start a planned
+     * reboot that can leave the next selection at the switch threshold. */
+    CHECK(check_partitions() + restarts <= 5, "boot-count-limit");
+}
+
+void rg_media(int *old_root, int *old_data, int *available)
+{
+    check_restart_budget(1);
+    char node[48];
     health(RG_UBI, 0);
     health(RG_SIG, 0);
     health(RG_BOOT, 0);
@@ -351,7 +381,9 @@ static void mounts(int ram)
               "overlay-state");
 #if RG_SIMULATED
         expect("/tmp/sysinfo/board_name", "linux,dummy-virt");
+#ifndef RG_MODEL_PROFILE
         expect("/rom/etc/rg500l-test-version", "old");
+#endif
 #else
         expect("/tmp/sysinfo/board_name", RG_BOARD);
         struct stat block, romdev;
@@ -443,6 +475,17 @@ static void copy_image(int src, size_t bytes)
 
 static void identity(char digest[65])
 {
+#ifdef RG_MODEL_PROFILE
+    static const char generic[] = RG_MODEL_PROFILE "\ngeneric\n" RG_STR(RG_MODEL_VERSION) "\n";
+    static const char migrate[] = RG_MODEL_PROFILE "\nmigrate\n" RG_STR(RG_MODEL_VERSION) "\n";
+    struct stat st;
+    int fd = regular("/rom/etc/rg500l/model", sizeof(generic)-1, &st, 0);
+    CHECK(st.st_size == sizeof(generic)-1 && read(fd, buffer, st.st_size) == st.st_size &&
+          (!memcmp(buffer, generic, st.st_size) || !memcmp(buffer, migrate, st.st_size)),
+          "model");
+    rg_hash(fd, 0, st.st_size, 0, digest);
+    CHECK(!close(fd), "model");
+#else
     const char *paths[] = {"/rom/etc/rg500l/usb0", "/rom/etc/rg500l/host"};
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
@@ -454,6 +497,7 @@ static void identity(char digest[65])
               !mbedtls_sha256_update(&ctx, buffer, 18), "identity");
     }
     finish_hash(&ctx, digest);
+#endif
 }
 
 static void record(const char *path, const char *data)
@@ -498,6 +542,20 @@ static void snapshot(void)
 
 int main(int argc, char **argv)
 {
+#if !RG_SIMULATED
+    if (argc == 2 && !geteuid() && !strcmp(argv[1], "check-download")) {
+        board();
+        absent(RG_DIR);
+        check_restart_budget(2);
+        return 0;
+    }
+    if (argc == 2 && !geteuid() && !strcmp(argv[1], "boot-count")) {
+        board();
+        unsigned count = check_partitions();
+        printf("slot=a confirmed=1 copies=4 count=%u\n", count);
+        return 0;
+    }
+#endif
     if (argc != 3 || geteuid() || !*argv[2])
         return 1;
     int prepare = !strcmp(argv[1], "prepare"), ram = !strcmp(argv[1], "write");

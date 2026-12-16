@@ -6,6 +6,17 @@
 #if !defined(RG_SIMULATED) || (RG_SIMULATED != 0 && RG_SIMULATED != 1)
 #error "A-only baseline unavailable"
 #endif
+#if defined(RG_MODEL_PROFILE) != defined(RG_MODEL_VERSION)
+#error "Incomplete model policy"
+#endif
+#ifdef RG_MODEL_PROFILE
+#if RG_MODEL_VERSION < 1 || RG_MODEL_VERSION > 2147483647
+#error "Invalid model release"
+#endif
+#define RG_STR1(x) #x
+#define RG_STR(x) RG_STR1(x)
+#define RG_MODEL_ID "RG500L-v2:" RG_MODEL_PROFILE ":" RG_STR(RG_MODEL_VERSION)
+#endif
 void rg_device_fd(int fd, const char *path);
 
 #define RG_DIR "/tmp/rg500l-full"

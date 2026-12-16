@@ -1,0 +1,96 @@
+#!/bin/sh
+# MT6890 thermal-zones use m°C. Read only processed values from drivers.
+sys=/sys
+sep=
+emit() {
+	printf '%s"%s":%s' "$sep" "$1" "$2"
+	sep=,
+}
+
+number() {
+	{ IFS= read -r value < "$1"; } 2>/dev/null || return 1
+	case "${value#-}" in
+		''|*[!0-9]*|0?*|?????????*) return 1 ;;
+	esac
+}
+
+# Distinguish missing, enumerated, and bound. Binding alone doesn't prove
+# PMIC identity or bus health. No debugfs register access or bus transactions.
+binding() {
+	for dev in "$sys/bus/$2/devices/"*; do
+		[ -r "$dev/of_node/compatible" ] || continue
+		tr '\000' '\n' < "$dev/of_node/compatible" | grep -Fxq "$3" || continue
+		if [ -L "$dev/driver" ]; then
+			emit "$1" '"bound"'
+		else
+			emit "$1" '"unbound"'
+		fi
+		return
+	done
+	emit "$1" '"absent"'
+}
+
+diagnose() {
+	binding pwrap platform mediatek,pwrap
+	binding pmif_m platform mediatek,mt6880-pmif-m
+	binding pmif_p platform mediatek,mt6880-pmif-p
+	binding mt6330 spmi mediatek,mt6330
+	binding auxadc platform mediatek,mt6330-auxadc
+	binding lvts platform mediatek,mt6880-lvts
+	binding rtc platform mediatek,mt6330-rtc
+	for clock in "$sys/class/rtc/"rtc*; do
+		[ -r "$clock/device/of_node/compatible" ] || continue
+		tr '\000' '\n' < "$clock/device/of_node/compatible" | grep -Fxq mediatek,mt6330-rtc || continue
+		if { IFS= read -r epoch < "$clock/since_epoch"; } 2>/dev/null; then
+			case "$epoch" in ''|*[!0-9]*|0?*|????????????*) ;; *) emit rtc_epoch "$epoch"; return ;; esac
+		fi
+		emit rtc_error true
+		return
+	done
+}
+
+temperatures() {
+	seen=' '
+	for zone in "$sys/class/thermal/"thermal_zone*; do
+		{ IFS= read -r type < "$zone/type"; } 2>/dev/null || continue
+		case "$type" in
+			soc_max) key=soc ;;
+			soc_dram_ntc) key=board ;;
+			pmic|pmic_vcore|pmic_vproc|pmic_vgpu|nrpa_ntc|ltepa_ntc|rf_ntc|cpu_little[0-3]) key=$type ;;
+			*) continue ;;
+		esac
+		case "$seen" in *" $key "*) continue ;; esac
+		number "$zone/temp" || continue
+		[ "$value" -ge -40000 ] && [ "$value" -le 150000 ] || continue
+		emit "${key}_mc" "$value"
+		seen="$seen$key "
+	done
+}
+
+voltage() {
+	# IIO processed inputs are mV, already scaled by the provider.
+	for channel in 1_VSYSNS 0_BATADC; do
+		for file in "$sys/bus/iio/devices/"iio:device*/in_voltage${channel}_input; do
+			number "$file" || continue
+			[ "$value" -ge 2500 ] && [ "$value" -le 6000 ] || continue
+			emit voltage_mv "$value"
+			return
+		done
+	done
+	# Power supply ABI uses microvolts. Exclude USB VBUS and chargers.
+	for battery in "$sys/class/power_supply/"*; do
+		{ IFS= read -r type < "$battery/type"; } 2>/dev/null || continue
+		[ "$type" = Battery ] || continue
+		number "$battery/voltage_now" || continue
+		[ "$value" -ge 2500000 ] && [ "$value" -le 6000000 ] || continue
+		emit voltage_mv "$(((value + 500) / 1000))"
+		return
+	done
+}
+
+case "$#:${1-}" in
+	0:) printf '{'; temperatures; voltage ;;
+	1:--diagnose) printf '{'; diagnose ;;
+	*) exit 2 ;;
+esac
+printf '}\n'

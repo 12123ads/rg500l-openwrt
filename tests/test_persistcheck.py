@@ -84,20 +84,16 @@ def volume_table(root_size, data_size, *, flags=0, updating=0, extra=None):
     return bytes(data) + b"\xff" * (LEB - TABLE_USED)
 
 
-def layout_pebs(table):
-    return [
-        peb(ec_header(), vid_header(LAYOUT, 0, copy=1, compat=5, body=table,
-                                    data_size=TABLE_IO), table),
-        peb(ec_header(), vid_header(LAYOUT, 1, copy=1, compat=5, body=table,
-                                    data_size=TABLE_IO), table),
-    ]
+def layout_peb(table, index, sequence):
+    return peb(ec_header(), vid_header(LAYOUT, index, copy=1, compat=5, body=table,
+                                       data_size=TABLE_IO, sqnum=sequence), table)
 
 
 def candidate_raw(data=ROOT_DATA, *, data_size=5, flags=1):
     table = volume_table(len(data), data_size, flags=flags)
     blocks = [peb(ec_header(), vid_header(0, index, body=body), body)
               for index, body in enumerate(data)]
-    return b"".join(blocks + layout_pebs(table))
+    return b"".join(blocks + [layout_peb(table, i, 0) for i in (0, 1)])
 
 
 def snapshot_parts(data=ROOT_DATA, *, data_size=None, flags=0, updating=0,
@@ -111,8 +107,8 @@ def snapshot_parts(data=ROOT_DATA, *, data_size=None, flags=0, updating=0,
     blocks = {}
     for index, body in enumerate(data):
         blocks[index] = peb(ec_header(), vid_header(0, index, body=body), body)
-    blocks[len(data)] = layout_pebs(table0)[0]
-    blocks[len(data) + 1] = layout_pebs(table1)[1]
+    blocks[len(data)] = layout_peb(table0, 0, 1)
+    blocks[len(data) + 1] = layout_peb(table1, 1, 2)
     position = len(data) + 2
     if data_lnums is None:
         data_lnums = ((0, DATA_A), (7, DATA_B))
@@ -375,6 +371,62 @@ class PersistentCheck(unittest.TestCase):
             blocks[pos] = peb(ec_header(), vid_header(0, 0, sqnum=sequence), ROOT_DATA[0])
         self.assert_rejected(blocks, text="duplicate root")
 
+    def test_aonly_expanded_layout_requires_atomic_copies(self):
+        data = (ROOT_DATA[0],) * 24
+        volume = b"".join(data)
+        table = volume_table(24, 916)
+        blocks, end = snapshot_parts(data, table0=table)
+
+        def inspect(changes, *, aonly=True):
+            return persistcheck.verify_stream(self.stream({**blocks, **changes}, end),
+                                              volume, aonly=aonly)
+
+        self.assertEqual(inspect({})["rootfs_data_leb"], 916)
+        static = {24 + i: peb(ec_header(), vid_header(LAYOUT, i, compat=5), table)
+                  for i in (0, 1)}
+        self.assertEqual(inspect(static, aonly=False)["layout_copies"], 2)
+        with self.assertRaisesRegex(ValueError, "atomic layout"):
+            inspect(static)
+        for i in (0, 1):
+            with self.assertRaisesRegex(ValueError, "atomic layout"):
+                inspect({24 + i: static[24 + i]})
+            for change, error in ((dict(sqnum=0), "atomic layout"),
+                                  (dict(data_size=TABLE_IO - PAGE), "atomic layout"),
+                                  (dict(data_crc=crc(table[:TABLE_IO]) ^ 1), "copied data CRC")):
+                fields = dict(sqnum=i + 1, data_size=TABLE_IO)
+                fields.update(change)
+                vid = vid_header(LAYOUT, i, compat=5, copy=1, body=table, **fields)
+                with self.subTest(index=i, change=change), self.assertRaisesRegex(ValueError, error):
+                    inspect({24 + i: peb(ec_header(), vid, table)})
+
+    def test_aonly_uses_latest_complete_root(self):
+        def generation(sequence, data, size=LEB):
+            return peb(ec_header(), vid_header(0, 0, copy=1, sqnum=sequence,
+                                               body=data, data_size=size), data)
+
+        def inspect(first, second):
+            return persistcheck.verify_stream(self.stream({**self.blocks, 0: first, 9: second}),
+                                              self.volume, aonly=True)
+
+        old = generation(3, DATA_A)
+        current = generation(4, ROOT_DATA[0])
+        for first, second in ((old, current), (current, old)):
+            report = inspect(first, second)
+            self.assertEqual(report["root_sha256"], hashlib.sha256(self.volume).hexdigest())
+        for bad in (generation(5, DATA_B), generation(4, DATA_B),
+                    generation(5, ROOT_DATA[0], LEB - PAGE),
+                    generation(0, ROOT_DATA[0]), generation(5, ROOT_DATA[0], LEB - 1)):
+            with self.assertRaises(ValueError):
+                inspect(current, bad)
+        with self.assertRaisesRegex(ValueError, "wrong resident volume sizes"):
+            persistcheck.verify_stream(self.stream(), self.volume, resident=True)
+        for opts in (dict(resident=True), dict(initial=b"any")):
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                persistcheck.verify_stream(self.stream(), self.volume, aonly=True, **opts)
+        empty, end = snapshot_parts(data_lnums=())
+        with self.assertRaisesRegex(ValueError, "no mapped configuration"):
+            persistcheck.verify_stream(self.stream(empty, end), self.volume, aonly=True)
+
     def test_duplicate_leb(self):
         blocks = dict(self.blocks)
         blocks[8] = peb(ec_header(), vid_header(0, 0, body=ROOT_DATA[0]),
@@ -443,6 +495,34 @@ class SnapshotFile(unittest.TestCase):
         candidate.assert_called_once_with(Path("package"))
         self.assertEqual(report["rootfs_leb"], ROOT_COUNT)
         self.assertEqual(report["rootfs_data_leb"], EXPECTED_DATA)
+
+    def test_detached_aonly_signature_and_root(self):
+        from firmware.full import qualification
+        from firmware.fullimage import load_layout
+
+        layout = load_layout()
+        path = self.path.with_name("mtd28")
+        signature = b"s" * 3680
+        padded = signature.ljust(layout.parts[layout.sig_index][2], b"\xff")
+
+        def check(volume=self.volume, sig=path):
+            qualification._snapshots((sig, self.path), layout, signature, volume)
+
+        path.write_bytes(padded)
+        before = self.path.stat().st_ctime_ns
+        check()
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            check(DATA_B + self.volume[LEB:])
+        self.assertEqual(before, self.path.stat().st_ctime_ns)
+        self.assertEqual(path.read_bytes(), padded)
+        link = path.with_name("alias")
+        link.symlink_to(path.name)
+        with self.assertRaises(ValueError):
+            check(sig=link)
+        for bad in (signature, b"x" + padded[1:], padded[:-1] + b"x", padded + b"x"):
+            path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                check()
 
     def test_size_is_checked_before_candidate(self):
         short = Path(self.folder.name) / "short"

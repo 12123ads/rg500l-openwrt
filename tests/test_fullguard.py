@@ -9,14 +9,16 @@ from firmware import HERE, TOP, WORK, fullimage, ubiprobe
 
 class GuardCase(unittest.TestCase):
     native = False
+    policy = ""
     @classmethod
     def setUpClass(cls):
-        build = tempfile.TemporaryDirectory(dir=WORK)
+        build = tempfile.TemporaryDirectory(dir=TOP)
         cls.addClassCleanup(build.cleanup)
         cls.build = Path(build.name)
         cls.layout = fullimage.load_layout() if cls.native else fullimage.simulation_layout()
         (cls.build / "layout.h").write_text(cls.layout.header() +
-                                             f"#define RG_SIMULATED {int(not cls.native)}\n")
+                                             f"#define RG_SIMULATED {int(not cls.native)}\n" +
+                                             cls.policy)
         cc, env = ubiprobe.toolchain()
         usr, = (fullimage.TREE / "staging_dir").glob("target-aarch64_*/usr")
         subprocess.run([cc, "-std=gnu11", "-Os", "-Wall", "-Wextra", "-Werror", "-static",
@@ -93,7 +95,8 @@ class GuardCase(unittest.TestCase):
         p = subprocess.run(["bwrap", "--unshare-all", "--uid", "0", "--gid", "0",
                             "--bind", self.root, "/", "--ro-bind", "/usr", "/usr",
                             "--ro-bind", self.build / "guard", "/guard", "--chdir", "/",
-                            "/usr/bin/qemu-aarch64", "/guard", action, path],
+                            "/usr/bin/qemu-aarch64", "/guard", action,
+                            *([] if action in ("boot-count", "check-download") else [path])],
                            env=dict(PATH="/usr/bin", UPGRADE_BACKUP="/tmp/sysupgrade.tgz", **extra),
                            timeout=10, capture_output=True, text=True)
         self.assertEqual(p.returncode, expected, p.stderr)
@@ -133,7 +136,8 @@ class Native(GuardCase):
 
     def test_confirmed_counters(self):
         for counts, confirmed, b_priority, accepted in (
-                ((0,)*4, 1, 14, True), ((1,)*4, 1, 14, True), ((6,)*4, 1, 14, True),
+                ((0,)*4, 1, 14, True), ((1,)*4, 1, 14, True), ((4,)*4, 1, 14, True),
+                ((5,)*4, 1, 14, True), ((6,)*4, 1, 14, True),
                 ((1, 1, 1, 0), 1, 14, False), ((7,)*4, 1, 14, False),
                 ((255,)*4, 1, 14, False), ((6,)*4, 0, 14, False), ((1,)*4, 1, 15, False)):
             with self.subTest(counts=counts, confirmed=confirmed, b_priority=b_priority):
@@ -141,7 +145,91 @@ class Native(GuardCase):
                     for i, count in enumerate(counts):
                         misc.seek(i * 262144 + 2057)
                         misc.write(bytes((count, confirmed, 0, b_priority)))
-                self.invoke("check", 0 if accepted else 1, "" if accepted else "control")
+                path = self.root / "dev/mtd3"
+                before = path.read_bytes()
+                result = (0, "") if accepted else (1, "control")
+                output = self.invoke("boot-count", *result)
+                self.assertEqual(output, f"slot=a confirmed=1 copies=4 count={counts[0]}\n"
+                                 if accepted else "")
+                if accepted and counts[0] >= 5:
+                    result = (1, "boot-count-limit")
+                self.invoke("check", *result)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_reconstructed_control(self):
+        path = self.root / "dev/mtd3"
+        for count, tail in [*((n, 255) for n in range(8)), (0, 254)]:
+            with self.subTest(count=count, tail=tail):
+                record = bytes.fromhex(f"00414230ffffffff0f{count:02x}010000000100")
+                with path.open("r+b") as misc:
+                    for i in range(4):
+                        misc.seek(i * 262144 + 2048)
+                        misc.write(record + b"\xff" * 15 + bytes([tail]))
+                before = path.read_bytes()
+                if count > 6 or tail != 255:
+                    self.invoke("boot-count", 1, "control")
+                    self.invoke("check", 1, "control")
+                else:
+                    self.assertIn(f"count={count}\n", self.invoke("boot-count", 0, ""))
+                    self.invoke("check", *((0, "") if count <= 4 else (1, "boot-count-limit")))
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_control_mirror_tail(self):
+        path = self.root / "dev/mtd3"
+        lock = self.root / "tmp/rg500l-full"
+        lock.rename(self.root / "tmp/parked")
+        with path.open("r+b") as misc:
+            for i in range(4):
+                misc.seek(i * 262144 + 2048 + 16)
+                misc.write(bytes(range(16)))
+        self.invoke("check-download", 0)
+        for i in range(4):
+            offset = i * 262144 + 2048 + (16 if i % 2 else 31)
+            with path.open("r+b") as misc:
+                misc.seek(offset)
+                misc.write(b"\xff")
+            before = path.read_bytes()
+            self.assertEqual(self.invoke("boot-count", 1, "control"), "")
+            self.invoke("check-download", 1, "control")
+            self.assertEqual(path.read_bytes(), before)
+            with path.open("r+b") as misc:
+                misc.seek(offset)
+                misc.write(bytes([0 if i % 2 else 15]))
+
+    def test_reboot_budget_and_ram_recheck(self):
+        path = self.root / "dev/mtd3"
+        lock = self.root / "tmp/rg500l-full"
+        self.invoke("check-download", 1, "unexpected-file")
+        lock.rename(self.root / "tmp/parked")
+        for count in (3, 4, 5, 6):
+            with path.open("r+b") as misc:
+                for i in range(4):
+                    misc.seek(i * 262144 + 2057)
+                    misc.write(bytes([count]))
+            expected = (0, "") if count == 3 else (1, "boot-count-limit")
+            self.invoke("check-download", *expected)
+        (self.root / "tmp/parked").rename(lock)
+        self.invoke("prepare", 1, "boot-count-limit")
+        (lock / "image.bin").unlink(missing_ok=True)
+        with path.open("r+b") as misc:
+            for i in range(4):
+                misc.seek(i * 262144 + 2057)
+                misc.write(b"\x04")
+        self.ram()
+        with path.open("r+b") as misc:
+            for i in range(4):
+                misc.seek(i * 262144 + 2057)
+                misc.write(b"\x05")
+        before = path.read_bytes()
+        self.invoke("write", 1, "boot-count-limit")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_count_requires_clean_read(self):
+        self.source.unlink()
+        self.assertEqual(self.invoke("boot-count", 1, "raw-ecc", RG_ECC="1"), "")
+        with (self.root / "dev/mtd3").open("r+b") as sample:
+            sample.truncate(3 * 262144 + 2048 + 15)
+        self.assertEqual(self.invoke("boot-count", 1, "raw-geometry"), "")
 
     def test_native(self):
         self.invoke("check", 0)
@@ -196,6 +284,25 @@ class Native(GuardCase):
         self.invoke("check", 1, "mtd-geometry")
         self.dt("proc/device-tree/compatible", "linux,dummy-virt")
         self.invoke("check", 1, "board")
+
+
+class ModelAdmission(GuardCase):
+    policy = '#define RG_MODEL_PROFILE "management"\n#define RG_MODEL_VERSION 2\n'
+
+    def test_model_transaction(self):
+        for port in ("usb0", "host"):
+            (self.root / "rom/etc/rg500l" / port).unlink()
+        marker = "rom/etc/rg500l/model"
+        for value in ("management\ngeneric\n1", "management\nunknown\n2", "cellular\ngeneric\n2"):
+            self.put(marker, value)
+            self.invoke("check", 1)
+        self.put(marker, "management\nmigrate\n2")
+        self.invoke("check", 0)
+        self.put(marker, "management\ngeneric\n2")
+        self.ram()
+        (self.root / marker).unlink()
+        (self.root / self.lock / "unit").write_bytes(b"0" * 64)
+        self.invoke("write", 1, "identity")
 
 
 class Admission(GuardCase):

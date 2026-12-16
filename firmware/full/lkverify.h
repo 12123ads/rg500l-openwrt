@@ -58,6 +58,9 @@ static void lk_tree(const unsigned char *p, size_t n, const char *kernel,
     const char *values[] = {"aonly", kernel, RG_LAYOUT, root, rs, ds};
     unsigned depth = 0, seen = 0, chosen = 0, nand = 0, flag = 0, top = 0;
     int nfi = 0, in_nand = 0, in_chosen = 0;
+#ifdef RG_MODEL_PROFILE
+    unsigned compatible = 0;
+#endif
 
     snprintf(rs, sizeof(rs), "%u", r);
     snprintf(ds, sizeof(ds), "%u", d);
@@ -96,6 +99,11 @@ static void lk_tree(const unsigned char *p, size_t n, const char *kernel,
             LK(size <= end-pos && off < len &&
                memchr(p+strings+off, 0, len-off));
             const char *name = (const char *)p + strings + off;
+#ifdef RG_MODEL_PROFILE
+            if (depth == 1 && !strcmp(name, "compatible"))
+                LK(!compatible++ && size >= sizeof(RG_BOARD) &&
+                   !memcmp(p+pos, RG_BOARD, sizeof(RG_BOARD)));
+#endif
             if (depth == 2 && in_chosen) {
                 for (unsigned i = 0; i < sizeof(names)/sizeof(*names); i++) {
                     if (strcmp(name, names[i]))
@@ -113,6 +121,9 @@ static void lk_tree(const unsigned char *p, size_t n, const char *kernel,
         } else if (token != 4) {
             LK(token == 9 && pos == end && !depth && chosen == 1 &&
                nand == 1 && flag == 1 && seen == 63);
+#ifdef RG_MODEL_PROFILE
+            LK(compatible == 1);
+#endif
             return;
         }
     }

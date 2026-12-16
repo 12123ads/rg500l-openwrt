@@ -1,0 +1,75 @@
+#!/bin/sh
+# One procd writer. Keep the hour of detail in RAM. Only dirty totals
+# reach overlay, every six hours and on orderly shutdown.
+umask 077
+mkdir -p /tmp/rg-history && cd /tmp/rg-history || exit 1
+checkpoint=/etc/rgstats
+program=/usr/libexec/rg500l/history.awk
+uptime_s() { cut -d. -f1 /proc/uptime; }
+saved=
+last=$(uptime_s)
+persistent=0
+if [ -e "$checkpoint" ]; then
+	saved=$(awk -v action=restore -f "$program" "$checkpoint") || exit 1
+	persistent=1
+fi
+flush() {
+	[ -s state ] || return
+	total=$(cut -d' ' -f1,2 < state | head -n1)
+	[ "$saved" != "$total" ] || return
+	if echo "$total" > "$checkpoint.new" && mv "$checkpoint.new" "$checkpoint"; then
+		saved=$total
+		persistent=1
+	else
+		persistent=0
+		rm -f "$checkpoint.new"
+		echo 'rg-history: checkpoint failed' >&2
+	fi
+}
+trap 'flush; exit 0' TERM INT
+while :; do
+	device=-
+	idx=-
+	up=-
+	rx=-
+	tx=-
+	wan=$(ubus -t 3 call network.interface.wan status 2>/dev/null)
+	field() { jsonfilter -s "$wan" -e "@.$1" 2>/dev/null; }
+	if [ "$(field up)" = true ] && [ "$(field proto)" = rg500l ]; then
+		device=$(field l3_device)
+		case "$device" in
+			ccmni[0-9]|ccmni1[0-9]|ccmni20)
+				base=/sys/class/net/$device
+				up=$(field uptime)
+				idx=$(cat "$base/ifindex")
+				rx=$(cat "$base/statistics/rx_bytes")
+				tx=$(cat "$base/statistics/tx_bytes")
+				[ "$idx" = "$(cat "$base/ifindex")" ] || device=-;;
+			*) device=-;;
+		esac
+	fi
+	csq=
+	rat=
+	if [ "$(cat /tmp/rg500l/modem 2>/dev/null)" = ready ]; then
+		radio=$(cat /tmp/rg500l/radio 2>/dev/null)
+		signal() { jsonfilter -s "$radio" -e "@.$1" 2>/dev/null; }
+		stamp=$(signal time)
+		csq=$(signal csq)
+		rat=$(signal rat)
+	else
+		stamp=
+	fi
+	now=$(uptime_s)
+	source=/dev/null
+	[ ! -s state ] || source=state
+	awk -v action=sample -v saved="$saved" -v persistent="$persistent" \
+		-v wall="$(date +%s)" -v now="$now" -v stamp="$stamp" -v csq="$csq" -v rat="$rat" \
+		-v device="$device" -v idx="$idx" -v up="$up" -v rx="$rx" -v tx="$tx" \
+		-f "$program" "$source" > state.new && mv state.new state || exit 1
+	if [ $((now-last)) -ge 21600 ]; then
+		flush
+		last=$now
+	fi
+	sleep 30 &
+	wait $!
+done

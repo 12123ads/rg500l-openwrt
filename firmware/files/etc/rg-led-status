@@ -1,0 +1,21 @@
+#!/bin/sh
+# Registration does not establish that a physical lamp is fitted.
+for name in sim voice wifi_mesh net_mode air_plane net_status system; do
+	led=/sys/class/leds/5g_evb_$name
+	if [ ! -d "$led" ]; then
+		echo "5g_evb_$name unregistered"
+		continue
+	fi
+	if ! read -r level < "$led/brightness"; then
+		echo "5g_evb_$name unreadable"
+		continue
+	fi
+	trigger=unknown
+	if [ -r "$led/trigger" ]; then
+		read -r choices < "$led/trigger"
+		case "$choices" in
+			*'['*']'*) active=${choices#*\[}; trigger=${active%%\]*} ;;
+		esac
+	fi
+	echo "5g_evb_$name brightness=$level trigger=$trigger"
+done

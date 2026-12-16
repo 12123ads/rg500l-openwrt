@@ -1,9 +1,9 @@
 # RG500L-EU 固件架构与源码导航
 
-本工程面向 MT6890、1 GiB NAND、AB256 布局。本机 LK 已固定选 A，原 B 已清空。
+本工程面向 MT6890、1 GiB NAND、AB256 布局。本机已恢复双槽，默认进入新版 A，旧 B 已验证可启动。历史单槽升级流程暂停使用。参阅[双槽恢复现场记录](../ROADMAP.md#当前基线和写入保护)。
 [固定 A 单槽升级](#固定-a-单槽升级)使用同机签名包更新根卷、根签名和启动镜像。
-“原 B”仅指[旧双槽流程](INSTALL.md)中曾验收的回退环境，不能与出厂镜像互换。
-构建入口见[仓库首页](../README.md)，实机验收范围见[当前基线和写入保护](../ROADMAP.md#当前基线和写入保护)。
+“原 B”指[旧双槽流程](INSTALL.md)中曾验收的回退环境。此次复用同机签名只读根和启动镜像，配置卷重新初始化。
+构建入口见[仓库首页](../README.md)，实机验收范围见[当前基线和写入保护](../ROADMAP.md#当前基线和写入保护)，差异和证据见[三方固件对比](COMPARISON.md)。
 
 ## 下载模式重启
 
@@ -12,9 +12,24 @@
 且偏移、掩码和下载值与设备树一致时，`ubus call system reboot_download` 才会请求关机并重启。
 该命令会中断联网和管理连接。普通 `reboot` 继续使用标准重启路径。没有新增 LuCI 授权。
 
-实机下载重启须等启动计数验证完成后再测。先准备独立恢复手段并在 USB 主机上记录握手，
-以无需短接的 BROM 握手及之后的普通重启为验收依据。驱动绑定、命令返回或串口枚举均不足以判定通过。
-AT 入口单独核实。
+### 免短接进入 Preloader 的实测顺序
+
+2026-12-16，RG500L-EU AA、AB256，起点是旧版 LAN 修复版 A。以下顺序已完成下载代理握手和 A 槽写入。要点是**先让电脑扫描，再由系统请求下载重启**。不需要短接。能从旧版进入，不代表其他版本的重启预检也会放行。
+
+1. 保持 USB 直连、稳定供电和独立救援条件。先核实板型、引导程序、PMT、介质、机外备份、签名和写入清单。用固定主机指纹的 USB SSH 会话把主机上的 [startup-check.sh](full/startup-check.sh) 送给设备端 `sh -s -- download`。本次四份控制记录相同，A/B 优先级 15/0，A 计数 00，输出含 `binding=valid ubus=present`，预留两次启动。预检失败就停。Preloader 选槽早于 USB 握手，不能靠 B 优先级 0 排除切槽。
+2. 电脑端使用 SP Flash Tool V6.2124 和已核对的 AB256 下载代理，按实际物理端口绑定唯一设备。本次为 `-p 1-1.4`，临时使用有串口权限的用户组，保留主机进程号用于接收 USB 事件。等待日志出现 `scan device START` 和对应的 `COM://1-1.4`。**若挂的是写入任务，握手成功后会自动写入。** 只检查连接时不要挂写入任务。
+3. 在原 USB SSH 会话中执行一次 `sync && ubus call system reboot_download`。procd 使用 `RESTART2` 和 `download` 参数。不要补发普通重启。主机看到 ECM 断开，随后出现 `0e8d:2000`、`MT65xx Preloader`、`ttyACM0`。本次从断开到枚举约 2 秒。
+4. 核对原物理端口和底层 `host.log`。本次有 `preloader exist. connect.`、`preloader version: 0x3`，随后控制台报告 `enter DA mode successed.`。工具也打印了 `connect brom successed.`，单凭这行不能认定进入了 `0e8d:0003` Boot ROM。此前使用 BL31 请求加普通重启且只接收 0003 的流程在 2000 枚举时就停止了。免短接直达 BROM 与 AT 入口仍未验证。
+5. 核对每个文件的实际传输长度、写入和重启命令各自的最终结果。不要按进度行是否出现 100% 决定重刷。任何写入错误或结果不明立即停止并保留日志。此次重启后又见 Preloader，仍需等 USB 管理口返回，独立核对启动槽、实际内核、配置、登录与联网。详见[现场记录](../ROADMAP.md#当前基线和写入保护)。
+
+### 双槽下载与正常返回计划
+
+**当前限制**　已确认的双槽 A 使用 `resident` 引导。实机 `ubus -v list system` 仍列出下载入口，但只读 `/rom/sbin/rgfull check-download` 返回 `RG-FULL STOP aonly`。原 procd 也会在缺少固定 A 标志且存在该工具时拒绝请求。不要照搬上节命令或关闭保护。恢复过程中，从已核验的 B 普通重启前先启动端口扫描也曾进入 Preloader 并完成下载。普通重启前应确保没有等待写入的工具。
+
+1. **分离两种入口。** 给 [procd](target/procd-download.patch) 增加独立的双槽只读检查。分别验证 resident 选择器、实际启动槽、A/B 引导来源与完整性、PMT、四份一致的记录、确认状态、计数余量、介质健康、无升级事务和有效下载驱动。拒绝试启、未知布局或无可用备用槽。不放宽固定 A 的验包条件。
+2. **先离线验证。** 在现有 Preloader 回放和隔离 ARM 测试中覆盖 15/14、14/15、临界计数、记录冲突、NAND 介质错误及并发升级。验证拒绝路径不关机，成功只提交一次下载重启，普通重启仍走正常路径。
+3. **验证返回系统。** 维护窗口内先在唯一 USB 口挂仅含读取项的任务，再请求下载，分别记录 2000、0003、握手类型和 DA 结果。核对下载原因是否在交接后清除，区分 DA 的立即重启与断开后重启。以管理网卡返回、启动 ID 改变、仍为预期槽且 SSH 指纹、配置、5G 正常为通过条件。如果又停在下载等待，留存事件时间线，不连续重启。未收到确认的 `AT+NBOOT` 不作为恢复方案。
+4. **另行验证真实回退。** 在独立救援入口可用时验证未确认 A 超时返回健康 B。升级应只写非活动槽，校验槽位绑定、根签名、配置迁移和回退状态。禁止把现有固定 A 包重命名成 B 包。
 
 ## 一套板级源码，两条构建路径
 
@@ -62,13 +77,24 @@ flowchart LR
 常驻分支按逻辑块识别搬移后的根数据，并将签名启动包内的[常驻钩子](nand/01_rg500l_resident)只读绑定到原试用钩子的位置。
 `switch_root` 后由 procd 接管看门狗，fstools 在 preinit 阶段把 `rootfs_data` 以 UBIFS 挂到 `/overlay`。
 OverlayFS 将 `/rom` 的只读 SquashFS 和 `/overlay` 中的写层合成根目录 `/`。本机 `rootfs_data` 已扩至 916 个逻辑擦除块。
-[常驻分区权限](mtdpolicy.py)沿用同机原厂策略。已验证设备的 50 个 MTD 均可写，只读挂载根卷并不能保护 B 和校准区免受裸写。
+不同启动方式的写入权限如下。只读挂载根目录不能防止裸写。
+
+| 启动方式 | 可写范围 |
+| --- | --- |
+| [现行双槽 A](dual.py) | 仅 `misc` 和 `rootfs_a`，使用 [resident 引导补丁](nand/persistboot-model.patch)和[扩容卷表](sim/expanded.py) |
+| 原 B 和沿用原厂权限的旧版常驻 A | 原厂策略下 50 个 MTD 均可写，见[权限核对](mtdpolicy.py) |
+| 历史固定 A | 仅 `rootfs_a`、`rootfs_sig_a` 和 `boot_a` |
 
 ## 管理、拨号与转发
 
+新构建在 `/` 打开[设备面板](webui/src/pages/OverviewPage.vue)，由 LuCI 鉴权。名称来自当前系统主机名，缺省回退到 RG500L-EU。速率据动态接口相邻计数估算，曲线只在内存保存。`/cgi-bin/luci/` 保留高级管理。固定 A 完整版的系统升级仍走 **系统 → 备份/升级**，只有具备写权限的会话能看到面板快捷入口。
+
+[面板构建](panel.py)只使用源码清单和锁文件，需要 Node.js ≥22.12 与 npm，或可运行临时 Node 容器的 Docker。保留 luci-ssl 和 luci-app-rg500l 的选项。仅准备源码或验包无需 npm。
+
 [rg-usb](files/etc/init.d/rg-usb) 创建 USB ECM 网卡 `usb0`。[板级网络](target/base-files/etc/board.d/02_network)
 把 USB 管理网（192.168.77.1）和双口 LAN（`eth0`、`eth1`，192.168.78.1）分开。
-[UCI 默认值](files/etc/uci-defaults/98-rg500l)为 USB 独立设区，拒绝转发，DHCP 不下发网关和 DNS。
+A-only 系统正常启动时由 netifd 设置 MAC 并首次启用两个网口。[早期网络补丁](full/preinit.patch)把临时救援地址推迟到实际进入 failsafe 后配置，避免启动阶段先启停一次 `eth0`。
+[UCI 默认值](files/etc/uci-defaults/98-rg500l)为 USB 独立设区。蜂窝版通过 DHCP 下发 IPv4 网关和 DNS（均为 `192.168.77.1`），只允许 USB 向 WAN 转发 IPv4，沿用 WAN 的地址转换。管理版不下发网关和 DNS，不开放转发。两版均不在 USB 与 LAN 间转发。
 USB 上的 SSH 和 LuCI 可在 WAN 离线时使用，原 B 的维护通道则是 USB ADB。
 
 **基带环境。** procd 通过 [rg-modem](packages/rg500l-modem/files/etc/init.d/rg-modem) 监管
@@ -81,16 +107,22 @@ USB 上的 SSH 和 LuCI 可在 WAN 离线时使用，原 B 的维护通道则是
 `network.interface.wan`，不开放任意 AT 命令。[netifd 协议](packages/rg500l-modem/files/lib/netifd/proto/rg500l.sh)
 只管理一个 WAN，[会话脚本](packages/rg500l-modem/files/usr/libexec/rg500l/session)检查 SIM、注册和漫游策略，再调用 `ql_datacall`。
 
-**数据路径。** 会话向 netifd 上报拨号返回的 `ccmni*`、地址、DNS 和路由。按设计，LAN 出网流量经系统路由和 firewall4 转到蜂窝接口。
+**数据路径。** 会话向 netifd 上报拨号返回的 `ccmni*`、地址、DNS 和路由。蜂窝版的 USB 和 LAN 客户端经系统路由和 firewall4 转到蜂窝接口。保留配置升级沿用设备已有的 DHCP 和防火墙设置。若模组可上网而 USB 客户端不通，先核对租约中的网关、DNS 和 `usb → wan` 转发，修改后让客户端续租。
 重拨可能换接口，排查时看 WAN 当前的 `l3_device`，分别核对 IPv4 和 IPv6 路由。基带就绪、获得地址和公网可达需分别验证。
+
+## A-only 型号固件
+
+[型号版说明](MODEL.md)列出支持的设备、旧版迁移要求、密码策略和缓存。型号构建复用[公共编译树](full/cache.py)，在[独立目录](full/assemble.py)装配系统，由[发布入口](full/model.py)区分管理版、蜂窝版、迁移包和模拟环境。只更新首页时仍要让 boot 绑定新根。
+
+以下同机发布流程用于旧系统，型号版不调用过渡 boot 构建。
 
 ## 固定 A 单槽升级
 
-**仅限已安装并核实固定 A LK、保留原厂 50 区 PMT 且旧根与构建基线一致的同一台设备。**
-B 已清空，不能回退。操作前须备份配置到机外，确认供电稳定、维护会话唯一，且有独立于运行系统的 MTK 救援手段和同机恢复材料。不要走下节的返回 B、试启确认或旧版 boot 上传流程。
+**仅限已安装并核实固定 A LK、匹配 AB256 全部 50 项分区且旧根与构建基线一致的同一台设备。**
+下文仅适用于当时 B 已清空的单槽阶段。当前已恢复双槽，禁止套用。操作前须备份配置到机外，确认供电稳定、维护会话唯一，并有独立于运行系统的 MTK 救援手段和同机恢复材料。
 
 在仓库根用普通用户构建。先准备现有 OpenWrt 构建工具和签名工具、同机旧根与已验收的恢复 boot、PMT 备份、厂商运行文件及 MTK 签名材料。
-`FACTORY` 指向与固定摘要匹配的原厂 AB256 模板目录（含 scatter 和 download_agent）。使用配对的 usign 发布密钥，私钥仅限本人读取。
+`FACTORY` 指向与固定摘要匹配的 AB256 重分区测试包目录（含 scatter 和 download_agent）。使用配对的 usign 发布密钥，私钥仅限本人读取。
 下例中 `$OUT` 是已有私有目录（0700）下尚不存在的发布目录，`work/firmware` 须已存在且不经过链接。
 
 ```sh

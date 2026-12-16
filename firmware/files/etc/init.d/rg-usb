@@ -14,9 +14,28 @@ start() {
 		mkdir -p strings/0x409 configs/c.1 functions/ecm.usb0
 		echo 'OpenWrt' >strings/0x409/manufacturer
 		echo 'RG500L-EU USB management' >strings/0x409/product
-		cat /etc/rg500l/usb0 >functions/ecm.usb0/dev_addr
-		cat /etc/rg500l/host >functions/ecm.usb0/host_addr
+		if [ -e /rom/etc/rg500l/model ]; then
+			[ -f /tmp/rg500l/management-ready ] || exit 1
+			. /lib/rg500l/config.sh
+			rg_macs_ok "$RG_MACS"
+			read -r eth0 eth1 usb host <"$RG_MACS"
+			echo "$usb" >functions/ecm.usb0/dev_addr
+			echo "$host" >functions/ecm.usb0/host_addr
+		else
+			cat /etc/rg500l/usb0 >functions/ecm.usb0/dev_addr
+			cat /etc/rg500l/host >functions/ecm.usb0/host_addr
+		fi
 		ln -s functions/ecm.usb0 configs/c.1/
+		if [ "$(uci -q get rg_ports.usb.at)" = 1 ] &&
+		   [ -x /usr/libexec/rg-usb-at ] && command -v stty >/dev/null &&
+		   mkdir functions/acm.GS0; then
+			if [ "$(cat functions/acm.GS0/port_num)" = 0 ] &&
+			   ln -s functions/acm.GS0 configs/c.1/; then
+				echo "$udc" >UDC && exit 0
+				rm configs/c.1/acm.GS0
+			fi
+			rmdir functions/acm.GS0
+		fi
 		echo "$udc" >UDC
 	)
 }

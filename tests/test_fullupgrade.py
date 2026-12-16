@@ -80,6 +80,7 @@ while [ "$#" -gt 0 ]; do
 	esac
 done
 case "$cmd" in
+commit) [ "$1" = network ] ;;
 changes)
 	[ "${RG_TEST_UCI_CHANGES_FAIL:-0}" = 1 ] && exit 1
 	[ -f /etc/.uci-changes ] && cat /etc/.uci-changes
@@ -310,6 +311,117 @@ class Base(unittest.TestCase):
         self.sandbox = Sandbox(self.enterContext(
             tempfile.TemporaryDirectory(dir=WORK, prefix="fullupgrade-root-")))
         self.s = self.sandbox
+
+
+class ModelIdentity(Base):
+    def model(self, mode="generic"):
+        data = f"management\n{mode}\n2\n".encode()
+        for prefix in ("rom/", ""):
+            self.s.write(prefix + "etc/rg500l/model", data)
+        self.s.write("rom/etc/shadow", self.s.read("etc/shadow"))
+        self.s.write("run/rgtest/bin/nft", b'#!/bin/sh\ncat >/tmp/input.rules\n'
+                     b'[ -z "$RG_TEST_NFT_FAIL" ]\n', 0o755)
+        network = sample()["network"]
+        for idx in range(2):
+            network += (f"config device 'eth{idx}'\n"
+                        f"\toption macaddr '02:01:00:00:00:0{idx}'\n").encode()
+        self.s.write("etc/config/network", network)
+
+    def transfer(self):
+        (self.s.root / "tmp/sysupgrade.tgz").rename(self.s.root / "sysupgrade.tgz")
+
+    def test_keep_and_reset(self):
+        self.model()
+        self.s.boot()
+        self.assertIn(b'iifname != "usb0"', self.s.read("tmp/input.rules"))
+        self.assertIn(b"DirectInterface 'usb'", self.s.read("etc/config/dropbear"))
+        self.assertFalse((self.s.root / "etc/dropbear/authorized_keys").exists())
+        macs = self.s.read("etc/rg500l/macs")
+        self.assertEqual(len(set(macs.split())), 4)
+        self.s.boot()
+        self.assertEqual(macs, self.s.read("etc/rg500l/macs"))
+        changed = self.s.read("etc/shadow").replace(b"$salt$", b"$changed$")
+        self.s.write("etc/shadow", changed)
+        self.s.save()
+        self.transfer()
+        self.s.remove("etc/rg500l/macs")
+        self.s.write("etc/shadow", self.s.read("rom/etc/shadow"))
+        self.s.remove("etc/dropbear/dropbear_ed25519_host_key")
+        self.s.boot()
+        self.assertTrue(self.s.marker("done").exists())
+        self.assertEqual(changed, self.s.read("etc/shadow"))
+        self.assertEqual(macs, self.s.read("etc/rg500l/macs"))
+        self.assertEqual(b"RG-KEY ed25519 host\n", self.s.read("etc/dropbear/dropbear_ed25519_host_key"))
+        self.s.boot()
+        self.assertEqual(changed, self.s.read("etc/shadow"))
+        self.s.remove("etc/rg500l-restore.done")
+        self.s.remove("etc/rg500l/macs")
+        self.s.write("etc/shadow", self.s.read("rom/etc/shadow"))
+        self.s.boot()
+        self.assertNotEqual(macs, self.s.read("etc/rg500l/macs"))
+        self.assertEqual(self.s.read("rom/etc/shadow"), self.s.read("etc/shadow"))
+
+    def test_migration(self):
+        self.model("migrate")
+        self.s.remove("rom/etc/rg500l/model")
+        self.s.save()
+        self.transfer()
+        self.s.write("rom/etc/rg500l/model", self.s.read("etc/rg500l/model"))
+        default = self.s.read("etc/shadow").replace(b"$salt$", b"$default$")
+        self.s.write("rom/etc/shadow", default)
+        self.s.write("etc/shadow", default)
+        values = []
+        for idx, name in enumerate(("eth0", "eth1", "usb0", "host")):
+            values.append(f"02:01:00:00:00:0{idx}".encode())
+            self.s.write("rom/etc/rg500l/" + name, values[-1] + b"\n")
+        self.s.boot()
+        self.assertEqual(values, self.s.read("etc/rg500l/macs").split())
+        self.assertEqual(default, self.s.read("etc/shadow"))
+        self.assertFalse((self.s.root / "etc/dropbear/authorized_keys").exists())
+        self.assertIn(b"RootPasswordAuth 'on'", self.s.read("etc/config/dropbear"))
+        self.s.save()
+        with tarfile.open(self.s.root / "tmp/sysupgrade.tgz") as archive:
+            self.assertNotIn("etc/rg500l-restore/identity/authorized_keys", archive.getnames())
+            self.assertIn("etc/rg500l-restore/identity/macs", archive.getnames())
+
+    def test_corrupt_archive_blocks_reboot(self):
+        self.model()
+        self.s.boot()
+        self.s.write("sysupgrade.tgz", b"broken")
+        self.s.boot(expect=1)
+        self.assertTrue(self.s.marker("failed").exists())
+        self.assertFalse((self.s.root / "tmp/rg500l/management-ready").exists())
+        self.s.remove("sysupgrade.tgz")
+        self.s.boot(expect=1)
+
+    def test_simulated_management_requires_matching_board(self):
+        self.model()
+        self.s.write("rom/etc/rg500l/simulated", b"1\n")
+        self.s.write("tmp/sysinfo/board_name", b"linux,dummy-virt\n")
+        self.s.write("proc/device-tree/model", b"linux,dummy-virt\0")
+        self.s.write("etc/config/network", sample()["network"].replace(
+            b"interface 'lan'", b"interface 'lan'\n\toption device 'br-lan'") +
+            b"config device 'eth0'\n\toption macaddr '02:11:22:33:44:55'\n"
+            b"config device 'eth1'\n\toption macaddr '02:11:22:33:44:56'\n")
+        self.s.boot()
+        self.assertIn(b'iifname != "br-lan"', self.s.read("tmp/input.rules"))
+        self.assertIn(b'iifname "lo" accept', self.s.read("tmp/input.rules"))
+        self.s.write("proc/device-tree/model", b"RG500L-EU\0")
+        self.s.boot(expect=1)
+        self.assertFalse((self.s.root / "tmp/rg500l/management-ready").exists())
+
+    def test_filter_failure_blocks_management(self):
+        self.model()
+        self.s.boot(expect=1, env={"RG_TEST_NFT_FAIL": "1"})
+        self.assertFalse((self.s.root / "tmp/rg500l/management-ready").exists())
+        self.assertFalse(self.s.marker("done").exists())
+
+    def test_corrupt_macs_are_not_regenerated(self):
+        self.model()
+        self.s.write("etc/rg500l/macs", b" ".join([b"02:00:00:00:00:01"] * 4) + b"\n")
+        self.s.boot(expect=1)
+        self.assertTrue(self.s.marker("failed").exists())
+
 
 class Save(Base):
     def test_round_trip_members_and_modes(self):

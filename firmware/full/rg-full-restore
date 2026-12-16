@@ -24,5 +24,10 @@ boot() {
 		rg_restore_unavailable
 		return 1
 	}
-	rg_restore_config
+	if [ -e "$RG_MODEL" ]; then
+		mkdir -p /tmp/rg500l && rm -f "$RG_READY" || return 1
+		rg_restore_config && touch "$RG_READY" || return 1
+	else
+		rg_restore_config
+	fi
 }

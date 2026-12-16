@@ -18,6 +18,7 @@ class Guest(unittest.TestCase):
         patch.object(guest.check, "ssh", self.ssh).start()
         patch.object(guest.check, "service_checks").start()
         patch.object(guest.check, "login").start()
+        self.panel = patch.object(guest.fullweb, "check_panel").start()
         self.saved = guest.configure(2222, 4443)
         self.boot += 1
 
@@ -55,11 +56,15 @@ class Guest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "host identity"):
             self.accept(True)
         self.host = "a"
+        self.panel.assert_not_called()
         self.accept(True)
+        port, hosts, name = self.panel.call_args.args
+        self.assertEqual((port, hosts.name, name), (2222, "known_hosts", "rg-full-custom"))
         with self.assertRaisesRegex(ValueError, "reboot"):
             self.accept(True, True)
         self.boot += 1
         self.accept(True, True)
+        self.panel.assert_called_once()
 
     def test_reset(self):
         self.custom = False
@@ -72,10 +77,14 @@ class Guest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UCI"):
             self.accept(False)
         self.extra = b""
+        self.panel.assert_not_called()
         self.accept(False)
+        port, hosts, name = self.panel.call_args.args
+        self.assertEqual((port, hosts.name, name), (2222, "known_hosts", "RG500L"))
         self.boot += 1
         self.prefix = "fd01:2:3"
         with self.assertRaisesRegex(ValueError, "configuration changed"):
             self.accept(False, True)
         self.prefix = "fd33:ab:0"
         self.accept(False, True)
+        self.panel.assert_called_once()

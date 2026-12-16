@@ -88,17 +88,22 @@ def closure(root, out):
     return dict(sorted(entries.items()))
 
 
+def extract(image: Path, root: Path, out: Path):
+    """Extract only the modem closure from a caller-supplied factory filesystem."""
+    tool = TOP / ".tools/usr/bin/unsquashfs"
+    subprocess.run([tool if tool.exists() else "unsquashfs", "-no-progress", "-d", root,
+                    image, "usr", "lib", "bin", "sbin", "etc"], check=True,
+                   stdout=subprocess.DEVNULL)
+    return closure(root, out)
+
+
 def build():
     volume, _ = original("a")
     with tempfile.TemporaryDirectory(dir=PRIVATE) as folder:
         temp = Path(folder)
         image, root, out = temp / "root.sqfs", temp / "system", temp / "vendor"
         image.write_bytes(payload(volume))
-        tool = TOP / ".tools/usr/bin/unsquashfs"
-        subprocess.run([tool if tool.exists() else "unsquashfs", "-no-progress", "-d", root,
-                        image, "usr", "lib", "bin", "sbin", "etc"], check=True,
-                       stdout=subprocess.DEVNULL)
-        manifest = closure(root, out)
+        manifest = extract(image, root, out)
         # Resolve the dynamic closure without launching any modem service.
         for exe in (*SERVICES, *CLIENTS):
             check = subprocess.run(["qemu-aarch64", out / LOADER, "--list",

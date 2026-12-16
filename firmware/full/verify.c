@@ -890,21 +890,50 @@ static void parse_tar(int fd, size_t length, struct members *members)
 
 /* Byte for byte the record built by firmware/fullimage.py:metadata(): sorted
  * keys, compact separators and one trailing newline.  Every field is derived
- * here from the verified tar and the compiled layout; nothing is copied from
- * the signed file itself. */
+ * here from the verified tar and compiled layout except the strictly newer
+ * release number. Reconstructing it also enforces canonical decimal syntax. */
 static size_t expected_info(const char *kernel_sha, const char *root_sha,
                             const char *unit, int root_lebs, int data_lebs)
 {
+#ifdef RG_MODEL_PROFILE
+    (void)unit;
+    const char *runtime = !strcmp(RG_MODEL_PROFILE, "management") ?
+                          "none" : "rg500l-eu-mt6890-musl-v1";
+    RG_CHECK(!strcmp(RG_MODEL_PROFILE, "management") || !strcmp(RG_MODEL_PROFILE, "cellular"),
+             "profile");
+    RG_CHECK(!strcmp(RG_BOARD, RG_SIMULATED ? "rg500l-sim" : "cyber,rg500l-eu-aa") &&
+             !strcmp(RG_TARGET, "mediatek/mt6890"), "board");
+    const char *tag = "\"release\":";
+    const char *release = strstr(infobuf, tag);
+    RG_CHECK(release, "metadata");
+    release += strlen(tag);
+    size_t digits = strspn(release, "0123456789");
+    RG_CHECK(digits && digits <= 10 && release[digits] == ',', "metadata");
+    unsigned long long version = strtoull(release, NULL, 10);
+    RG_CHECK(version > RG_MODEL_VERSION && version <= 2147483647, RG_MODEL_ID);
+    int length = snprintf(
+        expectbuf, sizeof(expectbuf),
+        "{\"compat_version\":\"1.0\",\"metadata_version\":\"1.1\","
+        "\"rg500l\":{\"boot\":\"fixed-a\",\"data_lebs\":%d,\"format\":2,"
+        "\"hardware\":\"AA\",\"kernel_sha256\":\"%s\",\"layout_sha256\":\"%s\","
+        "\"minimum_upgrader\":2,\"profile\":\"%s\",\"release\":%llu,"
+        "\"root_lebs\":%d,\"root_sha256\":\"%s\",\"runtime\":\"%s\"},"
+#else
     int length = snprintf(
         expectbuf, sizeof(expectbuf),
         "{\"compat_version\":\"1.0\",\"metadata_version\":\"1.1\","
         "\"rg500l\":{\"data_lebs\":%d,\"kernel_sha256\":\"%s\","
         "\"layout_sha256\":\"%s\",\"root_lebs\":%d,"
         "\"root_sha256\":\"%s\",\"unit_sha256\":\"%s\"},"
+#endif
         "\"supported_devices\":[\"%s\"],"
         "\"version\":{\"board\":\"" RG_DEVICE "\",\"dist\":\"OpenWrt\","
         "\"revision\":\"%s\",\"target\":\"%s\",\"version\":\"SNAPSHOT\"}}\n",
+#ifdef RG_MODEL_PROFILE
+        data_lebs, kernel_sha, RG_LAYOUT, RG_MODEL_PROFILE, version, root_lebs, root_sha, runtime,
+#else
         data_lebs, kernel_sha, RG_LAYOUT, root_lebs, root_sha, unit,
+#endif
         RG_BOARD, RG_REVISION, RG_TARGET);
 
     RG_CHECK(length > 0 && (size_t)length < sizeof(expectbuf), "metadata");

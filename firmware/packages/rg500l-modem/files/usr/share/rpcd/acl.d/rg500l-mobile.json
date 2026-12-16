@@ -1,0 +1,12 @@
+{
+  "rg500l-mobile": {
+    "description": "RG500L cellular diagnostics and radio configuration",
+    "read": { "ubus": { "rg500l.mobile": ["capabilities", "detail", "query"] } },
+    "write": { "ubus": { "rg500l.mobile": ["lock", "diagnostics"] } }
+  },
+  "rg500l-sms": {
+    "description": "RG500L private SMS inbox and paid SMS submission",
+    "read": { "ubus": { "rg500l.mobile": ["capabilities"] } },
+    "write": { "ubus": { "rg500l.mobile": ["sms", "send"] } }
+  }
+}

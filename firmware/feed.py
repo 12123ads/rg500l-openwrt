@@ -9,11 +9,13 @@ from . import WORK
 from kernel.mtk import require
 
 
-def provision():
+def provision(overlay=None):
+    if overlay is None:
+        overlay = TREE / "files"
     key = TREE / "private-key.pem"
     key.chmod(0o600)
     apk = TREE/"staging_dir/host/bin/apk"
-    repository = TREE/"files/usr/share/rg500l/packages"
+    repository = overlay / "usr/share/rg500l/packages"
     repository.parent.mkdir(parents=True, exist_ok=True)
     base = TREE/"bin/packages/aarch64_cortex-a53/base"
     require(repository.parent.resolve()==repository.parent, "feed staging path")
@@ -35,7 +37,7 @@ def provision():
         if repository.exists():
             repository.rename(tmp/"old")
         root.rename(repository)
-    settings=TREE/"files/etc/apk/repositories.d"
+    settings = overlay / "etc/apk/repositories.d"
     settings.mkdir(parents=True,exist_ok=True)
     # This is a private target, not a published snapshot package directory.
     (settings/"distfeeds.list").write_text("/usr/share/rg500l/packages/packages.adb\n")

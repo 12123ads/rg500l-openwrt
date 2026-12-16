@@ -28,6 +28,7 @@ FLASH = "luci-static/resources/view/system/flash.js"
 ACL = "usr/share/rpcd/acl.d/luci-mod-system.json"
 # A clean hunk alone cannot detect edits outside the patch context.
 BASE_HASHES = {
+    "lib/preinit/10_indicate_preinit": "90474796721353487704778ec36a9023658cb6c8857b0b635ee36b4898ad4438",
     "sbin/sysupgrade": "efa7ea757a6ae0b7aca9e4b4bde893091899ff2a18331155cb1d2c9e2fd9adf2",
     "lib/upgrade/stage2": "c494d3cc230b30da3f5b44f6d5d97f2e05d5a4abb87259111375df69fb2c668c",
     "lib/upgrade/do_stage2": "b849b405446a5e6b1467d67bdd712e3ade9d215c78cf2bf80264914e21dfeed3",
@@ -89,6 +90,7 @@ def patched(directory, filename, paths):
 def overlays(tree, layout, simulated):
     base = tree / BASE
     files = patched(base, "sysupgrade.patch", ["sbin/sysupgrade"])
+    files.update(patched(base, "preinit.patch", ["lib/preinit/10_indicate_preinit"]))
     files.update(patched(base, "stage2.patch", ["lib/upgrade/stage2", "lib/upgrade/do_stage2"]))
     if simulated:
         # Keep board_name intact for network defaults and the independent C guard.
@@ -171,6 +173,13 @@ def link(tree, layout, public, simulated):
     header = (layout.header() + f'#define RG_SIMULATED {int(simulated)}\n'
               f'#define RG_KEY_NAME "{name}"\n#define RG_KEY_SHA256 "{fullimage.sha(key)}"\n'
               f'#define RG_REVISION "{upgrade.VERSION}"\n')
+    if "RG_MODEL_PROFILE" in os.environ:
+        profile = os.environ["RG_MODEL_PROFILE"]
+        version = os.environ.get("RG_MODEL_VERSION", "")
+        require(profile in ("management", "cellular") and
+                re.fullmatch("[1-9][0-9]{0,9}", version) and int(version) <= 2147483647,
+                "invalid model build policy")
+        header += f'#define RG_MODEL_PROFILE "{profile}"\n#define RG_MODEL_VERSION {version}\n'
     with tempfile.TemporaryDirectory(dir=tree.parent) as tmp:
         tmp = Path(tmp)
         (tmp / "layout.h").write_text(header)
@@ -237,8 +246,12 @@ def check(tree, layout, public, simulated):
         path = root / "etc/rc.d" / entry
         require(path.readlink() == Path("../init.d") / entry[3:] and os.access(path, os.X_OK), entry)
     check_shadow(tree / "files/etc/shadow", root / "etc/shadow")
-    for path in ("etc/dropbear/authorized_keys", "etc/rg500l/usb0", "etc/rg500l/host",
-                 "etc/uci-defaults/98-rg500l", "sbin/rgfull"):
+    identity = ("etc/dropbear/authorized_keys", "etc/rg500l/usb0", "etc/rg500l/host")
+    if "RG_MODEL_PROFILE" in os.environ:
+        identity = ("etc/rg500l/model",)
+        require(not os.path.lexists(root / "etc/dropbear/authorized_keys"),
+                "model cannot contain an SSH authorization file")
+    for path in (*identity, "etc/uci-defaults/98-rg500l", "sbin/rgfull"):
         require((root / path).read_bytes() == (tree / "files" / path).read_bytes(), path)
     require(b"RG-FULL STOP" in (root / "sbin/upgraded").read_bytes(), "unpatched upgraded")
     for path in ("lib/netifd/proto/rg500l.sh", "usr/libexec/rpcd/rg500l", "sbin/sysupgrade"):

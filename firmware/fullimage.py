@@ -1,7 +1,7 @@
 """Signed, single-slot RG500L sysupgrade images. Never infer a layout from an upload."""
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import os
@@ -25,6 +25,41 @@ CONTROL = f"BOARD={BOARD}\n".encode()
 EPOCH = 1797201928
 TREE = WORK / "openwrt"
 LIMIT = 300 << 20
+
+
+@dataclass(frozen=True)
+class ModelPolicy:
+    profile: str
+    mode: str
+    version: int
+    password_hash: str = field(repr=False)
+    addresses: dict[str, str] | None = field(default=None, repr=False)
+    installed_version: int = 0
+    runtime_source: Path | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        require(self.profile in ("management", "cellular") and self.mode in ("generic", "migrate"),
+                "unsupported model profile")
+        require(type(self.version) is type(self.installed_version) is int
+                and 0 <= self.installed_version < self.version <= 2147483647, "model version")
+        require(isinstance(self.password_hash, str) and re.fullmatch(
+            r"\$6\$(?:rounds=[1-9][0-9]{3,8}\$)?[./a-zA-Z0-9]{1,16}\$[./a-zA-Z0-9]{86}",
+            self.password_hash), "model password hash")
+        require(isinstance(self.runtime_source, Path) if self.profile == "cellular"
+                else self.runtime_source is None, "model runtime source")
+        if self.mode == "generic":
+            require(self.addresses is None, "unexpected device identity")
+        else:
+            require(self.installed_version == 0 and isinstance(self.addresses, dict)
+                    and self.addresses.keys() == {"eth0", "eth1", "usb0", "host"}
+                    and all(isinstance(v, str) and re.fullmatch(r"[0-9a-f][26ae](?::[0-9a-f]{2}){5}", v)
+                            for v in self.addresses.values())
+                    and len(set(self.addresses.values())) == 4, "migration identity")
+
+    @property
+    def runtime(self):
+        from .full.runtime import COMPATIBILITY
+        return "none" if self.profile == "management" else COMPATIBILITY
 
 
 @dataclass(frozen=True)
@@ -121,17 +156,17 @@ def simulation_layout():
 SQUASH = "root.squashfs"
 
 
-def production_inputs(boot, sig, squash, layout):
+def production_inputs(boot, sig, squash, layout, *, model=None):
     from .full import early, production
     require(layout == load_layout() and root.aligned_squash(squash) == squash,
             "A-only inputs")
     volume = squash.ljust(mtk.align(len(squash), ubi.LEB), b"\xff")
     mtk.check_pair(sig, ubi.payload(volume), b"")
     key = production.kernel_identity(boot)
-    return early.tree(layout, key, volume), early.initramfs(volume, squash, layout)
+    return early.tree(layout, key, volume, model=model), early.initramfs(volume, squash, layout)
 
 
-def build_inputs(source, layout):
+def build_inputs(source, layout, *, model=None):
     """Independently rebuild the DT and initramfs, never trust an uploaded sidecar."""
     mtdpolicy.private_dir(source)
     require({p.name for p in source.iterdir()} == {upgrade.BOOT, upgrade.SIG, SQUASH},
@@ -139,7 +174,7 @@ def build_inputs(source, layout):
     boot = upgrade.read(source / upgrade.BOOT, layout.parts[layout.boot_index][2] - 1)
     sig = upgrade.read(source / upgrade.SIG, 3680)
     squash = upgrade.read(source / SQUASH, ubi.ROOT_LIMIT)
-    return boot, sig, squash, *production_inputs(boot, sig, squash, layout)
+    return boot, sig, squash, *production_inputs(boot, sig, squash, layout, model=model)
 
 
 def sha(data):
@@ -213,7 +248,7 @@ def members(raw, layout):
     return result["kernel"], result["root_ro.sig"], result["root"]
 
 
-def metadata(layout, boot, sig, squash, pub, *, trusted=None):
+def metadata(layout, boot, sig, squash, pub, *, trusted=None, model=None):
     from .full.inputs import check_boot, inspect_root
 
     require(0 < len(boot) < layout.parts[layout.boot_index][2]
@@ -228,16 +263,21 @@ def metadata(layout, boot, sig, squash, pub, *, trusted=None):
     else:
         require(layout == load_layout(), "A-only baseline unavailable")
         if trusted is None:
-            trusted = production_inputs(boot, sig, squash, layout)
+            trusted = production_inputs(boot, sig, squash, layout, model=model)
         native = check_boot(boot, sig, volume, layout, *trusted)
-    revision, unit = inspect_root(squash, layout, pub.name, pub.read_bytes())
-    if layout != simulation_layout():
+    revision, unit = inspect_root(squash, layout, pub.name, pub.read_bytes(), model=model)
+    if model is not None or layout != simulation_layout():
         require(revision == upgrade.VERSION, "wrong target revision")
     record = dict(metadata_version="1.1", compat_version="1.0", supported_devices=[layout.board],
                   version=dict(dist="OpenWrt", version="SNAPSHOT", target=layout.target,
                                board=BOARD, revision=revision),
                   rg500l=dict(layout_sha256=layout.digest, kernel_sha256=sha(native),
                               root_sha256=sha(volume), unit_sha256=unit, root_lebs=r, data_lebs=d))
+    if model is not None and model.mode == "generic":
+        fields = record["rg500l"]
+        del fields["unit_sha256"]
+        fields.update(boot="fixed-a", format=2, hardware="AA", minimum_upgrader=2,
+                      profile=model.profile, release=model.version, runtime=model.runtime)
     return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
@@ -273,7 +313,7 @@ def split(data, kind):
     return data[:-length], data[-length + header:-16]
 
 
-def verify_file(package, pub, layout, trusted=None):
+def verify_file(package, pub, layout, trusted=None, *, model=None):
     raw = upgrade.read(package, LIMIT)
     signed, cert = split(raw, 0)
     tar, info = split(signed, 1)
@@ -293,36 +333,37 @@ def verify_file(package, pub, layout, trusted=None):
         run("ucert", "-V", "-m", "-", "-c", path, "-P", pub.parent, data=stream)
         upgrade.check_signature(stream, cert[-152:-1], pub)
         require(run("fwtool", "-T", "-i", "/dev/null", "-", data=signed) == tar, "tar bytes")
-    require(info == metadata(layout, *members(tar, layout), pub, trusted=trusted), "metadata")
+    require(info == metadata(layout, *members(tar, layout), pub, trusted=trusted, model=model),
+            "metadata")
     return sha(raw)
 
 
-def publish(output, secret, public, layout, boot, sig, squash, trusted=None):
+def publish(output, secret, public, layout, boot, sig, squash, trusted=None, *, model=None):
     parent = upgrade.directory(output.parent)
     require(not os.path.lexists(output), "output exists")
     with workspace(public, parent) as (tmp, pub):
-        info = metadata(layout, boot, sig, squash, pub, trusted=trusted)
+        info = metadata(layout, boot, sig, squash, pub, trusted=trusted, model=model)
         out = archive(tmp, boot, sig, squash)
         seal(tmp, out, info, secret, pub)
         out.chmod(0o600)
-        digest = verify_file(out, pub, layout, trusted)
+        digest = verify_file(out, pub, layout, trusted, model=model)
         os.link(out, output)
         return digest
 
 
-def pack(source, output, secret, public):
+def pack(source, output, secret, public, *, model=None):
     layout = load_layout()
     upgrade.directory(source)
     require(not output.absolute().is_relative_to(source.absolute()), "overlapping output")
-    boot, sig, squash, dtb, initramfs = build_inputs(source, layout)
+    boot, sig, squash, dtb, initramfs = build_inputs(source, layout, model=model)
     return publish(output, secret, public, layout, boot, sig, root.aligned_squash(squash),
-                   (dtb, initramfs))
+                   (dtb, initramfs), model=model)
 
 
-def verify(package, public):
+def verify(package, public, *, model=None):
     layout = load_layout()
     with workspace(public, WORK) as (_, pub):
-        return verify_file(package, pub, layout)
+        return verify_file(package, pub, layout, model=model)
 
 
 def main(argv=None):

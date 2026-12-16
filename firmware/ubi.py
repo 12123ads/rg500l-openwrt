@@ -69,11 +69,17 @@ def original(slot, original_dir=PRIVATE / "original"):
     from kernel.trial import B_VOLUME
     index, expected = {"a": (29, A_VOLUME), "b": (42, B_VOLUME)}[slot]
     volume = root_volume((original_dir / f"mtd{index}").read_bytes())
-    require(hashlib.sha256(volume).hexdigest() == expected, "unexpected read-only volume")
     sig = (original_dir / f"mtd{index-1}").read_bytes()
-    require(sig[3680:] == b"\xff" * (len(sig)-3680), "root signature trailer")
-    mtk.check_pair(sig[:3680], payload(volume), b"")
-    return volume, sig[:3680]
+    return volume, verify_original(volume, sig, expected)
+
+
+def verify_original(volume, sig, expected):
+    """Verify the signed logical root against its known digest and detached partition."""
+    require(hashlib.sha256(volume).hexdigest() == expected, "unexpected read-only volume")
+    require(sig.count(b"\xff", 3680) == len(sig) - 3680, "root signature trailer")
+    signature = sig[:3680]
+    mtk.check_pair(signature, payload(volume), b"")
+    return signature
 
 
 def extract_a():

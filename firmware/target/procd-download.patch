@@ -38,7 +38,7 @@
 +{
 +	if (msg && blob_len(msg))
 +		return UBUS_STATUS_INVALID_ARGUMENT;
-+	if (is_container() || !rg_download_ready())
++	if (is_container() || !rg_download_ready() || !rg_restart_allowed())
 +		return UBUS_STATUS_NOT_SUPPORTED;
 +
 +	procd_shutdown(RG_DOWNLOAD_EVENT);
@@ -58,11 +58,14 @@
  	UBUS_METHOD("validate_firmware_image", validate_firmware_image, validate_firmware_image_policy),
 --- /dev/null
 +++ b/rg-download.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,76 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +#pragma once
 +
 +#include <arpa/inet.h>
++#include <errno.h>
++#include <signal.h>
++#include <sys/wait.h>
 +#include <fcntl.h>
 +#include <linux/reboot.h>
 +#include <stdint.h>
@@ -76,15 +79,16 @@
 +
 +static inline int rg_mode_value(const char *path, uint32_t expected)
 +{
-+	uint32_t value;
++	uint32_t value[2];
 +	int fd = open(path, O_RDONLY | O_CLOEXEC);
 +
 +	if (fd < 0)
 +		return 0;
 +
-+	ssize_t n = read(fd, &value, sizeof(value));
++	/* A binding property must be exactly one big-endian cell. */
++	ssize_t n = read(fd, value, sizeof(value));
 +
-+	return close(fd) == 0 && n == sizeof(value) && ntohl(value) == expected;
++	return close(fd) == 0 && n == sizeof(value[0]) && ntohl(value[0]) == expected;
 +}
 +
 +static inline int rg_download_ready(void)
@@ -92,6 +96,35 @@
 +	return rg_mode_value(RG_MODE "offset", 0x24) &&
 +	       rg_mode_value(RG_MODE "mask", 0x0f) &&
 +	       rg_mode_value(RG_MODE "mode-download", 9);
++}
++
++/* A-only has no usable second slot. Check the running ROM's admission
++ * helper before shutdown, while its mount and control mirrors are available.
++ * A RAM trial has no fixed-A marker or ROM helper. */
++static inline int rg_restart_allowed(void)
++{
++	const char *path = "/rom/sbin/rgfull";
++	int status;
++	pid_t pid, done;
++
++	if (access("/proc/device-tree/nfi@11005000/nand@0/rg500l,aonly", F_OK)) {
++		if (errno != ENOENT)
++			return 0;
++		return access(path, F_OK) < 0 && errno == ENOENT;
++	}
++	pid = fork();
++	if (pid < 0)
++		return 0;
++	if (!pid) {
++		signal(SIGALRM, SIG_DFL);
++		alarm(4);
++		execl(path, "rgfull", "check-download", (char *)NULL);
++		_exit(127);
++	}
++	do {
++		done = waitpid(pid, &status, 0);
++	} while (done < 0 && errno == EINTR);
++	return done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 +}
 +
 +static inline int rg_reboot(int event)

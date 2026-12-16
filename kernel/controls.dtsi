@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Preserve the active-low GPIO assignments and original debounce times.
+&{/gpio-keys/button0} {
+	linux,code = <0x198>; // KEY_RESTART -> rc.button/reset
+	debounce-interval = <5>;
+};
+
+&{/gpio-keys/button1} {
+	linux,code = <0x211>; // KEY_WPS_BUTTON -> rc.button/wps
+};

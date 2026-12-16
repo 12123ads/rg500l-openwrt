@@ -22,7 +22,7 @@ import tempfile
 import unittest
 
 from firmware import HERE, WORK, fullimage as full, ubi, upgrade
-from tests.test_fullinputs import MACS, make_root
+from tests.test_fullinputs import MACS, make_root, _populate, _squash, _write
 
 VERIFY = HERE / "full" / "verify.c"
 HEADER = HERE / "full" / "rgfull.h"
@@ -82,6 +82,62 @@ class Verify(unittest.TestCase):
         self.assertEqual(len(fields), 11, result.stdout)
         self.assertEqual([int(value) for value in fields[1:]],
                          self.fixture.expected)
+
+    def test_model_protocol(self):
+        f = self.fixture
+        folder = f.folder / "model-root"
+        _populate(folder, f.name, f.pub_bytes, version="new")
+        for port in ("usb0", "host"):
+            (folder / "etc/rg500l" / port).unlink()
+        shadow = "$6$test$" + "A" * 86
+        _write(folder, "etc/shadow", f"root:{shadow}:0:0:99999:7:::\n".encode())
+        policy = full.ModelPolicy("management", "generic", 3, shadow, installed_version=2)
+        binary = f.build / "model-verify"
+        subprocess.run([CC, *FLAGS, "-O2", '-DRG_MODEL_PROFILE="management"',
+                        "-DRG_MODEL_VERSION=2", "verify.c", "harness.c", "-o", binary],
+                       cwd=f.build, check=True)
+
+        def package(model):
+            _write(folder, "etc/rg500l/model",
+                   f"{model.profile}\n{model.mode}\n{model.version}\n".encode())
+            _write(folder, "sbin/rgfull",
+                   b"\x7fELF" + f"RG500L-v2:{model.profile}:{model.version}\0".encode(), 0o755)
+            squash = _squash(folder)
+            volume = squash.ljust(f.layout.capacity(len(squash))[0] * ubi.LEB, b"\xff")
+            out = f.path("model.bin")
+            full.publish(out, f.secret, f.public, f.layout, f.boot,
+                         upgrade.sign(volume, f.secret), squash, model=model)
+            with full.workspace(f.public, f.folder) as (_, pub), self.assertRaises(ValueError):
+                full.verify_file(out, pub, f.layout)
+            return out.read_bytes()
+
+        def check(raw, success=False, runner=binary):
+            result, leftovers = f.run(raw, runner=[runner])
+            self.assertEqual(leftovers, [])
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+
+        raw = package(policy)
+        check(raw, True)
+        check(raw, runner=f.binary)
+        check(f.raw)
+        tar, info = full.split(full.split(raw, 0)[0], 1)
+        self.assertNotIn(b"unit_sha256", info)
+        for key, value in (("release", 2), ("release", 1), ("release", 2147483648),
+                           ("release", "*"), ("hardware", "AB"), ("format", 1),
+                           ("profile", "cellular"), ("runtime", "rg500l-eu-mt6890-musl-v1"),
+                           ("minimum_upgrader", 3), ("boot", "auto"),
+                           ("layout_sha256", "0" * 64), ("unit_sha256", f.unit)):
+            with self.subTest(key=key, value=value):
+                record = json.loads(info)
+                record["rg500l"][key] = value
+                check(f.reseal(tar, canonical(record)))
+        addresses = {name: f"02:00:00:00:00:{i:02x}"
+                     for i, name in enumerate(("usb0", "host", "eth0", "eth1"), 1)}
+        for name, value in addresses.items():
+            _write(folder, "etc/rg500l/" + name, (value + "\n").encode())
+        migration = package(full.ModelPolicy("management", "migrate", 2, shadow, addresses))
+        check(migration, True, f.binary)
+        check(migration)
 
     def test_inputs(self):
         self.stopped(self.fixture.raw, "input", unit="A" * 64)

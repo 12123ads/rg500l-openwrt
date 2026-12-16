@@ -88,7 +88,7 @@ class Network(unittest.TestCase):
         stub="""
 cat() { echo ready; }
 call() { echo "$SIM"; }
-timeout() { echo "MIPC_NW_REGISTER_STATE_$NW"; }
+check_network() { echo "MIPC_NW_REGISTER_STATE_$NW"; }
 work=test
 roaming=$3
 registered && echo ONLINE || echo "$reason"

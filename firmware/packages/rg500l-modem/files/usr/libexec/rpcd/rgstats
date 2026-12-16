@@ -1,0 +1,13 @@
+#!/bin/sh
+case "$1:$2" in
+	list:) echo '{"status":{}}';;
+	call:status)
+		read -r input || :
+		state=/tmp/rg-history/state
+		if [ -s "$state" ]; then
+			awk -v action=status -v now="$(cut -d. -f1 /proc/uptime)" -f /usr/libexec/rg500l/history.awk "$state"
+		else
+			echo '{"ready":false,"persistent":false,"samples":[]}'
+		fi;;
+	*) exit 2;;
+esac

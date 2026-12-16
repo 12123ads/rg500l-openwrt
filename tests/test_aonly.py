@@ -1,4 +1,7 @@
 """Offline checks. Hardware-specific tests use the original read-only capture."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -26,6 +29,42 @@ class Guards(unittest.TestCase):
                     mtk.sha(data).hex(): {"lk": edits}}), self.assertRaises(ValueError):
                 aonly.patch_payload("lk", data)
 
+    def test_detached_mirrors(self):
+        source = bytearray(b"\xa5" * (1 << 20))
+        offsets = [i * 262144 + 2048 for i in range(4)]
+        health = dict(ecc_failures=0, corrected_bits=0, bad_blocks=0)
+        for start in offsets:
+            source[start:start + 16] = bytes.fromhex("00414230ffffffff0f0101000e000100")
+        for attr in health:
+            with self.assertRaises(ValueError):
+                aonly.rehearse_counter(bytes(source), **dict(health, **{attr: 1}))
+        for count in (1, 0, 5, 6):
+            for start in offsets:
+                source[start + 9] = count
+            data = bytes(source)
+            expected = tuple(i + 9 for i in offsets) if count == 1 else ()
+            self.assertEqual(aonly.rehearse_counter(data, **health), (count, expected))
+            self.assertEqual(source, data)
+        for start in offsets:
+            source[start + 9] = 1
+        source[offsets[-1] + 31] ^= 1
+        before = bytes(source)
+        with self.assertRaisesRegex(ValueError, "mirror tails"):
+            aonly.rehearse_counter(before, **health)
+        self.assertEqual(source, before)
+        source[offsets[-1] + 31] ^= 1
+        for start in offsets:
+            source[start + 9] = 7
+        with self.assertRaises(ValueError):
+            aonly.rehearse_counter(bytes(source), **health)
+        source[offsets[-1] + 9] = 1
+        with self.assertRaises(ValueError):
+            aonly.rehearse_counter(bytes(source), **health)
+        for start in offsets:
+            source[start + 9:start + 11] = b"\x01\x00"
+        with self.assertRaises(ValueError):
+            aonly.rehearse_counter(bytes(source), **health)
+
     def test_short_and_unknown(self):
         for raw in (b"", mtk.MARK, bytes(512)):
             with self.assertRaises(ValueError):
@@ -47,6 +86,36 @@ class Guards(unittest.TestCase):
             for bad in (b"abc", b"ab", b"abcd"):
                 with self.assertRaises(ValueError):
                     aonly._publish(b"abc", bad)
+
+
+class VerifyBackup(unittest.TestCase):
+    def test_incomplete_directory(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(StringIO()) as error:
+            with self.assertRaises(SystemExit) as result:
+                aonly.main(["verify-backup", tmp])
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("unexpected backup set", error.getvalue())
+            self.assertFalse(any(Path(tmp).iterdir()))
+
+    @unittest.skipUnless(os.environ.get("RG_AB_BACKUP"), "set RG_AB_BACKUP to the AB256 capture")
+    def test_external_capture(self):
+        with (patch.object(mtk, "TestSigner", side_effect=AssertionError("signing")),
+              patch.object(aonly, "_publish", side_effect=AssertionError("publishing")),
+              redirect_stdout(StringIO()) as output):
+            aonly.main(["verify-backup", os.environ["RG_AB_BACKUP"]])
+        self.assertIn("confirmed A", output.getvalue())
+
+    @unittest.skipUnless(os.environ.get("RG_AB_BACKUP"), "set RG_AB_BACKUP to the AB256 capture")
+    def test_boot_b_damage(self):
+        path = Path(os.environ["RG_AB_BACKUP"]) / "mtd40"
+        raw = bytearray(aonly.upgrade.read(path, aonly.pack.BOOT_SIZE))
+        raw[-1] ^= 1
+        with self.assertRaisesRegex(ValueError, "boot_b trailer"):
+            aonly._verify_boot_b(raw)
+        raw[-1] ^= 1
+        raw[2048] ^= 1
+        with self.assertRaisesRegex(ValueError, "unexpected boot_b"):
+            aonly._verify_boot_b(raw)
 
 
 @unittest.skipUnless(aonly._BEFORE.is_dir(), "needs the single RG500L capture")

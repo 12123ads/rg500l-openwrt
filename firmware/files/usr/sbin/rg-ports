@@ -1,0 +1,136 @@
+#!/bin/sh
+# Read-only. Never bring links up or toggle firewall offload.
+field() { cat "$1" 2>/dev/null || printf 'unknown'; }
+udc=/sys/class/udc/11201000.usb
+printf 'USB state=%s negotiated=%s maximum=%s\n' "$(field "$udc/state")" "$(field "$udc/current_speed")" "$(field "$udc/maximum_speed")"
+for dev in eth0 eth1 usb0; do
+	dir=/sys/class/net/$dev
+	[ -d "$dir" ] || { echo "$dev absent"; continue; }
+	printf '%s phy=%s carrier=%s Mbps=%s rx=%s tx=%s\n' "$dev" "$(field "$dir/phydev/phy_id")" "$(field "$dir/carrier")" "$(field "$dir/speed")" "$(field "$dir/statistics/rx_bytes")" "$(field "$dir/statistics/tx_bytes")"
+done
+wan=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.l3_device')
+case "$wan" in
+	ccmni[0-9]|ccmni1[0-9]|ccmni20) printf 'WAN %s rx=%s tx=%s\n' "$wan" "$(field "/sys/class/net/$wan/statistics/rx_bytes")" "$(field "/sys/class/net/$wan/statistics/tx_bytes")";;
+	*) echo 'WAN no active CCMNI observed';;
+esac
+# Conntrack flags cover all interfaces. They are not PPE hit counters.
+if summary=$(awk '
+	NR > 4096 { truncated=1; exit }
+	/\[HW_OFFLOAD\]/ { hw++; next }
+	/\[OFFLOAD\]/ { sw++ }
+	END { printf "sampled=%d software=%d hardware=%d truncated=%d",
+		     NR-truncated, sw, hw, truncated }
+' /proc/net/nf_conntrack 2>/dev/null); then
+	echo "OFFLOAD scope=global $summary ppe_hits=unverified"
+else
+	echo "OFFLOAD scope=global unavailable ppe_hits=unverified"
+fi
+dt=/sys/firmware/devicetree/base
+platform=/sys/bus/platform/devices
+usb=$dt/usb@11201000
+gadget=/sys/kernel/config/usb_gadget/rg
+
+# Configfs link names are arbitrary. Check their targets in each configuration.
+adb=unknown
+ecm=unknown
+if [ -d "$gadget/configs/c.1" ]; then
+	adb=unlinked
+	ecm=unlinked
+	for link in "$gadget"/configs/*/*; do
+		[ -L "$link" ] || continue
+		target=$(readlink -f "$link") || continue
+		[ -d "$target" ] || continue
+		case "$target" in
+			"$gadget/functions/ffs.adb") adb=linked;;
+			"$gadget/functions/ecm.usb0") ecm=linked;;
+		esac
+	done
+fi
+binding=$(field "$gadget/UDC")
+ffs=$(awk '$3 == "functionfs" && $1 == "adb" { found=1 }
+	END { print found ? "mounted" : "unseen" }' /proc/mounts 2>/dev/null) || ffs=unknown
+daemon=unseen
+pidof adbd >/dev/null 2>&1 && daemon=running
+case "$adb:$binding:$(field "$udc/state"):$ffs:$daemon" in
+	unlinked:*) exposure=off;;
+	linked:11201000.usb:configured:mounted:running) exposure=authorization-unverified;;
+	linked:*) exposure=incomplete;;
+	*) exposure=unknown;;
+esac
+echo "ADB rg_ffs=$adb functionfs=$ffs adbd=$daemon rg_exposure=$exposure ECM=$ecm udc=$binding"
+
+# Device tree strings include a trailing NUL.
+property() {
+	[ -r "$1" ] && tr -d '\000' <"$1" || printf unknown
+}
+mode=$(property "$usb/dr_mode")
+role=unseen
+for entry in /sys/class/usb_role/*; do
+	case "$(readlink -f "$entry")" in
+		*/11201000.usb/*) role=$(field "$entry/role");;
+	esac
+done
+otg=unverified
+if [ "$mode" = peripheral ] && [ ! -e "$usb/usb-role-switch" ] &&
+   [ ! -d "$usb/xhci0@11200000" ]; then
+	case "$role" in
+		unseen|device|none) otg=disabled;;
+		*) otg=conflict;;
+	esac
+fi
+echo "OTG mode=$mode role=$role policy=$otg vbus=unverified alternate_management=unverified"
+
+driver() {
+	if [ -L "$1/driver" ]; then
+		basename "$(readlink "$1/driver")"
+	elif [ -d "$1" ]; then
+		echo unbound
+	else
+		echo absent
+	fi
+}
+pcie() {
+	host=$dt/pcie@$1
+	phy=$dt/$2@$3
+	dev=$platform/$1.pcie
+	host_status=$(property "$host/status")
+	phy_status=$(property "$phy/status")
+	host_driver=$(driver "$dev")
+	phy_driver=$(driver "$platform/$3.$2")
+	pair=unknown
+	if [ -r "$host/phys" ] && [ -r "$phy/phandle" ] &&
+	   [ "$(wc -c <"$host/phys")" -eq 4 ] && command -v cmp >/dev/null; then
+		cmp -s "$host/phys" "$phy/phandle"
+		case $? in 0) pair=match;; 1) pair=mismatch;; esac
+	fi
+	# Count only downstream non-bridge functions under this controller.
+	count=unknown
+	if [ -d /sys/bus/pci/devices ] && [ -d "$dev" ]; then
+		path=$(readlink -f "$dev")
+		count=0
+		for fn in /sys/bus/pci/devices/*; do
+			case "$(readlink -f "$fn")" in
+				"$path"/pci*/*/*)
+					case "$(field "$fn/class")" in
+						0x06*) continue;;
+						0x??????) count=$((count + 1));;
+						*) count=unknown; break;;
+					esac;;
+			esac
+		done
+	fi
+	policy=unverified
+	case "$host_status:$phy_status:$pair:$host_driver:$phy_driver" in
+		disabled:disabled:match:absent:absent) policy=disabled;;
+		*:mismatch:*|disabled:okay:*|okay:disabled:*) policy=conflict;;
+	esac
+	if { [ "$host_status" = disabled ] && [ "$host_driver" != absent ]; } ||
+	   { [ "$phy_status" = disabled ] && [ "$phy_driver" != absent ]; }; then
+		policy=conflict
+	fi
+	echo "$1 driver=$host_driver dt=$host_status $2@$3 driver=$phy_driver dt=$phy_status pair=$pair downstream=$count policy=$policy clocks_resets=unverified"
+}
+pcie 11280000 phy0 11e40000
+pcie 11288000 phy1 11e60000
+pcie 11290000 phy2 11e80000
+pcie 11298000 phy3 11ea0000

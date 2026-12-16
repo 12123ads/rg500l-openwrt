@@ -35,6 +35,15 @@ class Inputs(unittest.TestCase):
     def test_sources(self):
         names = set(sourcekit.manifest())
         required = {
+            "firmware/COMPARISON.md", "firmware/panel.py", "tests/test_panel.py",
+            "firmware/webui/index.html", "firmware/webui/panel.ut", "firmware/webui/LICENSE",
+            "firmware/webui/package-lock.json", "firmware/webui/src/main.ts",
+            "firmware/webui/tests/overview.test.mjs",
+            "firmware/packages/luci-app-rg500l/files/www/luci-static/resources/rg500l/link.js",
+            "firmware/MODEL.md", "firmware/model.pub", "firmware/full/assemble.py",
+            "firmware/full/cache.py", "firmware/full/model.py", "firmware/full/modelbase.py",
+            "firmware/full/runtime.py", "firmware/sim/model.py",
+            "tests/test_model_build.py", "tests/test_model_runtime.py", "tests/test_modelsim.py",
             "firmware/full/build.py",
             "firmware/full/config.sh",
             "firmware/full/early.py",
@@ -43,6 +52,7 @@ class Inputs(unittest.TestCase):
             "firmware/full/lkverify.h",
             "firmware/full/luci.patch",
             "firmware/full/platform.sh",
+            "firmware/full/preinit.patch",
             "firmware/full/procd-failure.patch",
             "firmware/full/production.py",
             "firmware/full/rg-full-restore",
@@ -67,6 +77,7 @@ class Inputs(unittest.TestCase):
             "tests/fullverify.c",
             "tests/fullwrite.c",
             "tests/test_download.py",
+            "tests/preloader.S", "tests/test_preloader.py",
             "tests/test_fullcli.py",
             "tests/test_fullearly.py",
             "tests/test_fullguard.py",
@@ -99,6 +110,13 @@ class Inputs(unittest.TestCase):
         self.assertFalse(required - names)
         local = ("private/", "work/", "dist/", ".tools/")
         self.assertFalse({name for name in names if name.startswith(local)})
+        excluded = {".git", "node_modules", "htdocs", ".npm-fwa-temp", "admin.pass", "admin",
+                    "private", ".npmrc", "39Wrt-SoftwarePackage", "workspaces"}
+        for name in names:
+            path = Path(name)
+            self.assertFalse(path.is_absolute() or ".." in path.parts or excluded.intersection(path.parts), name)
+            if name.startswith("firmware/webui/"):
+                self.assertNotIn(b"/orca/workspaces/", (sourcekit.ROOT / name).read_bytes(), name)
 
 
 class Board(unittest.TestCase):

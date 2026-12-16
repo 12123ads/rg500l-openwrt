@@ -14,6 +14,10 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#ifdef RG_EXPAND
+#include <endian.h>
+#include <sys/reboot.h>
+#endif
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
@@ -102,7 +106,7 @@ static void verify_root(int disk, int blocks)
         REQUIRE(pread(disk, expected, LEB, REF+pos) == LEB &&
                 read(fd, block, LEB) == LEB && !memcmp(block, expected, LEB));
     REQUIRE(read(fd, block, 1) == 0);
-#ifndef RG_SAVE
+#if !defined(RG_SAVE) && !defined(RG_EXPAND)
     struct ubi_blkcreate_req req = {0};
     REQUIRE(!ioctl(fd, UBI_IOCVOLCRBLK, &req) || errno == EEXIST);
 #endif
@@ -129,6 +133,51 @@ static void quiescent(void)
     struct stat st, dev;
     REQUIRE(!stat("/rom", &st) && !lstat("/dev/ubiblock0_0", &dev) &&
             S_ISBLK(dev.st_mode) && st.st_dev == dev.st_rdev);
+}
+#endif
+
+#ifdef RG_EXPAND
+/* No filesystem mounts. Return only the two atomic writes from the final
+ * resize. Erase work for retired tables may still be queued on detach. */
+static void expand(int disk)
+{
+    int data = device("/dev/ubi0_1", "/sys/class/ubi/ubi0_1/dev", O_RDONLY, S_IFCHR);
+    int last = 915;
+    REQUIRE(!ioctl(data, UBI_IOCEBISMAP, &last) && !close(data));
+    int ubi = device("/dev/ubi0", "/sys/class/ubi/ubi0/dev", O_RDWR, S_IFCHR);
+    struct ubi_rsvol_req resize = {.vol_id=1, .bytes=915*LEB};
+    REQUIRE(!ioctl(ubi, UBI_IOCRSVOL, &resize));
+    number("/sys/class/ubi/ubi0_1/reserved_ebs", 915);
+    resize.bytes += LEB;
+    REQUIRE(!ioctl(ubi, UBI_IOCRSVOL, &resize) && !close(ubi));
+    verify_root(disk, 24);
+    int ctrl = open("/dev/ubi_ctrl", O_RDWR | O_NOFOLLOW);
+    int id = 0;
+    REQUIRE(ctrl >= 0 && !ioctl(ctrl, UBI_IOCDET, &id) && !close(ctrl));
+
+    int nand = device("/dev/mtd0", "/sys/class/mtd/mtd0/dev", O_RDONLY, S_IFCHR);
+    uint64_t newest[2] = {0};
+    for (int off = 0; off < ROOT*PEB; off += PEB) {
+        REQUIRE(pread(nand, block, PAGE, off+PAGE) == PAGE);
+        if (memcmp(block, "UBI!", 4) || memcmp(block+8, "\x7f\xff\xef\xff", 4)) continue;
+        uint32_t n;
+        uint64_t seq;
+        memcpy(&n, block+12, sizeof(n));
+        memcpy(&seq, block+40, sizeof(seq));
+        n = be32toh(n);
+        seq = be64toh(seq);
+        REQUIRE(n < 2);
+        if (seq <= newest[n]) continue;
+        newest[n] = seq;
+        REQUIRE(pread(nand, block, PEB, off) == PEB &&
+                pwrite(disk, block, PEB, n*PEB) == PEB);
+    }
+    REQUIRE(newest[0] && newest[1] > newest[0] && !close(nand));
+    REQUIRE(!fsync(disk) && !close(disk));
+    puts("RG-EXPAND saved");
+    fflush(stdout);
+    reboot(RB_POWER_OFF);
+    REQUIRE(0);
 }
 #endif
 
@@ -173,6 +222,8 @@ int main(int argc, char **argv)
 #ifdef RG_SAVE
     quiescent();
     sync();
+#endif
+#if defined(RG_SAVE) || defined(RG_EXPAND)
     int disk = device("/dev/vda", "/sys/class/block/vda/dev", O_RDWR, S_IFBLK);
 #else
     int disk = device("/dev/vda", "/sys/class/block/vda/dev", O_RDONLY, S_IFBLK);
@@ -214,6 +265,10 @@ int main(int argc, char **argv)
     struct ubi_attach_req req = {.mtd_num=0, .ubi_num=0, .vid_hdr_offset=PAGE, .max_beb_per1024=20};
     REQUIRE(ctrl >= 0 && !ioctl(ctrl, UBI_IOCATT, &req) && !close(ctrl));
     verify_root(disk, blocks);
+#ifdef RG_EXPAND
+    REQUIRE(blocks == 24);
+    expand(disk);
+#else
     REQUIRE(!close(disk));
     REQUIRE(!mount("/dev/ubiblock0_0", "/new", "squashfs", MS_RDONLY | MS_NODEV, NULL));
     REQUIRE(!access("/new/sbin/init", X_OK) && !access("/new/sbin/mount_root", X_OK));
@@ -223,6 +278,7 @@ int main(int argc, char **argv)
     fflush(stdout);
     execl("/bin/busybox", "busybox", "switch_root", "/new", "/sbin/init", (char *)NULL);
     REQUIRE(0);
+#endif
 #endif
     return 0;
 }

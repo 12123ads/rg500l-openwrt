@@ -121,7 +121,7 @@ def qemu_command(image, *, lan_ip="192.168.78.1", append=""):
 
 
 @contextmanager
-def guest(cmd, env, sshport, log, seconds=135):
+def guest(cmd, env, sshport, log, seconds=135, *, transport=None):
     """Keep one QEMU process and its transient SSH host keys scoped to a test."""
     with log.open("wb") as output, tempfile.TemporaryDirectory(dir=WORK) as tmp:
         hosts = Path(tmp)/"known_hosts"
@@ -129,7 +129,10 @@ def guest(cmd, env, sshport, log, seconds=135):
                                 stdin=subprocess.DEVNULL, env=env)
         try:
             def run(script, *, stdin=None, timeout=15):
-                p = ssh("127.0.0.1",sshport,script,hosts,stdin=stdin,timeout=timeout)
+                if transport is None:
+                    p = ssh("127.0.0.1",sshport,script,hosts,stdin=stdin,timeout=timeout)
+                else:
+                    p = transport.execute(sshport, script, stdin=stdin, timeout=timeout)
                 error = p.stderr[-300:] if stdin is None else "stdin redacted"
                 require(p.returncode == 0, f"guest command failed ({p.returncode}): {error}")
                 return p.stdout

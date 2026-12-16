@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from firmware import WORK, check, residentupgrade
-from firmware.sim import persistent
+from firmware.sim import fullweb, persistent
 from kernel.mtk import require
 
 
@@ -130,6 +130,7 @@ case "$(uname -r)" in *-rg-{version}*) ;; *) exit 1;; esac
 """)
         check.service_checks(run, lan_ip=address)
         check.login(https)
+        run.hosts = hosts
         yield run
 
 
@@ -215,4 +216,5 @@ test ! -e /etc/rg500l-restore.done
             require(actual.boot != first.boot and actual.hosts == first.hosts,
                     "missing normal reboot or changed host identity")
         else:
+            fullweb.check_panel(port, run.hosts, "rg-full-custom" if keep else "RG500L")
             saved.first[keep] = actual

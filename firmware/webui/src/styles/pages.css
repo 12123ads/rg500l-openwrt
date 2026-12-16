@@ -1,0 +1,5 @@
+#page-title { margin:0 0 var(--layout-gap); font-size:var(--font-title); line-height:1.3; }
+.live-overview button { min-height:2.75rem; padding:.5rem 1rem; border-radius:var(--control-radius); color:var(--accent-text); background:var(--accent-soft); }
+.live-overview button:disabled { background:var(--disabled-bg); color:var(--disabled-text); }
+.live-overview button:enabled:hover { background:var(--accent-fill); color:var(--on-accent); }
+.live-overview [role=alert] { color:var(--danger-text); }

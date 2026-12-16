@@ -1,5 +1,7 @@
 # RG500L-EU 三方固件对比与适配计划
 
+> 历史计划，正文中的链接示例以当时拟编辑的文件为起点。实际成果见[三方固件对比](../../firmware/COMPARISON.md)、[板级适配计划](../../ROADMAP.md#板级适配计划)和[当前基线和写入保护](../../ROADMAP.md#当前基线和写入保护)。现场操作以最新记录为准。
+
 ## 背景
 
 把原机 5.15.150、Cyber500L 解包 6.18.55、当前自研 6.18.67 的对比全部写进仓库文档。将第二部分 14 项必补能力和第三部分 15 项性能及日常功能逐项列入开发计划，第四部分 11 项 cmodem 应用只记录差异。交付物为中文对比文档、路线图和相关入口，本次执行到文档可查、可随源码分发为止，不开发驱动、不访问设备、不构建或刷写固件。
@@ -88,8 +90,8 @@
 
 ## 关键证据与定位
 
-- `/mnt/software/Downloads/RG500L/Backup/RG500L_Backup_20261213_013424/SHA256SUMS.txt` 的 `03_Slot_A/boot_a`、`03_Slot_A/rootfs_a` 是原机材料核对依据。不能把历史维护用原 B、原机 013424 和本机改造前 21 区采集混成一份。
-- `/home/xzh/orca/projects/500L/tools/firmware-inventory.md` 对应 OTA 与模块清单。邻仓只读，核对实际解包用其 `kernel/config`、`devicetree/mt6890.dts`、`modules/SHA256SUMS`、`system-elf/files.txt`、`rootfs-src/`，不从构建临时目录倒推原始内容。
+- 原机备份 `RG500L_Backup_20261213_013424/SHA256SUMS.txt` 的 `03_Slot_A/boot_a`、`03_Slot_A/rootfs_a` 是原机材料核对依据。不能把历史维护用原 B、原机 013424 和本机改造前 21 区采集混成一份。
+- 邻仓 `500L/tools/firmware-inventory.md` 对应 OTA 与模块清单。邻仓只读，核对实际解包用其 `kernel/config`、`devicetree/mt6890.dts`、`modules/SHA256SUMS`、`system-elf/files.txt`、`rootfs-src/`，不从构建临时目录倒推原始内容。
 - `work/firmware/a-only/c59d425a109ea1ffcd26735cbba17370e729c5b8d192e2418497583586380b33/` 中 `erase-rest.log`、`mtk.7PHGqU99/console.log`、`cold-boot.log` 分别记录擦除范围、写入成功和启动证据。只引用结论，不把日志打包。
 - `kernel/src/drivers/misc/mediatek/eccci/mt6890/ccci_pmic_glue.c` 的 `vmd1_pmic_setting_on/off` 是弱空实现，当前依赖启动阶段保留的供电状态。把此例放入必13 的差异说明，蜂窝可用不能证明 Linux 已接管供电。日09 与必09 区分，目标片段 `firmware/target/config-6.18` 有 PM_SLEEP、SUSPEND，CPU Idle 关闭不等于系统挂起框架不存在。
 - `firmware/vendor.py` 的 SERVICES 和 CLIENTS 限定当前基带用户态。日12、日14 分清内核有 MD_LOG、GPS 通道和用户态有完整服务的区别。第四部分对照现有 rpcd 的 status/up/down/redial 与内部 radio 查询，不能将内部 AT 当成对外调试页。

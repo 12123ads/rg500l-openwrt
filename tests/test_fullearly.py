@@ -66,6 +66,29 @@ class Early(unittest.TestCase):
                 props = subprocess.check_output(["fdtget", "-p", dtb, node], text=True)
                 self.assertEqual("read-only" in props.split(), not writable)
 
+    def test_resident_model_selector_and_write_boundary(self):
+        from firmware import dual, ubiprobe
+        volume = self.volume.ljust(24 * ubi.LEB, b"\xff")
+        policy = dual.policy()
+        dtb = self.tmp / "resident.dtb"
+        dtb.write_bytes(early.resident_tree("b" * 64, volume, policy))
+
+        def props(path):
+            return subprocess.check_output(["fdtget", "-p", dtb, path], text=True).split()
+
+        self.assertEqual([p for p in props(ubiprobe.NAND) if p.startswith("rg500l,")],
+                         ["rg500l,resident"])
+        self.assertEqual(subprocess.check_output(
+            ["fdtget", "-t", "s", dtb, "/chosen", "rg500l,action"], text=True), "resident\n")
+        self.assertEqual([name for name, addr, _, _ in policy
+                          if "read-only" not in props(f"{ubiprobe.PARTITIONS}/partition@{addr:x}")],
+                         ["misc", "rootfs_a"])
+        for index in (25, 27, 28, 42):
+            policy[index][3] = True
+            with self.assertRaises(ValueError):
+                early.resident_tree("b" * 64, volume, policy)
+            policy[index][3] = False
+
     def test_binding(self):
         for layout, key, volume in ((fullimage.simulation_layout(), "a" * 64, self.volume),
                                     (self.layout, "A" * 64, self.volume),
@@ -84,6 +107,22 @@ class Early(unittest.TestCase):
             self.assertEqual(b"/dev/loop0" in raw, bridge)
             self.assertIn(b"/dev/ubiblock0_0", raw)
             self.assertNotIn(b"resident-preinit", raw)
+
+    def test_board_generation_keeps_released_v2_verifiable(self):
+        original = early.tree(self.layout, "a" * 64, self.volume)
+        for version in (2, 3):
+            policy = fullimage.ModelPolicy("management", "generic", version, "$6$test$" + "a" * 86)
+            dtb = early.tree(self.layout, "a" * 64, self.volume, model=policy)
+            self.assertEqual(original == dtb, version == 2)
+            if version == 3:
+                path = self.tmp / "board.dtb"
+                path.write_bytes(dtb)
+                self.assertEqual(subprocess.check_output(
+                    ["fdtget", "-t", "x", path, "/gpio-keys/button1", "linux,code"], text=True).strip(), "211")
+                self.assertEqual(subprocess.check_output(
+                    ["fdtget", path, "/usb@11201000", "maximum-speed"], text=True).strip(), "high-speed")
+                self.assertEqual(subprocess.check_output(
+                    ["fdtget", path, "/pcie@11280000", "status"], text=True).strip(), "disabled")
 
     def test_trial(self):
         marker = self.src / "etc/rg500l-trial"

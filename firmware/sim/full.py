@@ -93,6 +93,10 @@ def release(folder, source, version, secret):
     if version == "new":
         (tree / "etc/rg500l-test-growth").write_bytes(secrets.token_bytes(2 * ubi.LEB))
     shutil.copy(folder / "rg-save", tree / "sbin/rg-save")
+    return _pack(folder, tree, version, boot, secret)
+
+
+def _pack(folder, tree, version, boot, secret):
     output = folder / (version + ".squashfs")
     subprocess.run([upgrade.HOST / "mksquashfs4", tree, output, "-comp", "xz", "-b", "256k",
                     "-all-root", "-noappend", "-no-progress", "-no-xattrs",
@@ -170,11 +174,11 @@ def verify_log(log, upgrade_boot):
 
 
 @contextmanager
-def boot(folder, label, state, init, kernel_path, address, *, upgrading=False):
+def boot(folder, label, state, init, kernel_path, address, *, upgrading=False, transport=None):
     command, env, ssh, https = guest_command(kernel_path, state, init, address)
     log = folder / (label + ".log")
     try:
-        with check.guest(command, env, ssh, log) as run:
+        with check.guest(command, env, ssh, log, transport=transport) as run:
             # No RTC or external NTP. ucert checks the certificate's valid-from time.
             run(f"grep -qw rgtest=full /proc/cmdline && date -u -s @{int(time.time())} >/dev/null")
             yield run, ssh, https
@@ -240,7 +244,7 @@ def scenario(folder, init, old, new, public, package, digest, keep):
             fullweb.exercise(ssh, package, run)
         else:
             run("sysupgrade -n /tmp/firmware.bin </dev/null >/dev/console 2>&1 &")
-        require(run.wait_for_exit(timeout=240) == 0, "upgrade did not reboot cleanly")
+            require(run.wait_for_exit(timeout=240) == 0, "upgrade did not reboot cleanly")
     address = persistent.CHANGED if keep else persistent.DEFAULT
     for again in (False, True):
         selected = select_kernel(state, new, new.volume if again else old.volume, sentinel, public)

@@ -15,6 +15,14 @@ help:
 	  '所有目标只在主机上运行。直接 make 构建 22-clean 诊断镜像。' \
 	  '' \
 	  '原生 OpenWrt（默认 FW_PROFILE=management，FW_JOBS=12）' \
+	  '  make firmware-model-base      构建或复用不含单机资料的公共工具链和系统' \
+	  '  make firmware-model-webui     增量构建设备首页' \
+	  '  make firmware-model           生成 A-only 型号根与内核，默认管理版' \
+	  '  make firmware-model-release   生成并复验型号升级包，仅限授权材料' \
+	  '  make firmware-model-migrate   生成私有旧机迁移包，要求已验收的旧版包' \
+	  '  make firmware-model-verify    按指定型号策略复验升级包' \
+	  '  make firmware-model-qemu      在隔离模拟 NAND 中验证型号升级' \
+	  '  make firmware-pmif-lab        编译独立 PMIF、SoC 测温及 WFI 统计模块，不装入固件' \
 	  '  make firmware-prepare         准备固定版本的源码、feeds 和板型' \
 	  '  make firmware-config          打开 OpenWrt menuconfig' \
 	  '  make firmware-build           编译原生系统并生成本地软件源' \
@@ -85,6 +93,22 @@ FW_PROFILE ?= management
 FW_TREE = work/firmware/openwrt
 FW_ENV = SOURCE_DATE_EPOCH=1797201928 DOWNLOAD_MIRROR=https://sources.openwrt.org
 
+.PHONY: firmware-pmif-lab
+firmware-pmif-lab:
+	python3 -B -m firmware.pmif.build
+
+MODEL_PUBLIC ?= $(CURDIR)/firmware/model.pub
+MODEL_HASH ?= $(CURDIR)/private/firmware/model-root.hash
+MODEL_TARGETS = firmware-model firmware-model-base firmware-model-webui firmware-model-release \
+                firmware-model-migrate firmware-model-verify firmware-model-qemu
+.PHONY: $(MODEL_TARGETS)
+$(MODEL_TARGETS):
+	@python3 -Bu -m firmware.full.model $@ --jobs "$(FW_JOBS)" --profile "$(FW_PROFILE)" \
+	    $(if $(MODEL_VERSION),--version "$(MODEL_VERSION)") --public "$(MODEL_PUBLIC)" --hash-file "$(MODEL_HASH)" \
+	    --output "$(OUTPUT)" --runtime "$(MODEL_RUNTIME)" --previous "$(MODEL_PREVIOUS)" \
+	    --secret "$(RELEASE_SECRET)" --templates "$(MODEL_TEMPLATES)" --key-dir "$(MODEL_KEYS)" \
+	    $(if $(filter 1,$(MODEL_BROWSER)),--browser)
+
 .PHONY: firmware-sysupgrade firmware-sysupgrade-qemu firmware-spflash
 firmware-spflash:
 	@test -n "$(FACTORY)" && test -n "$(OUTPUT)" && test -n "$(RELEASE_SECRET)" && test -n "$(RELEASE_PUBLIC)" || { echo 'STOP: missing transition arguments' >&2; exit 2; }
@@ -112,6 +136,7 @@ ifeq ($(RG_FULL_PROFILE),aonly)
 else
 	python3 -m firmware.stage "$(FW_PROFILE)"
 endif
+	python3 -B -m firmware.panel
 	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) download
 	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) world
 	python3 -m firmware.feed
@@ -119,6 +144,7 @@ ifneq ($(strip $(RG_FULL_PROFILE)),)
 	python3 -B -m firmware.full.install --link
 endif
 	+$(FW_ENV) $(MAKE) -C $(FW_TREE) -j$(FW_JOBS) package/install
+	python3 -B -m firmware.panel --check
 ifneq ($(strip $(RG_FULL_PROFILE)),)
 	python3 -B -m firmware.full.install --check
 endif

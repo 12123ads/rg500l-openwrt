@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from cryptography.exceptions import InvalidSignature
 
-from firmware import TOP, WORK, fullimage as full, root, ubi, upgrade
+from firmware import PRIVATE, TOP, WORK, fullimage as full, root, ubi, upgrade
 from firmware.full import inputs
 from kernel import mtk, pack
 
@@ -162,6 +162,98 @@ class Root(unittest.TestCase):
     def rejected(self, data, layout=None):
         with self.assertRaises(ValueError):
             inputs.inspect_root(data, layout or full.simulation_layout(), self.name, self.key)
+
+    def test_migration_binding(self):
+        folder, _ = self.fixture(version=None)
+        hashed = "$6$test$" + "A" * 86
+        _write(folder, "etc/shadow", f"root:{hashed}:0:0:99999:7:::\n".encode())
+        _write(folder, "etc/rg500l/model", b"management\nmigrate\n1\n")
+        _write(folder, "sbin/rgfull", b"\x7fELFRG500L-v2:management:1\0", 0o755)
+        addresses = {name: f"02:00:00:00:00:{i:02x}"
+                     for i, name in enumerate(("usb0", "host", "eth0", "eth1"), 1)}
+        for name, value in addresses.items():
+            _write(folder, "etc/rg500l/" + name, (value + "\n").encode())
+
+        def inspect(expected):
+            model = full.ModelPolicy("management", "migrate", 1, hashed, expected)
+            return inputs.inspect_root(_squash(folder), full.load_layout(),
+                                       self.name, self.key, model=model)
+
+        self.assertEqual(inspect(addresses), (VERSION, full.sha(b"".join(MACS))))
+        for port in addresses:
+            with self.subTest(port=port), self.assertRaisesRegex(ValueError, "migration identity"):
+                inspect({**addresses, port: "02:00:00:00:00:ff"})
+        _write(folder, "etc/rg500l/simulated", b"1\n")
+        with self.assertRaisesRegex(ValueError, "simulation root"):
+            inspect(addresses)
+
+    def test_model_root(self):
+        folder, _ = self.fixture()
+        hashed = "$6$test$" + "A" * 86
+        policy = full.ModelPolicy("management", "generic", 2, hashed)
+        for port in ("usb0", "host"):
+            (folder / "etc/rg500l" / port).unlink()
+        _write(folder, "etc/shadow", f"root:{hashed}:0:0:99999:7:::\n".encode())
+        _write(folder, "etc/rg500l/model", b"management\ngeneric\n2\n")
+        _write(folder, "sbin/rgfull", b"\x7fELFRG500L-v2:management:2\0", 0o755)
+
+        def inspect(model=policy):
+            return inputs.inspect_root(_squash(folder), full.simulation_layout(),
+                                       self.name, self.key, model=model)
+
+        self.assertEqual(inspect(), (VERSION, None))
+        for name in ("etc/rg500l/eth0", "etc/rg500l/host", "etc/dropbear/authorized_keys",
+                     "etc/dropbear/dropbear_ed25519_host_key", "root/.ssh/authorized_keys",
+                     "etc/rg500l/macs", "etc/rg500l/seed", "etc/uhttpd.key",
+                     "opt/rg500l/vendor/usr/bin/ql_datacall"):
+            with self.subTest(name=name):
+                _write(folder, name, b"unexpected\n")
+                with self.assertRaises(ValueError):
+                    inspect()
+                (folder / name).unlink()
+        shutil.rmtree(folder / "opt")
+        with self.assertRaises(ValueError):
+            inspect(full.ModelPolicy("management", "generic", 2, "$6$test$" + "B" * 86))
+        with self.assertRaises(ValueError):
+            inspect(full.ModelPolicy("management", "generic", 3, hashed))
+        with self.assertRaises(ValueError):
+            full.ModelPolicy("management", "migrate", 2, hashed)
+        for version in (True, 0, 1, 2147483648):
+            with self.assertRaises(ValueError):
+                full.ModelPolicy("management", "generic", version, hashed, installed_version=1)
+        _write(folder, "etc/rg500l/model", b"cellular\ngeneric\n2\n")
+        _write(folder, "sbin/rgfull", b"\x7fELFRG500L-v2:cellular:2\0", 0o755)
+        with self.assertRaises(ValueError):
+            full.ModelPolicy("cellular", "generic", 2, hashed)
+        with self.assertRaises(ValueError):
+            inspect(full.ModelPolicy("cellular", "generic", 2, hashed, runtime_source=self.tmp))
+
+    @unittest.skipUnless((PRIVATE / "vendor.json").is_file() and
+                         (PRIVATE / "vendor").is_dir(), "requires approved local runtime")
+    def test_cellular_runtime(self):
+        from firmware.full import runtime
+
+        folder, _ = self.fixture(modem=True)
+        for port in ("usb0", "host"):
+            (folder / "etc/rg500l" / port).unlink()
+        hashed = "$6$test$" + "A" * 86
+        _write(folder, "etc/shadow", f"root:{hashed}:0:0:99999:7:::\n".encode())
+        _write(folder, "etc/rg500l/model", b"cellular\ngeneric\n2\n")
+        _write(folder, "sbin/rgfull", b"\x7fELFRG500L-v2:cellular:2\0", 0o755)
+        dest = folder / inputs.VENDOR
+        shutil.rmtree(dest)
+        runtime.install(PRIVATE, dest)
+        model = full.ModelPolicy("cellular", "generic", 2, hashed, runtime_source=PRIVATE)
+
+        def inspect():
+            return inputs.inspect_root(_squash(folder), full.simulation_layout(),
+                                       self.name, self.key, model=model)
+
+        self.assertEqual(inspect(), (VERSION, None))
+        apn = dest / "etc/default_apn.json"
+        apn.write_bytes(b"x" * apn.stat().st_size)
+        with self.assertRaisesRegex(ValueError, "runtime digest"):
+            inspect()
 
     def test_simulation_root(self):
         folder, data = self.fixture()

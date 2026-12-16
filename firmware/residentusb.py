@@ -22,7 +22,7 @@ INITIAL_PREINIT = "bedae6678e7cca23b50b0570e3944a0679b0d481925114ff71fd428a255d9
 
 
 def is_confirmed(sample):
-    """Only a later boot can have an LK-incremented confirmation counter."""
+    """Accept nonzero counters only on a later confirmed boot. Writer unresolved."""
     state, ctrl = sample["state"], sample["ctrl"]
     if ctrl == CONFIRMED:
         return state in ("pending", "confirmed")

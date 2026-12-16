@@ -57,7 +57,7 @@ def _ec_header(peb, pnum):
     return struct.unpack_from(">I", ec, 24)[0]
 
 
-def _vid_header(vid, data, pnum, *, resident):
+def _vid_header(vid, data, pnum, *, installed):
     require(vid[:6] == b"UBI!\x01\x01", f"bad VID header at PEB {pnum}")
     require(ubi.check_crc(vid), f"bad VID CRC at PEB {pnum}")
     copy, compat = vid[6], vid[7]
@@ -76,7 +76,7 @@ def _vid_header(vid, data, pnum, *, resident):
         require(0 < data_size <= ubi.LEB, f"bad copied data size at PEB {pnum}")
         require((crc32(data[:data_size]) ^ 0xFFFFFFFF) & 0xFFFFFFFF == data_crc,
                 f"bad copied data CRC at PEB {pnum}")
-        if resident and vol == 0:
+        if installed and vol == 0:
             require(sqnum and data_size % ubi.PAGE == 0,
                     f"bad copied root sequence or length at PEB {pnum}")
             require(data[data_size:] == memoryview(ERASED_BODY)[data_size:],
@@ -104,7 +104,7 @@ def _table_record(index, record):
     require(record[145:168] == bytes(23), f"bad volume flags for {name.decode()}")
 
 
-def verify_stream(stream, volume, *, initial=None, resident=False):
+def verify_stream(stream, volume, *, initial=None, resident=False, aonly=False):
     """Read the snapshot at the stream position, returning only UBI structure.
 
     The stream is advanced by exactly SIZE bytes, so a caller may keep a
@@ -112,8 +112,12 @@ def verify_stream(stream, volume, *, initial=None, resident=False):
     verified ``ubi.root_volume(raw, fresh=True)`` of the signed candidate.
     With the matching initial UBI image, an exact original layout PEB may
     survive until asynchronous erasure after the first atomic resize.
-    Only resident snapshots may contain several generations of a root LEB.
+    Installed roots may contain several generations of a root LEB. The
+    legacy resident layout is fixed. A-only uses the signed volume size
+    and cannot claim the first-boot autoresize exception.
     """
+    require(not aonly or (not resident and initial is None), "incompatible A-only snapshot mode")
+    installed = resident or aonly
     require(isinstance(volume, (bytes, bytearray)) and volume
             and len(volume) % ubi.LEB == 0 and len(volume) <= ubi.ROOT_LIMIT,
             "invalid candidate root volume")
@@ -148,7 +152,7 @@ def verify_stream(stream, volume, *, initial=None, resident=False):
             require(data == ERASED_BODY, f"unallocated PEB {pnum} is not erased")
             empty_pebs += 1
             continue
-        vol, lnum, sqnum = _vid_header(vid, data, pnum, resident=resident)
+        vol, lnum, sqnum = _vid_header(vid, data, pnum, installed=installed)
         # Linux ubi_compare_lebs selects the higher VID sequence. A copied
         # PEB has already passed its data CRC in _vid_header. Never recover
         # a damaged copy silently or infer freshness from physical order.
@@ -169,7 +173,7 @@ def verify_stream(stream, volume, *, initial=None, resident=False):
             # Sequence zero is shared by initial PEBs, but never twice for
             # one LEB. Retain only match results, not the snapshot payload.
             versions = roots.setdefault(lnum, {})
-            require(not versions or (resident and sqnum not in versions),
+            require(not versions or (installed and sqnum not in versions),
                     f"duplicate root LEB {lnum}")
             start = lnum * ubi.LEB
             versions[sqnum] = data == wanted[start:start + ubi.LEB]
@@ -187,6 +191,8 @@ def verify_stream(stream, volume, *, initial=None, resident=False):
             layout[lnum] = bytes(data)
     require(image_seq is not None, "no UBI headers")
     require(set(layout) == {0, 1}, "missing layout volume copy")
+    if aonly:
+        require(set(replacements) == {0, 1}, "A-only requires two atomic layout copies")
     if original_tables:
         require(set(replacements) == {0, 1} and replacements[0] < replacements[1],
                 "unproven atomic layout replacement")
@@ -210,6 +216,7 @@ def verify_stream(stream, volume, *, initial=None, resident=False):
             "read-only root volume does not match signed candidate")
     if resident:
         require((rootfs_size, data_size) == (24, 916), "wrong resident volume sizes")
+    if installed:
         require(data_generations, "no mapped configuration blocks")
     require(all(lnum < data_size for lnum in data_generations),
             "rootfs_data LEB outside the volume")

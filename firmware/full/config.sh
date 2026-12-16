@@ -35,6 +35,17 @@ RG_MAX_IDENTITY=65536
 RG_MAX_TOTAL=4194304
 RG_MAX_MANIFEST=8192
 RG_MAX_ARCHIVE=8388608
+RG_MODEL=/rom/etc/rg500l/model
+RG_MACS=/etc/rg500l/macs
+RG_READY=/tmp/rg500l/management-ready
+RG_MODEL_MODE=
+RG_EXTRA_IDS="authorized_keys root_hash"
+if [ -e "$RG_MODEL" ]; then
+	RG_MODEL_MODE=$(awk 'NR == 2 {print}' "$RG_MODEL")
+	RG_MANIFEST_HEADER=rg500l-config-v2
+	RG_EXTRA_IDS="macs root_hash"
+	RG_IDENTITY_NAMES="$RG_HOST_KEYS $RG_EXTRA_IDS"
+fi
 
 rg_log() {
 	echo "RG-FULL $*" >&2
@@ -270,16 +281,23 @@ rg_identity_live_snapshot() {
 		host=1
 	done
 	[ "$host" = 1 ] || return 1
-	path=$RG_DROPBEAR_DIR/authorized_keys
-	rg_file_ok "$path" || return 1
+	if [ -e "$RG_MODEL" ]; then
+		path=$RG_MACS
+		rg_macs_ok "$path" || return 1
+		name=macs
+	else
+		path=$RG_DROPBEAR_DIR/authorized_keys
+		rg_file_ok "$path" || return 1
+		rg_text_ok "$path" || return 1
+		grep -q '[^[:space:]]' "$path" || return 1
+		name=authorized_keys
+	fi
 	size=$(rg_size "$path")
 	rg_number_ok "$size" || return 1
 	[ "$size" -gt 0 ] && [ "$size" -le "$RG_MAX_IDENTITY" ] || return 1
-	rg_text_ok "$path" || return 1
-	grep -q '[^[:space:]]' "$path" || return 1
 	sha=$(rg_sha "$path")
 	[ ${#sha} -eq 64 ] || return 1
-	printf 'authorized_keys %s %s\n' "$size" "$sha" >>"$out" || return 1
+	printf '%s %s %s\n' "$name" "$size" "$sha" >>"$out" || return 1
 
 	rg_file_ok "$RG_SHADOW" || return 1
 	rg_text_ok "$RG_SHADOW" || return 1
@@ -322,7 +340,7 @@ rg_identity_stage_snapshot() {
 		host=1
 	done
 	[ "$host" = 1 ] || return 1
-	for name in authorized_keys root_hash; do
+	for name in $RG_EXTRA_IDS; do
 		path=$dir/$name
 		rg_file_ok "$path" || return 1
 		[ "$(rg_mode "$path")" = "-rw-------" ] || return 1
@@ -330,7 +348,9 @@ rg_identity_stage_snapshot() {
 		rg_number_ok "$size" || return 1
 		[ "$size" -gt 0 ] && [ "$size" -le "$RG_MAX_IDENTITY" ] || return 1
 		rg_text_ok "$path" || return 1
-		if [ "$name" = authorized_keys ]; then
+		if [ "$name" = macs ]; then
+			rg_macs_ok "$path" || return 1
+		elif [ "$name" = authorized_keys ]; then
 			grep -q '[^[:space:]]' "$path" || return 1
 		else
 			[ "$(wc -l <"$path" | LC_ALL=C awk '{print $1}')" = 1 ] || return 1
@@ -357,6 +377,7 @@ rg_write_manifest() {
 
 rg_manifest_check() {
 	LC_ALL=C awk \
+		-v header="$RG_MANIFEST_HEADER" \
 		-v cfg="$RG_CONFIG_NAMES" -v req="$RG_REQUIRED_NAMES" \
 		-v ids="$RG_IDENTITY_NAMES" -v maxc="$RG_MAX_CONFIG" \
 		-v maxi="$RG_MAX_IDENTITY" -v maxt="$RG_MAX_TOTAL" '
@@ -368,7 +389,7 @@ rg_manifest_check() {
 		lastc = 0; lasti = 0; total = 0
 	}
 	NR == 1 {
-		if ($0 != "rg500l-config-v1") exit 1
+		if ($0 != header) exit 1
 		next
 	}
 	$1 == "config" && NF == 5 {
@@ -391,7 +412,7 @@ rg_manifest_check() {
 		seen[$2] = 1
 		if ($3 !~ /^[0-9]+$/ || $3 + 0 <= 0 || $3 + 0 > maxi) exit 1
 		if (length($4) != 64 || $4 !~ /^[0-9a-f]+$/) exit 1
-		if ($2 == "authorized_keys") auth = 1
+		if ($2 == "authorized_keys" || $2 == "macs") auth = 1
 		else if ($2 == "root_hash") root = 1
 		else host = 1
 		next
@@ -461,6 +482,9 @@ rg_verify_stage() {
 		[ "$(rg_size "$path")" = "$size" ] || return 1
 		[ "$(rg_sha "$path")" = "$sha" ] || return 1
 		case "$name" in
+		macs)
+			rg_macs_ok "$path" || return 1
+			;;
 		authorized_keys)
 			rg_text_ok "$path" || return 1
 			grep -q '[^[:space:]]' "$path" || return 1
@@ -631,6 +655,8 @@ rg_save_config() (
 				"$RG_SHADOW") || exit 1
 			rg_hash_ok "$hash" || exit 1
 			printf '%s\n' "$hash" >"$dst" || exit 1
+		elif [ "$name" = macs ]; then
+			cat "$RG_MACS" >"$dst" || exit 1
 		else
 			cat "$RG_DROPBEAR_DIR/$name" >"$dst" || exit 1
 		fi
@@ -724,7 +750,12 @@ rg_restore_apply_config() {
 rg_restore_apply_identity() {
 	local name size sha hash hashfile work src dst
 	while read -r name size sha; do
-		if [ "$name" = root_hash ]; then
+		if [ "$name" = macs ]; then
+			rg_install_macs "$RG_STAGE_IDENTITY/macs" || return 1
+		elif [ "$RG_MODEL_MODE" = migrate ] &&
+		     { [ "$name" = authorized_keys ] || [ "$name" = root_hash ]; }; then
+			continue
+		elif [ "$name" = root_hash ]; then
 			rg_file_ok "$RG_SHADOW" || return 1
 			hashfile=$RG_STAGE_IDENTITY/root_hash
 			rg_file_ok "$hashfile" &&
@@ -781,12 +812,154 @@ rg_restore_apply_identity() {
 	return 0
 }
 
+# One record, in eth0 eth1 usb0 host order. Accept factory unicast
+# addresses on migration, generate locally administered addresses only.
+rg_macs_ok() {
+	rg_file_ok "$1" && [ "$(rg_size "$1")" = 72 ] &&
+	LC_ALL=C awk '
+		NR != 1 || NF != 4 {exit 1}
+		{
+			for (i=1; i<=4; ++i) {
+				m=tolower($i)
+				if (length(m)!=17 || m=="00:00:00:00:00:00" ||
+				    m !~ /^[0-9a-f][02468ace]:/ || seen[m]++) exit 1
+				if (split(m,a,":")!=6) exit 1
+				for (j=1; j<=6; ++j)
+					if (a[j] !~ /^[0-9a-f][0-9a-f]$/) exit 1
+			}
+		}
+		END {if (NR!=1) exit 1}
+	' "$1"
+}
+
+rg_install_macs() {
+	local work
+	rg_macs_ok "$1" && rg_dir_ok /etc/rg500l || return 1
+	work=$(mktemp /etc/rg500l/.macs.XXXXXX) || return 1
+	cat "$1" >"$work" && chmod 600 "$work" &&
+		cmp -s "$1" "$work" && mv -f "$work" "$RG_MACS" &&
+		cmp -s "$1" "$RG_MACS"
+}
+
+rg_model_addresses() {
+	local tmp="$1" p addr value eth0 eth1 usb host
+	if [ ! -e "$RG_MACS" ]; then
+		[ ! -L "$RG_MACS" ] && [ ! -e "$RG_DONE" ] || return 1
+		for p in eth0 eth1 usb0 host; do
+			if [ "$RG_MODEL_MODE" = migrate ]; then
+				addr=$(cat "/rom/etc/rg500l/$p") || return 1
+			else
+				addr=$(hexdump -v -n 5 -e '1/1 ":%02x"' /dev/urandom) || return 1
+				addr=02$addr
+			fi
+			printf '%s\n' "$addr" >>"$tmp/addresses" || return 1
+		done
+		awk 'NR == 1 {printf "%s",$0; next} {printf " %s",$0} END {print ""}' \
+			"$tmp/addresses" >"$tmp/macs" && rg_install_macs "$tmp/macs" || return 1
+	fi
+	rg_macs_ok "$RG_MACS" && read -r eth0 eth1 usb host <"$RG_MACS" || return 1
+	for p in eth0 eth1; do
+		# A restored explicit override takes precedence over the device default.
+		if uci -q get "network.$p.macaddr" >/dev/null; then continue; fi
+		value=$eth0
+		[ "$p" = eth0 ] || value=$eth1
+		uci set "network.$p=device" && uci set "network.$p.name=$p" &&
+			uci set "network.$p.macaddr=$value" || return 1
+	done
+	uci commit network
+}
+
+rg_model_policy() {
+	local link=usb dev=usb0 tmp="$1"
+	if [ -f /rom/etc/rg500l/simulated ]; then
+		[ "$(cat /rom/etc/rg500l/simulated)" = 1 ] &&
+			[ "$(cat /tmp/sysinfo/board_name)" = linux,dummy-virt ] &&
+			[ "$(tr -d '\000' </proc/device-tree/model)" = linux,dummy-virt ] || return 1
+		link=lan
+		dev=$(uci -q get network.lan.device) || return 1
+		case "$dev" in eth0|br-lan) ;; *) return 1 ;; esac
+	fi
+	rg_usb_profile_ok "$RG_CONFIG_DIR" && rg_model_addresses "$tmp" || return 1
+	rm -f "$RG_DROPBEAR_DIR/authorized_keys" /root/.ssh/authorized_keys || return 1
+	cat >"$tmp/dropbear" <<EOF || return 1
+config dropbear
+	option DirectInterface '$link'
+	option Port '22'
+	option PasswordAuth 'on'
+	option RootPasswordAuth 'on'
+	option RootLogin 'on'
+EOF
+	if ! cmp -s "$tmp/dropbear" "$RG_CONFIG_DIR/dropbear"; then
+		cat "$tmp/dropbear" >"$RG_CONFIG_DIR/.rg-dropbear" &&
+			mv -f "$RG_CONFIG_DIR/.rg-dropbear" "$RG_CONFIG_DIR/dropbear" || return 1
+	fi
+	uci -q export dropbear >/dev/null && rg_uci_clean || return 1
+	# An independent input hook survives fw4 reloads. Check ingress even
+	# for packets addressed to the USB IP, without filtering forwarding.
+	nft -f - <<EOF
+table inet rg_management {
+	chain input {
+		type filter hook input priority -10; policy accept;
+		iifname "lo" accept
+		iifname != "$dev" tcp dport { 22, 80, 443 } drop
+	}
+}
+EOF
+}
+
+# Model preinit leaves the archive intact. Never let generic sysupgrade
+# extraction overlay files before the complete whitelist check.
+rg_model_prepare() {
+	local tmp="$1" path
+	rg_restore_root_ready && rg_tmpfs_ok && rg_tools_ok && rg_uci_clean || return 1
+	cmp -s "$RG_MODEL" /etc/rg500l/model || return 1
+	case "$RG_MODEL_MODE" in generic|migrate) ;; *) return 1 ;; esac
+	for path in "$RG_FAILED" "$RG_RUNNING" "$RG_STAGE" /.sysupgrade.tgz.rgfull /tmp/sysupgrade.tar; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || return 1
+	done
+	[ ! -L "$RG_PREINIT_TAR" ] && [ ! -L "$RG_DONE" ] || return 1
+	if [ ! -e "$RG_PREINIT_TAR" ]; then
+		[ "$RG_MODEL_MODE" != migrate ] || [ -f "$RG_DONE" ] || return 1
+		if [ -e "$RG_DONE" ]; then
+			printf '%s\n' 'RG-FULL restore ok' | cmp -s - "$RG_DONE" || return 1
+		fi
+		rg_model_policy "$tmp" && sync || return 1
+		return 0
+	fi
+	[ ! -e "$RG_DONE" ] && [ ! -e "$RG_MACS" ] && [ ! -L "$RG_MACS" ] || return 1
+	if [ "$RG_MODEL_MODE" = migrate ]; then
+		RG_MANIFEST_HEADER=rg500l-config-v1
+		RG_IDENTITY_NAMES="$RG_HOST_KEYS authorized_keys root_hash"
+		cmp -s /rom/etc/shadow "$RG_SHADOW" || return 1
+	fi
+	rg_archive_extract "$RG_PREINIT_TAR" "$tmp/input" || return 1
+	RG_STAGE=$tmp/input/etc/rg500l-restore
+	RG_STAGE_CONFIG=$RG_STAGE/config
+	RG_STAGE_IDENTITY=$RG_STAGE/identity
+	RG_STAGE_MANIFEST=$RG_STAGE/manifest
+}
+
+rg_restore_matches() {
+	if [ "$RG_MODEL_MODE" = migrate ]; then
+		awk '$1 != "authorized_keys" && $1 != "root_hash"' "$1/apply.identity" >"$1/old.hosts" &&
+		awk '$1 != "macs" && $1 != "root_hash"' "$1/after.identity" >"$1/new.hosts" &&
+		cmp -s "$1/old.hosts" "$1/new.hosts" && cmp -s /rom/etc/shadow "$RG_SHADOW"
+	else
+		cmp -s "$1/after.identity" "$1/apply.identity"
+	fi
+}
+
 rg_restore_config() (
 	local tmp
 	umask 077
 	tmp=
 	rg_running_created=0
 	trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT HUP INT TERM
+	if [ -e "$RG_MODEL" ]; then
+		tmp=$(mktemp -d /tmp/rg500l-restore.XXXXXX) &&
+			rg_model_prepare "$tmp" || { rg_restore_fail; exit 1; }
+		[ -e "$RG_PREINIT_TAR" ] || exit 0
+	fi
 	if [ -e "$RG_FAILED" ]; then
 		rg_log "restore blocked"
 		exit 1
@@ -828,7 +1001,7 @@ rg_restore_config() (
 		exit 1
 	}
 	rg_running_created=1
-	tmp=$(mktemp -d /tmp/rg500l-restore.XXXXXX) || {
+	[ -n "$tmp" ] || tmp=$(mktemp -d /tmp/rg500l-restore.XXXXXX) || {
 		rg_restore_fail
 		exit 1
 	}
@@ -875,11 +1048,14 @@ rg_restore_config() (
 		rg_restore_fail
 		exit 1
 	}
+	if [ "$RG_MODEL_MODE" = migrate ]; then
+		rg_model_addresses "$tmp" || { rg_restore_fail; exit 1; }
+	fi
 	rg_identity_live_snapshot "$tmp/after.identity" "$tmp" || {
 		rg_restore_fail
 		exit 1
 	}
-	cmp -s "$tmp/after.identity" "$tmp/apply.identity" || {
+	rg_restore_matches "$tmp" || {
 		rg_restore_fail
 		exit 1
 	}
@@ -888,6 +1064,10 @@ rg_restore_config() (
 		exit 1
 	}
 
+	if [ -e "$RG_MODEL" ]; then
+		rg_model_policy "$tmp" && sync && rm -f "$RG_PREINIT_TAR" ||
+			{ rg_restore_fail; exit 1; }
+	fi
 	rm -rf "$RG_STAGE" || {
 		rg_restore_fail
 		exit 1

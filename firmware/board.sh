@@ -12,14 +12,27 @@ drivers=$board/files/drivers
 mkdir -p "$tree/files" "$board/dts" "$board/patches-6.18" "$drivers/clk/mediatek" "$drivers/pmdomain/mediatek" "$board/files/include/dt-bindings/clock" "$tree/dl"
 sed -i 's/^SUBTARGETS:=filogic /SUBTARGETS:=mt6890 filogic /' "$platform/Makefile"
 cp firmware/target/{target.mk,config-6.18} "$board/"
+# PSCI platform states are a separate RAM test. Never opt production in
+# through an inherited shell variable.
+if [[ ${RG_TRIAL_IDLE:-0} == 1 ]]; then
+    [[ -z ${RG_FULL_PROFILE:-} && ${RG_MODEL_BASE:-0} != 1 ]] || exit 1
+    sed -i 's/^# CONFIG_ARM_PSCI_CPUIDLE is not set$/CONFIG_ARM_PSCI_CPUIDLE=y/' "$board/config-6.18"
+fi
 cp firmware/target/mt6890.mk "$platform/image/"
 cp kernel/rg500l.dts kernel/*.dtsi "$board/dts/"
+printf '\n/include/ "controls.dtsi"\n/include/ "ports.dtsi"\n' >> "$board/dts/rg500l.dts"
+if [[ ${RG_TRIAL_USB3:-0} == 1 ]]; then
+    [[ -z ${RG_FULL_PROFILE:-} && ${RG_MODEL_BASE:-0} != 1 ]] || exit 1
+    printf '/include/ "ports-usb3.dtsi"\n' >> "$board/dts/rg500l.dts"
+fi
 cp -a kernel/src/. "$board/files/"
 cp kernel/clock/*.c "$drivers/clk/mediatek/"
 cp kernel/clock/*.h "$board/files/include/dt-bindings/clock/"
 cp kernel/mt6890-usb.h "$drivers/pmdomain/mediatek/"
 cp kernel/patches/*.patch "$board/patches-6.18/"
-cp -a firmware/files/. "$tree/files/"
+if [[ ${RG_MODEL_BASE:-0} != 1 ]]; then
+    cp -a firmware/files/. "$tree/files/"
+fi
 cp -a firmware/packages/. "$tree/package/"
 install -Dm644 firmware/target/procd-download.patch "$tree/package/system/procd/patches/980-rg-download.patch"
 if [[ ! -e "$tree/.config" || ${RESET_CONFIG:-0} == 1 ]]; then cp firmware/config "$tree/.config"; fi
@@ -30,7 +43,9 @@ cp -a firmware/target/base-files "$board/"
 # OpenWrt uses the first compatible for board identification.
 sed -i 's/"mediatek,evb6890v1_64_cpe", "mediatek,mt6890", "cyber,rg500l-eu-aa"/"cyber,rg500l-eu-aa", "mediatek,evb6890v1_64_cpe", "mediatek,mt6890"/' "$board/dts/phy13.dtsi"
 sed -i 's/ ubi.mtd=28 ubi.block=0,0//g' "$board/dts/rg500l.dts"
-if [[ ${RG_FULL_PROFILE:-} == aonly ]]; then
+if [[ ${RG_MODEL_BASE:-0} == 1 ]]; then
+    python3 -B -m firmware.full.modelbase
+elif [[ ${RG_FULL_PROFILE:-} == aonly ]]; then
     python3 -B -m firmware.full.production --provision
 else
     python3 -B -m firmware.identity
@@ -39,6 +54,6 @@ cp firmware/target/{prepare.mk,prepare-network.sh,ppe-api.diff} "$board/"
 if ! grep -q 'include $(PLATFORM_DIR)/mt6890/prepare.mk' "$platform/Makefile"; then
     sed -i '/^$(eval $(call BuildTarget))/i include $(PLATFORM_DIR)/mt6890/prepare.mk' "$platform/Makefile"
 fi
-if [[ -n ${RG_FULL_PROFILE:-} ]]; then
+if [[ -n ${RG_FULL_PROFILE:-} && ${RG_MODEL_BASE:-0} != 1 ]]; then
     python3 -B -m firmware.full.install
 fi

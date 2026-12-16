@@ -19,17 +19,45 @@ def _binding(layout, volume, bridge):
     return r, d, hashlib.sha256(volume).hexdigest()
 
 
-def tree(layout, kernel_sha256: str, volume: bytes, *, bridge=False) -> bytes:
+# Releases up to v2 and the private v1 migration use the original DT exactly.
+# Never derive include paths or addresses from an uploaded package.
+BOARD_FILES = {
+    "controls.dtsi": "912f0bbd8a10dc4e85fd8af079169f7da583636bdb6111ee982afc0913bd6374",
+    "ports.dtsi": "763a6c3d8ba94ab391f5876ff01ab2dd18daa0da9be3dcf9735ed3982c63aa1a",
+}
+
+
+def tree(layout, kernel_sha256: str, volume: bytes, *, bridge=False, model=None) -> bytes:
     r, d, digest = _binding(layout, volume, bridge)
     require(isinstance(kernel_sha256, str) and re.fullmatch("[0-9a-f]{64}", kernel_sha256),
             "invalid kernel digest")
     chosen = {"action": "aonly-bridge" if bridge else "aonly",
               "kernel-sha256": kernel_sha256, "layout-sha256": layout.digest,
               "root-sha256": digest, "root-lebs": str(r), "data-lebs": str(d)}
+    board = model is not None and model.mode == "generic" and model.version >= 3
+    require(not (board and bridge), "model cannot be a transition boot")
+    return _tree(chosen, board, "aonly", layout.parts)
+
+
+def resident_tree(key, volume, policy):
+    """Use the model DT with a separate resident selector, never fixed-A admission."""
+    parts = mtdpolicy.validate(policy)
+    require(re.fullmatch("[0-9a-f]{64}", key) and len(volume) == 24 * ubi.LEB
+            and [i for i, part in enumerate(parts) if part[3]] == [3, 29],
+            "unexpected dual-slot trial policy")
+    chosen = {"action": "resident", "kernel-sha256": key,
+              "root-sha256": hashlib.sha256(volume).hexdigest(),
+              "root-lebs": "24", "data-lebs": "916"}
+    return _tree(chosen, True, "resident", parts)
+
+
+def _tree(chosen, board, selector, parts):
     pins = {"rg500l.dts": "fc52e04b14bb37ea656a0b6e6a75a23573963f70c23ffca585611a5f9d4b4e27",
             "phy13.dtsi": "f7e5247be8abd94a67e9cd94166da67984fd2a6d6d8b99c0a7cc97b9efdf658a",
             "mt6890.dtsi": "653bdd7cb5b418e1651ef63e4e8e293c03cd33b1cc5a0f3fc54bfca360b4ae0d",
             "ab256.dtsi": mtdpolicy.AB256_SHA256}
+    if board:
+        pins.update(BOARD_FILES)
     with tempfile.TemporaryDirectory(dir=WORK) as name:
         tmp = Path(name)
         for path, pin in pins.items():
@@ -42,11 +70,14 @@ def tree(layout, kernel_sha256: str, volume: bytes, *, bridge=False) -> bytes:
                 raw = raw.replace(b" ubi.mtd=28 ubi.block=0,0", b"")
             (tmp / path).write_bytes(raw)
         with (tmp / "rg500l.dts").open("a") as src:
+            if board:
+                for filename in BOARD_FILES:
+                    src.write(f'\n/include/ "{filename}"\n')
             src.write("\n&{/chosen} {\n")
             for key, value in chosen.items():
                 src.write(f'    rg500l,{key} = "{value}";\n')
-            src.write("};\n&{" + ubiprobe.NAND + "} { rg500l,aonly; };\n")
-            for _, start, _, writable in layout.parts:
+            src.write("};\n&{" + ubiprobe.NAND + "} { rg500l," + selector + "; };\n")
+            for _, start, _, writable in parts:
                 if writable:
                     src.write(f"&{{{ubiprobe.PARTITIONS}/partition@{start:x}}} "
                               "{ /delete-property/ read-only; };\n")

@@ -1,0 +1,17 @@
+{%
+  http.header('Cache-Control', 'no-store');
+  const groups = ctx.authacl?.['access-group'];
+  const full = @PANEL_FULL@;
+  const flash = full && ('write' in groups?.['luci-mod-system-flash']);
+  const overview = ('read' in groups?.['luci-mod-status-index']) ||
+                   ('write' in groups?.['luci-mod-status-index']);
+%}
+{% include('header', { blank_page: true }) %}
+<link rel="stylesheet" href="{{ resource }}/rg500l-panel/@PANEL_CSS@">
+<div id="maincontent">
+  <div id="app" data-flash="{{ flash ? 1 : 0 }}" data-overview="{{ overview ? 1 : 0 }}">
+    <a href="/cgi-bin/luci/">高级管理</a>
+  </div>
+</div>
+<script type="module" src="{{ resource }}/rg500l-panel/@PANEL_JS@"></script>
+{% include('footer', { blank_page: true }) %}

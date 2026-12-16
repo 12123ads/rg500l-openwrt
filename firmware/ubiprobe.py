@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -181,7 +182,7 @@ def load_pair(key, parts):
     return pair
 
 
-def link_kernel(folder, ramdisk, *, policy=None):
+def link_kernel(folder, ramdisk, *, policy=None, model_kernel=None):
     """Build a private kernel with the matching NAND driver and initramfs."""
     patches = ["mt6880-pio.patch", "mt6880-ubi.patch"]
     if policy is not None:
@@ -195,6 +196,12 @@ def link_kernel(folder, ramdisk, *, policy=None):
     if policy is not None:
         with (linux / "drivers/mtd/nand/raw/rg500l-parts.h").open("x") as stream:
             stream.write(header)
+    if model_kernel is not None:
+        require(policy is not None, "model trial requires resident policy")
+        config = image.image_config(model_kernel)
+        (linux / ".config").write_text("\n".join(config) + "\n")
+        driver = Path("drivers/soc/mediatek/mtk-dvfsrc-mt6890.c")
+        shutil.copyfile(TOP / "kernel/src" / driver, linux / driver)
     (linux / INITRD).write_bytes(ramdisk)
     nandprobe.configure_probe(linux, INITRD)
     _, env = toolchain()
@@ -203,6 +210,12 @@ def link_kernel(folder, ramdisk, *, policy=None):
                        cwd=linux, env=env, check=True)
     kernel = (linux / "arch/arm64/boot/Image").read_bytes()
     check_kernel(kernel, ramdisk, policy=policy)
+    if model_kernel is not None:
+        def settings(lines):
+            return {line for line in lines if line.startswith("CONFIG_")
+                    and not line.startswith("CONFIG_INITRAMFS_SOURCE=")}
+        require(settings(image.image_config(kernel)) == settings(config),
+                "model kernel configuration changed")
     return kernel
 
 
