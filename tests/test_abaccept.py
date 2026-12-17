@@ -187,16 +187,19 @@ nft() { echo "$@"; }
                          ["finish-bootstrap", self.batch, boot])
 
     def test_public(self):
-        def sample(count, dev="ccmni12"):
+        def sample(count, dev="ccmni12", ra=None):
             route = [dict(dst="default", dev=dev)]
+            ipv6 = route + [dict(dst="default", dev=ra, protocol="ra")] if ra else route
             data = [dict(device=dev, modem="ready", sim="ready", state="online", rat="13",
-                         rx=str(count), tx=str(count)), dict(up=True, l3_device=dev), route, route]
+                         rx=str(count), tx=str(count)), dict(up=True, l3_device=dev), route, ipv6]
             return subprocess.CompletedProcess([], 0, json.dumps(data).encode(), b"")
 
         def page():
             return subprocess.CompletedProcess([], 0, b"Example Domain", b"")
 
-        for last, valid in ((sample(3), True), (sample(2), False), (sample(3, "ccmni1"), False)):
+        for last, valid in ((sample(3), True), (sample(3, ra="ccmni12"), True),
+                            (sample(3, ra="eth0"), False), (sample(2), False),
+                            (sample(3, "ccmni1"), False)):
             replies = [sample(1), page(), sample(2), page(), last]
             with patch.object(field, "_ssh", side_effect=replies) as ssh:
                 args = self.ctx, "usb", dict(boot_id="test")

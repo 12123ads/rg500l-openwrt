@@ -377,8 +377,10 @@ def _public(ctx, dev, record):
     def link():
         sample = residentcell._read(run, (*residentcell.STATUS, 4, 6))
         device, rx, tx, radio = residentcell._link(sample)
+        # A static default and an IPv6 RA can share the same cellular link.
         require(not residentcell._pending(sample) and radio.startswith("5G") and
-                all(residentcell._unique(sample[f], device) for f in (4, 6)),
+                all(sample[f] and all(residentcell._unique([route], device) for route in sample[f])
+                    for f in (4, 6)),
                 "missing dual-stack 5G WAN")
         return device, rx, tx
 
