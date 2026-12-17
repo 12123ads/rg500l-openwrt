@@ -40,7 +40,9 @@ function save(path, data) {
     require(fs.writefile(dir + "/" + path, data) == length(data));
 }
 function root(hash) {
-    require(match(hash, /^\$6\$[.\/A-Za-z0-9]{1,16}\$[.\/A-Za-z0-9]{86}$/));
+    // OpenWrt passwd defaults to sha256-crypt. The signed root uses sha512-crypt.
+    require(match(hash, /^\$5\$[.\/A-Za-z0-9]{1,16}\$[.\/A-Za-z0-9]{43}$/) ||
+            match(hash, /^\$6\$[.\/A-Za-z0-9]{1,16}\$[.\/A-Za-z0-9]{86}$/));
     return hash + "\n";
 }
 function password(data) {

@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ class ConfigData(unittest.TestCase):
         dispatcher = Path("firmware/native/ab-config").read_text()
         for sub in ("config", "rg500l", "dropbear"):
             (self.live / sub).mkdir(parents=True, mode=0o700)
+        self.target = root
         self.qemu = ["qemu-aarch64", "-L", str(root), "-E",
                      f"LD_LIBRARY_PATH={root}/usr/lib:{root}/lib"]
         self.sh = [*self.qemu, str(root / "bin/busybox"), "sh"]
@@ -94,6 +96,35 @@ config interface lan
         else:
             self.assertEqual(result.stdout, "")
         return result.stdout
+
+    def test_after_passwd(self):
+        # Run the actual OpenWrt applet on private, throwaway accounts.
+        # Do not expose any host accounts or the host's /etc to the child.
+        self.put("passwd", "root:x:0:0:root:/root:/bin/sh\n")
+        value = secrets.token_hex(18).encode() + b"\n"
+        subprocess.run([
+            "bwrap", "--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
+            "--ro-bind", self.target / "lib", "/target/lib",
+            "--ro-bind", self.target / "bin/busybox", "/target/busybox",
+            "--bind", self.live, "/etc", "--chdir", "/",
+            "/usr/bin/qemu-aarch64", "-L", "/target", "/target/busybox", "passwd", "root",
+        ], input=value * 2, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15, check=True)
+        saved = (self.live / "shadow").read_text().splitlines()[0].split(":")[1]
+        self.assertTrue(saved.startswith("$5$") and len(saved.split("$")[-1]) == 43)
+        digest = self.invoke("export")
+        self.assertEqual(self.invoke("check"), digest)
+        self.assertTrue((self.out / "etc/shadow.root").read_text() == saved + "\n")
+
+    def test_reject_invalid_crypt(self):
+        for method, salt, size in (("5", "abc", 42), ("5", "abc", 44),
+                                   ("5", "abc", 86), ("6", "abc", 43),
+                                   ("5", "", 43), ("5", "a"*17, 43), ("1", "abc", 43)):
+            with self.subTest(method=method, size=size, salt_length=len(salt)):
+                self.put("shadow", f"root:${method}${salt}$" + "a"*size + ":0:0:99999:7:::\n")
+                self.invoke("export", False)
+                self.assertFalse(self.out.exists())
 
     def test_roundtrip(self):
         digest = self.invoke("export")
