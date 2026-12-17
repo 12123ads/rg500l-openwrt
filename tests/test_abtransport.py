@@ -108,6 +108,20 @@ class Transport(unittest.TestCase):
                      monitor, self.ctx.port, [], trigger)
         trigger.assert_called_once_with()
 
+    def test_physical_disconnect_before_scan(self):
+        monitor = Mock()
+        monitor.recvmsg.side_effect = BlockingIOError
+        proc = Mock()
+        proc.poll.side_effect = [None, 0]
+        log = io.BytesIO(b"scan device START.\ncom port clue: COM://1-1.4.\n")
+        events = [dict(action="remove", usb="1d6b:0104", port=self.ctx.port)]
+        da._scan(proc, log, monitor, self.ctx.port, events, None)
+        proc.poll.side_effect = [None]
+        trigger = Mock()
+        with self.assertRaises(ValueError):
+            da._scan(proc, log, monitor, self.ctx.port, events, trigger)
+        trigger.assert_not_called()
+
     def test_no_trigger_on_wrong_scan_port(self):
         monitor = Mock()
         monitor.recvmsg.side_effect = BlockingIOError

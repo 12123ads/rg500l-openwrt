@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import stat
 import subprocess
+import sys
 import time
 
 from kernel import trial
@@ -146,11 +147,14 @@ def _receipt(directory, port):
 
 
 def _command(ctx, directory, factory):
-    args = ["/usr/bin/bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc",
+    # Use the same unprivileged UID with access to the transient ttyACM.
+    args = ["/usr/bin/sudo", "-n", "-u", f"#{os.getuid()}", "-g", "uucp", "--",
+            "/usr/bin/bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc",
             "--unshare-uts", "--clearenv", "--proc", "/proc", "--tmpfs", "/tmp",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
             "--symlink", "usr/bin", "/bin", "--dev-bind", "/dev", "/dev",
-            "--bind", directory, "/work", "--chdir", "/work"]
+            "--bind", directory, "/work", "--bind", directory / "logs", "/tmp/SP_FT_V6_Logs",
+            "--chdir", "/work"]
     for path in ("/usr", "/etc", "/sys", "/run/udev"):
         args.extend(["--ro-bind", path, path])
     for src, dest in ((ctx.spft / APP, "/app"), (ctx.spft / "acm_compat.so", "/acm_compat.so"),
@@ -221,7 +225,8 @@ def _scan(proc, console, monitor, port, events, trigger):
                 clue = f"com port clue: COM://{port}.".encode()
                 require(log.count(b"scan device START") == 1 and clue in log.splitlines()
                         and b"scan device succeed" not in log and b"failed" not in log
-                        and not events and proc.poll() is None, "unexpected scanner state")
+                        and (trigger is None or not events) and proc.poll() is None,
+                        "unexpected scanner state")
                 ready = True
                 if trigger is not None:
                     trigger()
@@ -242,6 +247,12 @@ def read_control(ctx, directory, trigger=None):
         monitor.bind((0, 1))
         monitor.setblocking(False)
         initial = _initial(ctx.port, trigger is not None)
+        if trigger is None and initial:
+            # The normal ECM device still occupies this port. Arm netlink first
+            # so the physical disconnect is included in the same receipt.
+            print(f"Waiting for USB disconnect on {ctx.port}", file=sys.stderr, flush=True)
+            subprocess.run(["/usr/bin/udevadm", "wait", "--removed", "--timeout=180",
+                            "/sys/bus/usb/devices/" + ctx.port], check=True, timeout=181)
         require(upgrade.read(task, len(XML)) == XML, "changed read task")
         path = directory / "console.log"
         with path.open("xb") as out, path.open("rb") as console:
