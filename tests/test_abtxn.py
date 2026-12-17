@@ -1,0 +1,93 @@
+"""Use the real target parser with no device files."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from firmware import HERE, WORK, image, ubiprobe
+from firmware.full import install
+
+HARNESS = r"""
+#include "abtxn.h"
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv)
+{
+    struct ab_release r={.serial=8};
+    memset(r.batch,'b',32);
+    memset(r.manifest_sha256,'e',64);
+    struct ab_txn t;
+    if (argc!=6 || ab_txn_read(argv[1],&t))
+        return 1;
+    const char *mode=ab_seed_mode(&t,&r,argv[2][0],argv[3],argv[4],argv[5][0]=='1');
+    if (!mode)
+        return 2;
+    if (ab_txn_write(argv[1],&t))
+        return 3;
+    puts(mode);
+    return 0;
+}
+"""
+
+
+class Transaction(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(dir=WORK)
+        cls.addClassCleanup(temp.cleanup)
+        cls.folder = Path(temp.name)
+        cls.runner = cls.folder / "reader"
+        cc, env = ubiprobe.toolchain()
+        usr = image.TREE / "staging_dir" / install.TARGET / "usr"
+        subprocess.run([cc, "-std=gnu11", "-Wall", "-Werror", "-Wextra", "-static",
+                        "-I", HERE / "nand", "-I", usr / "include", HERE / "nand/abtxn.c",
+                        "-x", "c", "-", "-L", usr / "lib", "-lmbedcrypto", "-o", cls.runner],
+                       input=HARNESS.encode(), env=dict(env, TMPDIR=str(cls.folder)), check=True)
+        cls.path = cls.folder / "transaction.json"
+        cls.reset = hashlib.sha256(b"reset\n").hexdigest()
+        cls.id0, cls.id1 = ("11111111-0000-4abc-8888-00000000000" + i for i in "01")
+
+    def restore(self, mode, *, slot="a", rollback=False, now=None, record=None,
+                transform=None, perm=0o600, **kwargs):
+        ctrl = "0f0500000e000100" if slot == "a" else "0e0001000f050000"
+        t = dict(serial=8, batch="b"*32, purpose="bootstrap", phase="pending",
+                 source="b" if slot=="a" else "a", target=slot, control=ctrl,
+                 boot_id=self.id0, config_sha256=self.reset, manifest_sha256="e"*64)
+        t.update(kwargs)
+        raw = (json.dumps(t, separators=(",", ":"), sort_keys=True)+"\n").encode()
+        if transform:
+            raw = transform(raw)
+        install.put(self.path, raw, perm)
+        before = self.path.stat().st_ino
+        result = subprocess.run(["qemu-aarch64", self.runner, self.folder, slot, now or self.id1,
+                                 record or ctrl, str(int(rollback))], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode==0, mode is not None, result.stderr)
+        self.assertEqual(result.stdout, (mode+"\n").encode() if mode else b"")
+        self.assertEqual(self.path.read_bytes(), raw)
+        self.assertEqual(self.path.stat().st_ino==before, mode is None)
+
+    def test_binding(self):
+        self.restore("reset", record="0f0600000e000100")
+        self.restore("reset", purpose="rollback-test", rollback=True)
+        for difference in [dict(now=self.id0), dict(record="0f0400000e000100"),
+                           dict(slot="b"), dict(purpose="rollback-test"), dict(rollback=True),
+                           dict(phase="complete"), dict(serial=9), dict(batch="d"*32),
+                           dict(manifest_sha256="3"*64), dict(target="b"), dict(perm=0o644)]:
+            with self.subTest(change=difference):
+                self.restore(None, **difference)
+
+    def test_keep(self):
+        for slot in "ab":
+            for purpose in ("upgrade", "repair", "mirror"):
+                self.restore("keep", slot=slot, purpose=purpose, config_sha256="a"*64)
+                self.restore(None, slot=slot, purpose=purpose)
+        self.restore(None, purpose="bootstrap", config_sha256="a"*64)
+
+    def test_malformed(self):
+        for transform in (lambda d: d[:-1], lambda d: d + b"\0", lambda d: d.replace(b":8,", b":08,"),
+                          lambda d: d.replace(b":8,", b":2147483648,"),
+                          lambda d: b'{"source":"a",' + d[1:]):
+            self.restore(None, transform=transform)
