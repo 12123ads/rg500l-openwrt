@@ -1,0 +1,157 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+umask 077
+if [ "${1-}" = --prepare-virtual ]; then
+    [ "$#" = 4 ]
+    case "$3:$4" in a:ab-a|a:ab-rollback|b:ab-b) ;; *) exit 1 ;; esac
+    set -C
+    # Retain the production parser and timer, with /rom already mounted.
+    sed -e "s/@SLOT@/$3/g;s/@ACTION@/$4/g" -e 's,6</ ,6</rom ,' \
+        -e 's,6</rom </dev/null >/dev/null,6</rom </dev/null >/dev/console,' \
+        -e '/^rg_ab_timer() {/a\
+    echo "ABCYCLE TIMER armed"' \
+        -e '/exec \/proc\/self\/fd\/6\/usr\/sbin\/rg-ab timeout/i\
+            echo "ABCYCLE TIMER fired"' \
+        -e '/^rg_ab_timer() {/a\
+    case "$(cat /mnt/fault)" in config|fast-timeout)\
+        [ "$(cat /mnt/fault)" != fast-timeout ] || echo "ABCYCLE CUT fast-timeout"\
+        sleep 15\
+        exec /rom/usr/sbin/rg-ab timeout "$1" "$2" ;;\
+    esac' firmware/nand/01_rg500l_ab >"$2/hook"
+    # Keep the actual write, snapshot, interrupted-page and resume logic.
+    sed -e '/^static int nand_open(/,/^}/d' \
+        -e 's/TEXT(ATTR "name","misc");/virtual_guard();/' \
+        -e 's/!padded(fd,base)/!virtual_pinned(fd,base)/' \
+        -e 's/mtd_num","29"/mtd_num","7"/;s/mtd_num","42"/mtd_num","11"/' \
+        -e 's/now.uptime=ts.tv_sec;/now.uptime=virtual_time(ts.tv_sec);/' \
+        -e 's/commit_block(j,image);/virtual_commit(j,image,next);/' \
+        -e 's/pwrite(fd,buf+k,PAGE,off+k)/virtual_page(fd,buf+k,off+k)/' \
+        -e 's/!close(fd) \&\& !syscall(SYS_sync)/!close(fd) \&\& !virtual_sync()/' \
+        -e '/^int ab_restart(/,$d' firmware/nand/abio.c >"$2/virtual-io.inc"
+    sed -n -e '/^static size_t read_small(/,/^}/p' \
+        -e '/^static void line(/,/^}/p' -e '/^static void begin_hash(/,/^}/p' \
+        -e '/^static void end_hash(/,/^}/p' -e '/^static void verify_b(/,/^}/p' \
+        -e '/^static int record_ok(/,/^}/p' -e '/^static int release_info(/,/^}/p' \
+        -e '/^static int damaged_table(/,/^}/p' -e '/^static void failed_root(/,/^}/p' \
+        -e '/^static int download_ok(/,/^}/p' -e '/^static int listener(/,/^}/p' \
+        -e '/^static void sockets(/,/^}/p' \
+        -e '/^static void services(/,${
+            /    adb();/d
+            /"cd \/sys\/kernel\/config/,/test -L configs.c.1.ecm.usb0/d
+            p
+        }' firmware/nand/abboard.c >"$2/virtual-board.inc"
+    for hook in virtual_commit virtual_page virtual_sync virtual_guard; do
+        grep -q "$hook(" "$2/virtual-io.inc"
+    done
+    grep -q 'ubus -t 3 call system board' "$2/virtual-board.inc"
+    exit 0
+fi
+[ "$#" = 1 ] && [ "$1" = --after-boot ] && [ "$PPID" = 1 ] || exit 1
+export PATH=/rom/bin:/rom/sbin:/rom/usr/bin:/rom/usr/sbin
+[ "$(tr -d '\000' </proc/device-tree/model)" = linux,dummy-virt ]
+grep -qw "rgtest=$(cat /mnt/token)" /proc/cmdline
+[ "$(cat /proc/1/comm)" = procd ]
+exec >/dev/console 2>&1
+trap 'echo ABCYCLE-STOP; poweroff -f' EXIT
+manager=/rom/usr/sbin/rg-ab
+action=$(cat /mnt/action)
+fault=$(cat /mnt/fault)
+state=$(cat /tmp/rg500l-resident-state)
+if [ -f /mnt/a0 ]; then
+    [ -f /tmp/rg500l/management-ready ]
+    [ -s /etc/config/system ]
+    for file in /etc/config/system /etc/dropbear/authorized_keys; do
+        [ ! -L "$file" ]
+        if [ -e "$file" ]; then
+            [ -f "$file" ]
+            if grep -Eq 'RG500L-OLD-SENTINEL|OLD-KEY-SENTINEL' "$file"; then
+                exit 1
+            else
+                [ "$?" = 1 ]
+            fi
+        fi
+    done
+    echo ABCYCLE CLEAN
+fi
+case "$fault" in
+    timeout|fast-timeout|config)
+        [ "$state" = pending ]
+        [ "$fault" != timeout ] || echo "ABCYCLE CUT timeout"
+        sleep 330
+        exit 1 ;;
+esac
+grep -q ' /rom squashfs ro,' /proc/mounts
+grep -q ' /overlay ubifs rw,' /proc/mounts
+grep -q ' /mnt .* ro,' /proc/mounts
+for i in $(seq 1 60); do
+    if [ -f /tmp/rg500l/management-ready ] && [ -s /etc/uhttpd.key ] &&
+       [ -s /etc/uhttpd.crt ] && [ -s /etc/dropbear/dropbear_ed25519_host_key ] &&
+       pidof dropbear >/dev/null && pidof uhttpd >/dev/null &&
+       pidof rpcd >/dev/null && pidof dnsmasq >/dev/null; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+[ "${ready-}" = 1 ]
+[ -z "$(uci changes)" ]
+if [ "$action" = change ]; then
+    uci set system.@system[0].hostname=RG500L-AB-test
+    uci set network.wan.apn=abtest
+    uci commit
+    (cat /mnt/new-login; cat /mnt/new-login) | passwd root >/dev/null 2>&1
+    # Sign-in alone does not prove the modified credential can be migrated.
+    snap=$(mktemp -d /tmp/rg-ab-check.XXXXXXXX)/data
+    exported=$(/rom/lib/rg500l/ab-config export "$snap")
+    checked=$(/rom/lib/rg500l/ab-config check "$snap")
+    [ -n "$exported" ] && [ "$checked" = "$exported" ]
+    awk -F: '$1 == "root" { print $2 }' /etc/shadow | cmp -s - "$snap/etc/shadow.root"
+    echo ABCYCLE CREDENTIAL-EXPORT
+    sync
+fi
+hash() { sha256sum "$1" | cut -d' ' -f1; }
+sha256sum /etc/config/system /etc/config/network /etc/config/dhcp /etc/config/firewall /etc/shadow >/tmp/ab-files
+echo "ABCYCLE CONFIG $(hash /tmp/ab-files) $(hash /etc/dropbear/dropbear_ed25519_host_key) $(hash /etc/rg500l/macs)"
+ip -4 addr show dev usb0 | grep -q 'inet 192\.168\.77\.1/24 '
+echo ABCYCLE READY
+case "$(cat /mnt/auth)" in
+    0) ;;
+    1)
+        read -r boot </proc/sys/kernel/random/boot_id
+        for i in $(seq 1 60); do
+            if [ -f /tmp/ab-login-ok ] && [ ! -L /tmp/ab-login-ok ] &&
+               cmp -s /proc/sys/kernel/random/boot_id /tmp/ab-login-ok; then
+                echo "ABCYCLE AUTH $boot"
+                authenticated=1
+                break
+            fi
+            sleep 1
+        done
+        [ "${authenticated-}" = 1 ] ;;
+    *) exit 1 ;;
+esac
+rc=0
+case "$action" in
+    change|hold|status) ;;
+    reconcile) "$manager" reconcile || rc=$? ;;
+    reserve) "$manager" reserve-download || rc=$? ;;
+    finish) "$manager" finish-bootstrap "$(sed -n '2p' /rom/etc/rg500l/release)" "$(cat /proc/sys/kernel/random/boot_id)" || rc=$? ;;
+    apply)
+        mkdir -p /tmp/rg-ab
+        cp -R /mnt/incoming /tmp/rg-ab/
+        chmod 700 /tmp/rg-ab/incoming /tmp/rg-ab/incoming/[ab]
+        chmod 600 /tmp/rg-ab/incoming/manifest.* /tmp/rg-ab/incoming/[ab]/*
+        "$manager" apply /tmp/rg-ab/incoming || rc=$? ;;
+    resume)
+        batch=$(jsonfilter -i /overlay/rg-ab/transaction.json -e '@.batch')
+        "$manager" resume "$batch" || rc=$? ;;
+    *) exit 1 ;;
+esac
+if result=$("$manager" status); then echo "ABCYCLE STATUS $result"
+else [ "$action" != status ] || rc=1
+fi
+sync
+echo "ABCYCLE DONE $action $rc"
+trap - EXIT
+poweroff -f
