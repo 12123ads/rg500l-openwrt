@@ -55,6 +55,32 @@ class Field(unittest.TestCase):
             request.assert_called_once()
             preflight.assert_not_called()
 
+    def test_counted_legacy_read(self):
+        from firmware import abentry, abtransport
+        from tests.test_abentry import misc
+        ctx = self.ctx
+        before = abentry._changed(misc(), "0f0201000e000100")
+        observed = abentry._changed(before, "0f0301000e000100")
+        initial = dict(active="a", boot_id=self.first["boot_id"], control=abentry._control(before),
+                       writes=[], misc_sha256=abentry.sha(before))
+        receipt = dict(port=ctx.port, handshake="preloader-v3", operation="read-pmt-misc",
+                       da_reboot_ack=True, control=abentry._control(observed),
+                       misc_sha256=abentry.sha(observed))
+        folder = ctx.run / "independent"
+        folder.mkdir()
+        (folder / "misc.bin").write_bytes(observed)
+        records = dict(start=dict(port=ctx.port), preflight=initial, independent=receipt)
+        records["legacy-reboot"] = dict(boot_id=initial["boot_id"], control=initial["control"])
+        with patch.object(abtransport, "_receipt", return_value=receipt):
+            raw = field._entry_read(ctx, records)
+            with self.assertRaises(ValueError):
+                field._entry_read(ctx, dict(records, preflight=dict(initial, misc_sha256="0"*64)))
+        reset = abentry._changed(before, "0f0001000e000100")
+        field._legacy_return(initial, raw, self.last, reset)
+        for current, data in ((initial, reset), (self.last, observed), (self.last, reset[:-1]+b"x")):
+            with self.assertRaises(ValueError):
+                field._legacy_return(initial, raw, current, data)
+
     def test_boot_changed_after_ready(self):
         from firmware import abaccept
         with patch.object(abaccept, "wait_ready", return_value=self.first), \

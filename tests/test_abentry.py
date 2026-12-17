@@ -28,6 +28,57 @@ class Entry(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "field binding"):
                     entry.stage_a(ctx, returned=evidence)
 
+    def test_health_observation(self):
+        boot = "12345678-1234-1234-1234-123456789abc"
+        raw = entry._changed(misc(), "0f0401000e000100")
+        zero = entry._changed(raw, entry.abvisit.A)
+        with patch.object(entry.time, "sleep") as sleep:
+            for sample, identity in ((zero, boot), (zero, "0"+boot[1:]),
+                                     (zero[:-1]+b"x", boot), (raw, boot)):
+                replies = iter([b"290\n", sample, (identity+"\n").encode()])
+                def read(command):
+                    return next(replies)
+                if sample == zero and identity == boot:
+                    self.assertEqual(entry._wait_health(read, boot, raw), zero)
+                    sleep.assert_called_once_with(20)
+                else:
+                    with self.assertRaises(ValueError):
+                        entry._wait_health(read, boot, raw)
+            replies = iter([b"310\n", b"", (boot+"\n").encode()])
+            with patch.object(entry.time, "monotonic", side_effect=[0, 1, 91]):
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    entry._wait_health(read, boot, raw)
+
+    def test_exchange_veto_before_upload(self):
+        boot = "12345678-1234-1234-1234-123456789abc"
+        raw = entry._changed(misc(), "0f0101000e000100")
+        ctx = SimpleNamespace(port="1-1.4", old_hosts=None, backup=None, refs=None)
+        seen = []
+        def veto(result, data):
+            seen.append((result, data))
+            return False
+
+        with tempfile.TemporaryDirectory(dir=".") as tmp, \
+                patch.object(entry, "_inputs"), patch.object(entry, "_directory") as folder, \
+                patch.object(entry, "_ssh_a", return_value=("pin", ["ssh", "-nT", "host"], {})), \
+                patch.object(entry.downloadreturn, "usb_port", return_value=ctx.port), \
+                patch.object(entry.downloadreturn, "trust", return_value="pin"), \
+                patch.object(entry.abvisit, "inspect_a"), patch.object(entry.abvisit, "check_chain"), \
+                patch.object(entry, "_pins"), patch.object(entry.abbuild, "_unit",
+                    return_value=entry.sha(b"0"*32)), patch.object(entry.subprocess, "run") as run:
+            ctx.run = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "before_exchange"):
+                entry.authorized_a(ctx, "usb0", exchange=True)
+            run.assert_not_called()
+            identity = (boot+"\n").encode()
+            run.side_effect = [SimpleNamespace(returncode=0, stdout=value) for value in
+                               (b"", identity, raw, b"N"+bytes(800), b"", identity, raw, b"")]
+            with self.assertRaisesRegex(ValueError, "exchange rejected"):
+                entry.authorized_a(ctx, "usb0", exchange=True, before_exchange=veto)
+            folder.assert_not_called()
+            self.assertEqual(seen, [(dict(active="a", boot_id=boot, control=entry._control(raw),
+                                          writes=[], misc_sha256=entry.sha(raw)), raw)])
+
     def test_legacy_reboot_is_bound_and_not_retried(self):
         from firmware.abfield import Context
         with tempfile.TemporaryDirectory(dir=WORK) as tmp:

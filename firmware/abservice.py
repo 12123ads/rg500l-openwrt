@@ -118,11 +118,15 @@ def _materials(ctx, tables):
                 == pins[n], "different LK")
 
 
-def _sample(control):
+def _sample(control, *, previous=None):
     require(type(control) is dict and control["port"] == "1-1.4" and
             control["operation"] == "read-pmt-misc" and control["da_reboot_ack"] is True and
             control["handshake"] in ("brom", "preloader-v3") and
             abdiff._digest(control["misc_sha256"]), "invalid independent read")
+    # This is a read taken between two boots, never a live exchange grant.
+    if (previous == "0f0201000e000100" and control["handshake"] == "preloader-v3"
+            and control["control"] == "0f0301000e000100"):
+        return "a"
     for active, pattern in (("a", "0f0[0-2]01000e000100"), ("b", "0e0001000f0[0-2]0100")):
         if re.fullmatch(pattern, control["control"]):
             return active
@@ -201,7 +205,7 @@ def _differences(ctx, control):
     return tasks
 
 
-def inspect(ctx, control=None):
+def inspect(ctx, control=None, *, previous=None):
     """boot_a_restore means recovery within the pinned A group only.
 
     Authenticated SSH/old B still has to check actual slots before writing.
@@ -231,7 +235,7 @@ def inspect(ctx, control=None):
     try:
         require(ctx.port == "1-1.4", "wrong physical port")
         if control is not None:
-            _sample(control)
+            _sample(control, previous=previous)
     except _FAILURE:
         blocked.append("independent PMT/misc receipt or confirmed control unverified")
     result["independent_restore"] = result["boot_a_restore"] = not blocked

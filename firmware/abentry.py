@@ -125,8 +125,9 @@ exec ubus call system reboot"""
     require(result.returncode == 0, "legacy reboot unacknowledged, do not resend")
 
 
-def authorized_a(ctx, iface, *, exchange=False):
+def authorized_a(ctx, iface, *, exchange=False, before_exchange=None):
     _inputs(ctx)
+    require(not exchange or callable(before_exchange), "missing before_exchange callback")
     trust, cmd, env = _ssh_a(ctx, iface)
     cmd[cmd.index("-nT")] = "-T"
     with tempfile.TemporaryDirectory(dir=ctx.run, prefix="old-ssh-") as tmp:
@@ -140,13 +141,38 @@ def authorized_a(ctx, iface, *, exchange=False):
         require(login.returncode == 0, "old A SSH authorization failed")
         try:
             return _authorized(ctx, iface, exchange, trust,
-                               [*base, "-oBatchMode=yes", host], env)
+                               [*base, "-oBatchMode=yes", host], env, before_exchange)
         finally:
             subprocess.run([*base, "-O", "exit", host], env=env, timeout=10,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _authorized(ctx, iface, exchange, trust, cmd, env):
+def _wait_health(read, boot, raw):
+    uptime = read("cut -d. -f1 /proc/uptime").strip()
+    require(uptime.isdigit(), "invalid old A uptime")
+    delay = max(0, 310 - int(uptime))
+    deadline = time.monotonic() + delay + 90
+    time.sleep(delay)
+    # The marker precedes the four commits. Only sample after the writer unlocks.
+    probe = """mark=/tmp/rg500l-abhealth-started
+test ! -L "$mark"
+if test -f "$mark"; then
+    exec 9</tmp/rg500l-slot.lock
+    if flock -n 9; then cat /dev/mtd3ro; fi
+fi"""
+    while time.monotonic() < deadline:
+        observed = read(probe)
+        require(_id(read) == boot, "old A rebooted during health check")
+        if observed:
+            require(observed == _changed(raw, abvisit.A), "unexpected old A health change")
+            if time.monotonic() < deadline:
+                return observed
+            break
+        time.sleep(2)
+    raise ValueError("old A health reset timed out")
+
+
+def _authorized(ctx, iface, exchange, trust, cmd, env, before_exchange):
 
     def read(script, data=b""):
         require(downloadreturn.usb_port(iface) == ctx.port and
@@ -159,6 +185,9 @@ def _authorized(ctx, iface, exchange, trust, cmd, env):
     boot = _id(read)
     raw = read("cat /dev/mtd3ro")
     ctrl = _control(raw)
+    if re.fullmatch("0f0[3456]01000e000100", ctrl):
+        raw = _wait_health(read, boot, raw)
+        ctrl = _control(raw)
     require(re.fullmatch("0f0[012]01000e000100", ctrl), "old A is not exchangeable")
     if ctrl == abvisit.A:
         digest, expected = abvisit.authorize(read, ctx.refs, "a", boot.encode(), ctx.package)
@@ -183,6 +212,7 @@ def _authorized(ctx, iface, exchange, trust, cmd, env):
     result = dict(active="a", boot_id=boot, control=ctrl, writes=[], misc_sha256=sha(raw))
     if not exchange:
         return result
+    require(before_exchange(dict(result, writes=[]), raw) is not False, "old A exchange rejected")
     folder = _directory(ctx, "entry-exchange")
     _save(folder, "before", raw)
     visit = ctrl == abvisit.A

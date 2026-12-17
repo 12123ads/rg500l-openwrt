@@ -156,21 +156,59 @@ def _dispatch(ctx, phase, source, result):
             result["started"] > 0, "wrong A installation receipt")
 
 
-def _check_chain(ctx, records):
+def _entry_read(ctx, records):
     from . import abentry, abservice, abtransport
 
-    initial = records["preflight"]
-    control = records["independent"]
-    recovery = records["recovery"]
+    initial, control = records["preflight"], records["independent"]
+    folder = ctx.run / "independent"
+    before = initial["control"]
     require(records["start"] == dict(port=ctx.port) and
-            control == abtransport._receipt(ctx.run / "independent", ctx.port) and
-            initial["active"] == abservice._sample(control) and
-            all(initial[k] == control[k] for k in ("control", "misc_sha256")) and
-            recovery["blocked"] == recovery["service"] == [] and
+            control == abtransport._receipt(folder, ctx.port) and
+            initial["active"] == abservice._sample(control, previous=before),
+            "unverified maintenance read")
+    if initial["active"] == "b":
+        require(all(initial[k] == control[k] for k in ("control", "misc_sha256")),
+                "legacy B changed on entry")
+        return
+    require(initial["writes"] == [] and re.fullmatch("0f0[012]01000e000100", before)
+            and records["legacy-reboot"] == dict(boot_id=initial["boot_id"], control=before),
+            "unbound legacy reboot")
+    raw = upgrade.read(folder / "misc.bin", 1 << 20)
+    # Preloader can count the ordinary reset before the DA reads misc.
+    counted = f"0f0{int(before[3])+1}01000e000100"
+    require((control["control"] == before or
+             (control["handshake"] == "preloader-v3" and control["control"] == counted))
+            and abentry.sha(abentry._changed(raw, before)) == initial["misc_sha256"],
+            "unexpected control change during maintenance")
+    return raw
+
+
+def _legacy_return(initial, observed, returned, raw):
+    from . import abentry
+    # A high count must have been cleared by the installed health service.
+    n = int(abentry._control(observed)[3])
+    allowed = {count if count < 3 else 0 for count in (n, n+1)}
+    control = abentry._control(raw)
+    require(returned["boot_id"] != initial["boot_id"] and
+            control in {f"0f0{i}01000e000100" for i in allowed} and
+            abentry._changed(observed, control) == raw,
+            "unexpected A return after DA")
+
+
+def _check_chain(ctx, records):
+    from . import abentry
+
+    initial = records["preflight"]
+    observed = _entry_read(ctx, records)
+    recovery = records["recovery"]
+    require(recovery["blocked"] == recovery["service"] == [] and
             recovery["boot_a_restore"] is True, "unverified maintenance entry")
     if initial["active"] == "a":
-        require(records["legacy-reboot"] == dict(boot_id=initial["boot_id"], control=initial["control"])
-                and "exchange-start" in records and records["exchange"] == records["entry-exchange-complete"]
+        raw = upgrade.read(ctx.run / "entry-exchange/before", 1 << 20)
+        _legacy_return(initial, observed, records["exchange"], raw)
+        require(records["exchange-start"] == dict(boot_id=records["exchange"]["boot_id"],
+                                                    control=abentry._control(raw))
+                and records["exchange"] == records["entry-exchange-complete"]
                 and records["exchange"]["active"] == "a" and
                 records["exchange"]["control"] == "0e0001000f000100", "missing legacy exchange")
     else:
@@ -259,10 +297,7 @@ def _logs(ctx, boot, legacy=False):
     _check_logs(lines, boot, baseline)
 
 
-def _status(ctx, pending=None):
-    if not os.path.lexists(ctx.journal):
-        require(pending is None, "missing field journal")
-        return dict(state="no-field-operation", release=ctx.pin)
+def _records(ctx):
     records = {}
     for path in sorted(mtdpolicy.private_dir(ctx.journal).iterdir()):
         row = _read(path)
@@ -271,6 +306,14 @@ def _status(ctx, pending=None):
                 type(row["time"]) is int and type(row["evidence"]) is dict,
                 "wrong field receipt")
         records[row["stage"]] = row["evidence"]
+    return records
+
+
+def _status(ctx, pending=None):
+    if not os.path.lexists(ctx.journal):
+        require(pending is None, "missing field journal")
+        return dict(state="no-field-operation", release=ctx.pin)
+    records = _records(ctx)
     if pending is not None:
         require("accepted" not in records, "duplicate acceptance")
         records["accepted"] = pending
@@ -596,7 +639,7 @@ def _install(ctx, source):
 
 
 def _migrate(ctx):
-    from . import abentry, abservice, abtransport
+    from . import abentry, abtransport
 
     require(not os.path.lexists(ctx.journal), "existing operation, use status only")
     initial = _preflight(ctx)
@@ -611,31 +654,48 @@ def _migrate(ctx):
     require(control["port"] == ctx.port and control["operation"] == "read-pmt-misc" and
             control["da_reboot_ack"] is True, "independent maintenance not proven")
     ctx.event("independent", **control)
-    if "active" in initial:
-        require(initial["control"] == control["control"] and
-                initial["misc_sha256"] == control["misc_sha256"],
-                "control changed on entry to independent maintenance")
-    recovery = abservice.inspect(ctx, control)
+    return _after_read(ctx)
+
+
+def _after_read(ctx, boot_id=None):
+    from . import abentry, abservice, abtransport
+
+    records = _records(ctx)
+    initial, control = records["preflight"], records["independent"]
+    if initial.get("state") == "physical-entry-required":
+        raise ValueError("separate same-unit DA read and boot_a restore authorization required")
+    if boot_id is not None:
+        require(set(records) == {"start", "preflight", "legacy-reboot", "independent"}
+                and initial["active"] == "a" and re.fullmatch(abentry.ID, boot_id)
+                and boot_id != initial["boot_id"] and not any(os.path.lexists(ctx.run / name)
+                    for name in ("entry-exchange", "entry-rollback", "entry-bootstrap", "download")),
+                "not a completed read-only stop")
+        trial.check_host()
+        abtransport.verify_tools(ctx)
+    observed = _entry_read(ctx, records)
+    recovery = abservice.inspect(ctx, control, previous=initial["control"])
     ctx.event("recovery", **recovery)
     require(not recovery["blocked"] and not recovery["service"] and recovery["boot_a_restore"],
             "missing independent restore evidence or offline service required")
-    if initial.get("state") == "physical-entry-required":
-        raise ValueError("separate same-unit DA read and boot_a restore authorization required")
     if initial["active"] == "a":
-        started = time.monotonic()
         _wait(ctx, "1d6b:0104", 240)
-        # The legacy helper independently checks BOOTTIME > 300, the original
-        # signed root, host identity and fresh four-copy control under lock.
-        time.sleep(max(0.0, 311 - (time.monotonic() - started)))
-        ctx.event("exchange-start")
-        swapped = abentry.authorized_a(ctx, _iface(ctx), exchange=True)
+        if boot_id is None:
+            time.sleep(311)
+
+        def exchange_ready(current, raw):
+            _legacy_return(initial, observed, current, raw)
+            require(boot_id is None or current["boot_id"] == boot_id, "different legacy boot")
+            ctx.event("exchange-start", boot_id=current["boot_id"], control=current["control"])
+
+        swapped = abentry.authorized_a(ctx, _iface(ctx), exchange=True, before_exchange=exchange_ready)
         ctx.event("exchange", **swapped)
     _wait(ctx, "2c7c:7003", 240)
     _settle_old_b(ctx)
     return _install(ctx, abentry.inspect_b(ctx))
 
 
-def execute(action, run):
+def execute(action, run, *, after_read=None):
+    require(after_read is None or action == "migrate", "only migrate can continue a DA read")
     if action == "migrate":
         from . import identity
         require("RG500L_TRIAL_SECRET" in os.environ, "private login required")
@@ -653,7 +713,7 @@ def execute(action, run):
         if action == "service-plan":
             return _plan(ctx)
         require(action == "migrate", "unknown field operation")
-        return _migrate(ctx)
+        return _migrate(ctx) if after_read is None else _after_read(ctx, after_read)
 
 
 def main():
@@ -661,9 +721,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("preflight", "service-plan", "migrate", "status"))
     parser.add_argument("run", type=Path)
+    parser.add_argument("--after-read", metavar="RETURNED_BOOT_ID",
+                        help="continue only after a completed legacy A DA read, before any writes")
     args = parser.parse_args()
     try:
-        result = execute(args.action, args.run)
+        result = execute(args.action, args.run, after_read=args.after_read)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         # Subprocess and SSH errors can carry a full command or a private path.
         cause = str(error) if type(error) is ValueError else type(error).__name__
