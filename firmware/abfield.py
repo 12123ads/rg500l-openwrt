@@ -437,9 +437,8 @@ def _ready(ctx, slot, phase, count, previous=None, *, stress=False):
     from . import abaccept
     ready = abaccept.wait_ready(ctx, slot, phase, 240)
     current = abaccept.accept(ctx, slot, previous=previous, stress=stress)
-    require(all(current[k] == ready[k] for k in
-                ("boot_id", "active", "phase", "control", "batch", "serial", "matched_pairs",
-                 "key", "config_sha256", "identity_sha256")) and current["uptime"] >= ready["uptime"],
+    require(all(current[k] == ready[k] for k in ("boot_id", "active", "batch", "serial"))
+            and current["uptime"] >= ready["uptime"],
             "boot changed during acceptance")
     _new(ctx, current, slot, phase, count, previous)
     _logs(ctx, current["boot_id"])

@@ -135,6 +135,20 @@ class Entry(unittest.TestCase):
             with self.assertRaises(ValueError):
                 entry._program(self.fail, "", b"", b"", {}, dict.fromkeys(order), order)
 
+    def test_old_adb_payload(self):
+        ctx = SimpleNamespace(port="1-1.4")
+        with patch.object(entry, "_transport", return_value="1"), patch.object(entry.trial, "check_host"), \
+                patch.object(entry.subprocess, "check_output", return_value=b"RG_DONE") as send:
+            read = entry._reader(ctx)
+            with self.assertRaisesRegex(ValueError, "too long"):
+                read("x" * 4096)
+            send.assert_not_called()
+            order = (29, 28, 27)
+            send.return_value = b"synced-29\nsynced-28\nsynced-27\nRG_DONE"
+            entry._program(read, "0"*36, misc(), b"line", {str(i): "a"*64 for i in order},
+                           dict.fromkeys(order, "b"*64), order)
+            send.assert_called_once()
+
     def test_missing_sync_rejects_without_retry(self):
         for order in ((29, 28, 27), (29, 27)):
             commands = []

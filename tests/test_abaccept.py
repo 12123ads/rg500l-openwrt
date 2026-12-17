@@ -85,6 +85,35 @@ class Acceptance(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "invalid readiness"):
                 field.wait_ready(self.ctx, *args)
 
+    def test_wait_confirmed_on_stable_transport(self):
+        boot = "01234567-89ab-cdef-0123-456789abcdef"
+        ready = f"confirmed\n8\n{self.batch}\na\n{boot}\n231.42\n"
+        first, second = [("usb", ["adb", "-t", tid]) for tid in ("1", "2")]
+        with patch.object(field, "_connect", side_effect=[first, first, second, second, second]), \
+                patch.object(field.time, "sleep"), patch.object(field, "_run", side_effect=[
+                    ready.replace("confirmed", "pending"), ready, ready]) as run:
+            result = field.wait_ready(self.ctx, "a", "await-return", 240)
+        self.assertEqual(result, dict(active="a", batch=self.batch, serial=8, boot_id=boot, uptime=231))
+        self.assertEqual(run.call_count, 3)
+        for call in run.call_args_list:
+            self.assertNotIn("rg-ab status", call.args[0][-1])
+
+    def test_login_control_copies(self):
+        record = field._parse(self.ctx, "a", self.sample())[0]
+        release = self.ctx.run / "release"
+        release.write_text(f"8\n{self.batch}\na\n")
+        command = field._login_guard(record).replace("/rom/etc/rg500l/release", str(release))
+        shell = """
+id() { echo 0; }
+cat() { case "$1" in */boot_id) echo "$BOOT";; *) echo confirmed;; esac; }
+hexdump() { if [ "$3" = 788480 ]; then echo "$LAST"; else echo "$HEADER"; fi; }
+"""
+        header = self.sample().splitlines()[4]
+        for last in (header, header[:-1] + "1"):
+            result = subprocess.run(["sh", "-c", shell + command],
+                                    env=dict(BOOT=record["boot_id"], HEADER=header, LAST=last))
+            self.assertEqual(result.returncode == 0, last == header)
+
     def test_management_probe(self):
         # Run the shell checks with the model's UCI settings and no non-model WAN rule.
         checks = field.PROBE.split("/proc/net/tcp6\n", 1)[1].split("echo END_RULES", 1)[0]

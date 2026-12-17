@@ -140,6 +140,16 @@ pid=$(cat /tmp/rg500l/adbd.pid)
 case "$pid" in ''|0*|1|*[!0-9]*) exit 1;; esac
 tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fxq /sbin/adbd_usb
 """
+READY = r"""set -eu
+test -f /tmp/rg500l/management-ready
+cat /tmp/rg500l-resident-state /rom/etc/rg500l/release /proc/sys/kernel/random/boot_id
+cut -d ' ' -f 1 /proc/uptime
+"""
+CONTROLS = r"""
+for offset in 2048 264192 526336 788480; do
+    hexdump -v -s "$offset" -n 32 -e '32/1 "%02x" "\n"' /dev/mtd3
+done
+"""
 PROBE = r"""set -eu
 [ "$(id -u)" = 0 ]
 printf 'cellular\ngeneric\n8\n' | cmp -s - /rom/etc/rg500l/model
@@ -151,10 +161,7 @@ case "$slot" in a) root=29;; b) root=42;; *) exit 1;; esac
 [ "$(cat /sys/class/ubi/ubi0/mtd_num)" = "$root" ]
 printf 'ab-%s\000' "$slot" | cmp -s - /proc/device-tree/chosen/rg500l,action
 /rom/usr/sbin/rg-ab status
-for offset in 2048 264192 526336 788480; do
-    hexdump -v -s "$offset" -n 32 -e '32/1 "%02x" "\n"' /dev/mtd3
-done
-""" + PID + r"""
+""" + CONTROLS + PID + r"""
 echo "$pid"
 awk '$2 ~ /:15B3$/ && $4=="0A" {bad=1} END {exit bad}' /proc/net/tcp /proc/net/tcp6
 [ "$(uci get network.usb.device)" = usb0 ]
@@ -296,6 +303,23 @@ def _guard(record, status):
             " ]\n[ \"$(" + MANAGER + " status)\" = " + shlex.quote(status) + " ]\n")
 
 
+def _login_guard(record):
+    release = f"{record['serial']}\n{record['batch']}\n{record['active']}\n"
+    return f"""set -eu
+test "$(id -u)" = 0
+test "$(cat /proc/sys/kernel/random/boot_id)" = {record['boot_id']}
+test "$(cat /tmp/rg500l-resident-state)" = confirmed
+printf %s {shlex.quote(release)} | cmp -s - /rom/etc/rg500l/release
+set -- $({CONTROLS})
+test "$#" = 4
+test "${{#1}}" = 64
+case "$1" in 00414230ffffffff{record['control']}*) ;; *) exit 1;; esac
+test "$1" = "$2"
+test "$1" = "$3"
+test "$1" = "$4"
+"""
+
+
 def _transfer(ctx, adb):
     with tempfile.TemporaryDirectory(dir=ctx.run) as folder:
         sent, got = Path(folder)/"sent", Path(folder)/"got"
@@ -318,9 +342,12 @@ def _same(before, after, *, reboot):
             (before["boot_id"] != after["boot_id"]) == reboot, "boot or identity mismatch")
 
 
-def _stress(ctx, adb, record, pid, status):
+def _stress(ctx, adb, record, pid):
     marker = ctx.run / ("adbd-" + record["active"])
-    command = _guard(record, status) + PID + f'\n[ "$pid" = {pid} ]\nkill "$pid"'
+    # The full status was sampled just before this operation. Exclude
+    # concurrent writers while checking the boot and terminating this PID.
+    command = ("set -eu\nexec 9</tmp/rg500l-slot.lock\nflock -s -n 9\n"
+               + _login_guard(record) + PID + f'\n[ "$pid" = {pid} ]\nkill "$pid"')
     with marker.open("x") as out:
         out.write(record["boot_id"])
         out.flush()
@@ -381,13 +408,19 @@ def wait_ready(ctx, slot, phase, timeout):
         while time.monotonic() < deadline:
             try:
                 dev, adb = _connect(ctx)
-                current = _sample(ctx, slot, adb)[0]
-                if (current["phase"] == phase and _connect(ctx) == (dev, adb)
-                        and time.monotonic() <= deadline):
-                    return current
+                raw = _run([*adb, "shell", READY], timeout=5)
+                state, serial, batch, active, boot_id, uptime = raw.splitlines()
+                manifest = ctx.release[0]
+                if (state == "confirmed" and active == slot and serial == str(manifest["serial"])
+                        and batch == manifest["batch"] and re.fullmatch("[0-9a-f]{32}", batch)
+                        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot_id)
+                        and re.fullmatch(r"[0-9]+\.[0-9]+", uptime)
+                        and _connect(ctx) == (dev, adb) and time.monotonic() <= deadline):
+                    return dict(active=active, serial=int(serial), batch=batch, boot_id=boot_id,
+                                uptime=int(uptime.split(".")[0]))
             except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError,
                     subprocess.SubprocessError):
-                # Enumeration, procd and the radio may become ready independently.
+                # ECM, ADB and confirmation may become ready independently.
                 pass
             time.sleep(min(2, max(0, deadline - time.monotonic())))
         raise RuntimeError("confirmed management boot not observed before deadline")
@@ -399,14 +432,14 @@ def wait_ready(ctx, slot, phase, timeout):
 def accept(ctx, slot, *, previous=None, stress=False):
     _secret()
     dev, adb = _connect(ctx)
-    record, key, tls, pid, status = _sample(ctx, slot, adb)
+    record, key, tls, pid, _ = _sample(ctx, slot, adb)
     if previous is not None:
         _same(previous, record, reboot=True)
     _pin(ctx, key)
     _transfer(ctx, adb)
     if stress and not (ctx.run / ("adbd-" + slot + ".passed")).exists():
-        dev, adb = _stress(ctx, adb, record, pid, status)
-        current, new_key, new_tls, new_pid, status = _sample(ctx, slot, adb)
+        dev, adb = _stress(ctx, adb, record, pid)
+        current, new_key, new_tls, new_pid, _ = _sample(ctx, slot, adb)
         _same(record, current, reboot=False)
         require((key, tls) == (new_key, new_tls) and new_pid != pid, "adbd restart unproven")
         _transfer(ctx, adb)
@@ -414,8 +447,7 @@ def accept(ctx, slot, *, previous=None, stress=False):
             out.write(record["boot_id"])
     for host, interface in ((dr.HOST, dev), (LAN, _lan(dev))):
         for reject in (False, True):
-            _ssh(ctx, host, interface, _guard(record, status) + "test \"$(id -u)\" = 0",
-                 reject=reject, timeout=180)
+            _ssh(ctx, host, interface, _login_guard(record), reject=reject)
             _luci(host, interface, tls, reject)
     _public(ctx, dev, record)
     require(_connect(ctx) == (dev, adb), "USB transport changed")

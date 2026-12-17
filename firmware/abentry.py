@@ -252,6 +252,8 @@ def _reader(ctx):
         trial.check_host()
         require(_transport(ctx.port) == transport, "old B transport changed")
         command = "sh -ec " + shlex.quote(script) + " && printf RG_DONE"
+        # Old B advertises a 4096-byte ADB packet, including service and NUL.
+        require(len(command.encode()) + len(b"exec:\0") <= 4096, "old B ADB request too long")
         raw = subprocess.check_output(["adb", "-t", transport, "exec-out", command], timeout=185)
         if not raw.endswith(b"RG_DONE"):
             stop = re.search(rb"RG-BRIDGE stopped at line (\d+); do not retry", raw)
@@ -366,6 +368,8 @@ def _program(read, boot, isolated, line, previous, uploads, order):
             f'test "$(sha256sum {dev}ro)" = "{previous[str(i)]}  {dev}ro"',
             f'test "$(cat /sys/class/mtd/mtd{i}/ecc_failures)" = 0',
             f'test "$(cat /sys/class/mtd/mtd{i}/corrected_bits)" = 0',
+            'for m in /sys/class/ubi/ubi*/mtd_num; do id=$(cat "$m"); '
+            'case "$id" in 27|28|29) exit 1;; esac; done',
             f'flash_erase -q {dev} 0 0', f'nandwrite -q -p -k {dev} {path}', 'sync',
             f'echo synced-{i}'])
     require(read("\n".join(commands)) == b"".join(f"synced-{i}\n".encode() for i in order),
