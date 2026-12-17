@@ -169,7 +169,8 @@ def _check_chain(ctx, records):
             recovery["blocked"] == recovery["service"] == [] and
             recovery["boot_a_restore"] is True, "unverified maintenance entry")
     if initial["active"] == "a":
-        require("exchange-start" in records and records["exchange"] == records["entry-exchange-complete"]
+        require(records["legacy-reboot"] == dict(boot_id=initial["boot_id"], control=initial["control"])
+                and "exchange-start" in records and records["exchange"] == records["entry-exchange-complete"]
                 and records["exchange"]["active"] == "a" and
                 records["exchange"]["control"] == "0e0001000f000100", "missing legacy exchange")
     else:
@@ -602,7 +603,11 @@ def _migrate(ctx):
     ctx.journal.mkdir(mode=0o700)
     ctx.event("start", port=ctx.port)
     ctx.event("preflight", **initial)
-    control = abtransport.read_control(ctx, ctx.run / "independent")
+    reboot = None
+    if initial.get("active") == "a":
+        def reboot():
+            abentry.reboot_a(ctx, _iface(ctx), initial)
+    control = abtransport.read_control(ctx, ctx.run / "independent", reboot=reboot)
     require(control["port"] == ctx.port and control["operation"] == "read-pmt-misc" and
             control["da_reboot_ack"] is True, "independent maintenance not proven")
     ctx.event("independent", **control)

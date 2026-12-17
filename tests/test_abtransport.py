@@ -60,6 +60,29 @@ class Transport(unittest.TestCase):
             proc.kill.assert_called_once_with()
             proc.wait.assert_called_once_with()
 
+    def test_legacy_reboot_is_monitored_before_vendor_launch(self):
+        self.session.mkdir()
+        task = self.session / "read.xml"
+        task.write_bytes(da.XML)
+        (self.run_dir / "rg500l-spft.lock").touch(mode=0o600)
+        order = []
+        def reboot():
+            order.append("reboot")
+        def removed(args, **kw):
+            self.assertIn("--removed", args)
+            self.assertEqual(args[-1], "/sys/bus/usb/devices/1-1.4")
+            order.append("removed")
+        with patch.object(da, "prepare", return_value=task), \
+                patch.object(da, "_inputs", return_value=self.run_dir), \
+                patch.object(da, "_initial", return_value="1d6b:0104"), \
+                patch.object(da.socket, "socket") as monitor, \
+                patch.object(da.subprocess, "run", side_effect=removed), \
+                patch.object(da.subprocess, "Popen", side_effect=OSError):
+            monitor.return_value.__enter__.return_value.bind.side_effect = lambda addr: order.append("armed")
+            with self.assertRaises(OSError):
+                da.read_control(self.ctx, self.session, reboot=reboot)
+        self.assertEqual(order, ["armed", "reboot", "removed"])
+
     def test_lock(self):
         lock = self.run_dir / "rg500l-spft.lock"
         lock.touch(mode=0o600)

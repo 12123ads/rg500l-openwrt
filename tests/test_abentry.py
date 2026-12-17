@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
 from firmware import WORK, abentry as entry
@@ -26,6 +27,27 @@ class Entry(unittest.TestCase):
             for evidence in (None, {}):
                 with self.assertRaisesRegex(ValueError, "field binding"):
                     entry.stage_a(ctx, returned=evidence)
+
+    def test_legacy_reboot_is_bound_and_not_retried(self):
+        from firmware.abfield import Context
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            ctx = SimpleNamespace(run=Path(tmp), journal=Path(tmp)/"field", pin="a"*64)
+            ctx.journal.mkdir(mode=0o700)
+            ctx.event = lambda *a, **kw: Context.event(ctx, *a, **kw)
+            initial = dict(boot_id="12345678-1234-1234-1234-123456789abc", active="a",
+                           control="0f0101000e000100", misc_sha256="5"*64, writes=[])
+            with patch.object(entry, "_ssh_a", return_value=("pin", ["ssh"], {})), \
+                    patch.object(entry.subprocess, "run") as send:
+                send.return_value.returncode = 255
+                with self.assertRaisesRegex(ValueError, "do not resend"):
+                    entry.reboot_a(ctx, "usb0", initial)
+                with self.assertRaises(FileExistsError):
+                    entry.reboot_a(ctx, "usb0", initial)
+                send.assert_called_once()
+                script = send.call_args.args[0][-1]
+                self.assertIn(initial["boot_id"], script)
+                self.assertIn(initial["misc_sha256"], script)
+                self.assertEqual(script.splitlines()[-1], "exec ubus call system reboot")
 
     def test_copies_and_preservation(self):
         raw = misc()

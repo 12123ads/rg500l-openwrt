@@ -147,10 +147,11 @@ def _receipt(directory, port):
 
 
 def _command(ctx, directory, factory):
-    # Use the same unprivileged UID with access to the transient ttyACM.
+    # SPFT binds the host's uevent socket using getpid(). A private PID
+    # namespace gives every scanner port ID 2. Keep /proc empty instead.
     args = ["/usr/bin/sudo", "-n", "-u", f"#{os.getuid()}", "-g", "uucp", "--",
-            "/usr/bin/bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc",
-            "--unshare-uts", "--clearenv", "--proc", "/proc", "--tmpfs", "/tmp",
+            "/usr/bin/bwrap", "--die-with-parent", "--unshare-ipc",
+            "--unshare-uts", "--clearenv", "--dir", "/proc", "--tmpfs", "/tmp",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
             "--symlink", "usr/bin", "/bin", "--dev-bind", "/dev", "/dev",
             "--bind", directory, "/work", "--bind", directory / "logs", "/tmp/SP_FT_V6_Logs",
@@ -240,7 +241,7 @@ def _scan(proc, console, monitor, port, events, trigger):
         time.sleep(0.05)
 
 
-def read_control(ctx, directory, trigger=None):
+def read_control(ctx, directory, trigger=None, *, reboot=None):
     task = prepare(ctx, directory)
     events = []
     with _lock(ctx), socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15) as monitor:
@@ -249,10 +250,13 @@ def read_control(ctx, directory, trigger=None):
         monitor.bind((0, 1))
         monitor.setblocking(False)
         initial = _initial(ctx.port, trigger is not None)
+        if reboot is not None:
+            require(trigger is None and initial == "1d6b:0104", "wrong legacy reboot transport")
+            reboot()
         if trigger is None and initial:
-            # The normal ECM device still occupies this port. Arm netlink first
-            # so the physical disconnect is included in the same receipt.
-            print(f"Waiting for USB disconnect on {ctx.port}", file=sys.stderr, flush=True)
+            # Never let a waiting vendor process intercept the reboot command.
+            if reboot is None:
+                print(f"Waiting for USB disconnect on {ctx.port}", file=sys.stderr, flush=True)
             subprocess.run(["/usr/bin/udevadm", "wait", "--removed", "--timeout=180",
                             "/sys/bus/usb/devices/" + ctx.port], check=True, timeout=181)
         require(upgrade.read(task, len(XML)) == XML, "changed read task")
@@ -266,7 +270,7 @@ def read_control(ctx, directory, trigger=None):
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait()
-                evidence = dict(events=events, intervention=trigger is None)
+                evidence = dict(events=events, intervention=trigger is None and reboot is None)
                 with (directory / "usb-events.json").open("x") as stream:
                     json.dump(evidence, stream)
         result = _receipt(directory, ctx.port)

@@ -93,8 +93,7 @@ def _record(ctx, folder, result):
     return result
 
 
-def authorized_a(ctx, iface, *, exchange=False):
-    _inputs(ctx)
+def _ssh_a(ctx, iface):
     trust = downloadreturn.trust(ctx.old_hosts)
     cmd = soak.ssh_command(downloadreturn.HOST, ctx.old_hosts, iface, model=True)[:-1]
     require(downloadreturn.usb_port(iface) == ctx.port, "wrong old USB route")
@@ -104,6 +103,31 @@ def authorized_a(ctx, iface, *, exchange=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("RG_")}
     env["SSH_ASKPASS_REQUIRE"] = "force"
     cmd[1:1] = ["-oHostKeyAlgorithms=ssh-ed25519"]
+    return trust, cmd, env
+
+
+def reboot_a(ctx, iface, initial):
+    """One normal reboot with the host USB monitor armed, before the DA starts."""
+    boot, digest = initial["boot_id"], initial["misc_sha256"]
+    require(initial["active"] == "a" and not initial["writes"] and re.fullmatch(ID, boot)
+            and re.fullmatch(SHA, digest) and re.fullmatch("0f0[012]01000e000100", initial["control"]),
+            "not a verified old A")
+    _, cmd, env = _ssh_a(ctx, iface)
+    script = f"""set -eu
+test "$({trial.BOOT_ID})" = {boot}
+test "$(cat /tmp/rg500l-resident-state)" = confirmed
+test "$(cat /sys/class/ubi/ubi0/mtd_num)" = 29
+test "$(sha256sum /dev/mtd3ro)" = "{digest}  /dev/mtd3ro"
+exec ubus call system reboot"""
+    ctx.event("legacy-reboot", boot_id=boot, control=initial["control"])
+    result = subprocess.run([*cmd, script], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=20)
+    require(result.returncode == 0, "legacy reboot unacknowledged, do not resend")
+
+
+def authorized_a(ctx, iface, *, exchange=False):
+    _inputs(ctx)
+    trust, cmd, env = _ssh_a(ctx, iface)
     cmd[cmd.index("-nT")] = "-T"
     with tempfile.TemporaryDirectory(dir=ctx.run, prefix="old-ssh-") as tmp:
         socket = os.path.relpath(Path(tmp) / "s")
