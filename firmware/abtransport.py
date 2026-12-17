@@ -162,7 +162,9 @@ def _command(ctx, directory, factory):
                            LANG="C.UTF-8", LD_LIBRARY_PATH="/app",
                            LD_PRELOAD="/acm_compat.so").items():
         args.extend(["--setenv", key, value])
-    return args + ["/usr/bin/stdbuf", "-oL", "-eL", "/app/SPFlashToolV6", "-i", "/work/read.xml"]
+    # Linux USB topology belongs in -p. The XML field only accepts COM-style names.
+    return args + ["/usr/bin/stdbuf", "-oL", "-eL", "/app/SPFlashToolV6",
+                   "-p", ctx.port, "-i", "/work/read.xml"]
 
 
 def _initial(port, triggered):
@@ -215,8 +217,10 @@ def _scan(proc, console, monitor, port, events, trigger):
         if not ready:
             console.seek(0)
             log = console.read(8 << 20)
-            if b"scan device START" in log:
-                require(log.count(b"scan device START") == 1 and b"scan device succeed" not in log
+            if b"com port clue:" in log and log.endswith(b"\n"):
+                clue = f"com port clue: COM://{port}.".encode()
+                require(log.count(b"scan device START") == 1 and clue in log.splitlines()
+                        and b"scan device succeed" not in log and b"failed" not in log
                         and not events and proc.poll() is None, "unexpected scanner state")
                 ready = True
                 if trigger is not None:

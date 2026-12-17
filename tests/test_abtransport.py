@@ -104,8 +104,21 @@ class Transport(unittest.TestCase):
         proc.poll.return_value = None
         trigger = Mock(side_effect=RuntimeError("stop"))
         with self.assertRaisesRegex(RuntimeError, "stop"):
-            da._scan(proc, io.BytesIO(b"scan device START\n"), monitor, self.ctx.port, [], trigger)
+            da._scan(proc, io.BytesIO(b"scan device START.\ncom port clue: COM://1-1.4.\n"),
+                     monitor, self.ctx.port, [], trigger)
         trigger.assert_called_once_with()
+
+    def test_no_trigger_on_wrong_scan_port(self):
+        monitor = Mock()
+        monitor.recvmsg.side_effect = BlockingIOError
+        proc = Mock()
+        proc.poll.return_value = None
+        trigger = Mock()
+        for port in (b"", b"1-1.3"):
+            log = b"scan device START.\ncom port clue: COM://" + port + b".\n"
+            with self.assertRaisesRegex(ValueError, "unexpected scanner state"):
+                da._scan(proc, io.BytesIO(log), monitor, self.ctx.port, [], trigger)
+        trigger.assert_not_called()
 
     def test_old_b_independent_only(self):
         dev = self.run_dir / self.ctx.port
