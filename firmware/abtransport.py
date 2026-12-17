@@ -214,9 +214,11 @@ def _scan(proc, console, monitor, port, events, trigger):
             pass
         else:
             require(sender[0] == 0 and not flags, "invalid USB event")
-            stamp, = [struct.unpack("ll", value)[0] for level, kind, value in ancillary
-                      if level == socket.SOL_SOCKET and kind == 35]
-            _event(data, port, events, stamp)
+            # Some kernel uevents arrive without SCM_TIMESTAMPNS. Use the
+            # host's receive time for those, never a time from the device.
+            stamp = next((struct.unpack("ll", value)[0] for level, kind, value in ancillary
+                          if level == socket.SOL_SOCKET and kind == 35), None)
+            _event(data, port, events, int(time.time()) if stamp is None else stamp)
             continue
         if not ready:
             console.seek(0)

@@ -110,12 +110,17 @@ class Transport(unittest.TestCase):
 
     def test_physical_disconnect_before_scan(self):
         monitor = Mock()
-        monitor.recvmsg.side_effect = BlockingIOError
+        packet = (b"DEVTYPE=usb_device\0ACTION=remove\0DEVPATH=/devices/1-1.4\0"
+                  b"PRODUCT=1d6b/104/618\0")
+        monitor.recvmsg.side_effect = [(packet, [], 0, (0, 1)), BlockingIOError()]
         proc = Mock()
         proc.poll.side_effect = [None, 0]
         log = io.BytesIO(b"scan device START.\ncom port clue: COM://1-1.4.\n")
-        events = [dict(action="remove", usb="1d6b:0104", port=self.ctx.port)]
-        da._scan(proc, log, monitor, self.ctx.port, events, None)
+        events = []
+        with patch.object(da.time, "time", return_value=123.4):
+            da._scan(proc, log, monitor, self.ctx.port, events, None)
+        self.assertEqual(events, [dict(time=123, action="remove", usb="1d6b:0104", port=self.ctx.port)])
+        monitor.recvmsg.side_effect = BlockingIOError
         proc.poll.side_effect = [None]
         trigger = Mock()
         with self.assertRaises(ValueError):
