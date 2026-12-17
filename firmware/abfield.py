@@ -195,7 +195,7 @@ def _legacy_return(initial, observed, returned, raw):
             "unexpected A return after DA")
 
 
-def _check_chain(ctx, records):
+def _exchange_chain(ctx, records):
     from . import abentry
 
     initial = records["preflight"]
@@ -214,6 +214,12 @@ def _check_chain(ctx, records):
     else:
         require(not any(k in records for k in ("exchange-start", "exchange", "entry-exchange-complete")),
                 "unexpected legacy exchange")
+
+
+def _check_chain(ctx, records):
+    from . import abentry
+
+    _exchange_chain(ctx, records)
     source = records["rollback-start"]
     returned = records["rollback-verified"]
     require(source["active"] == returned["active"] == "b" and
@@ -248,7 +254,7 @@ summary() {
     text=$("$@")
     test -n "$text"
     sum=$(printf '%s\n' "$text" | sha256sum)
-    if printf '%s\n' "$text" | grep -Ei 'Kernel panic|Oops:|BUG: unable|NETDEV WATCHDOG:|UBIFS error|UBI error|uncorrectable ECC|I/O error' >/dev/null; then
+    if printf '%s\n' "$text" | grep -Ei 'Kernel panic|(^|[^[:alnum:]_])Oops:|BUG: unable|NETDEV WATCHDOG:|UBIFS error|UBI error|uncorrectable ECC|I/O error' >/dev/null; then
         error=1
     else
         test "$?" = 1
@@ -609,11 +615,14 @@ def _settle_old_b(ctx):
         time.sleep(301 - up)
 
 
-def _install(ctx, source):
+def _install(ctx, source, *, prepared=None):
     from . import abentry
     require(source["active"] == "b", "missing verified B")
-    ctx.event("rollback-start", **source)
-    _logs(ctx, source["boot_id"], legacy=True)
+    if prepared is None:
+        ctx.event("rollback-start", **source)
+        _logs(ctx, source["boot_id"], legacy=True)
+    else:
+        require(source == prepared, "legacy B or inactive A changed before installation")
     trial_boot = abentry.stage_a(ctx)
     _dispatch(ctx, "rollback", source, trial_boot)
     ctx.event("rollback-dispatched", **trial_boot)
@@ -665,13 +674,32 @@ def _after_read(ctx, boot_id=None):
     if initial.get("state") == "physical-entry-required":
         raise ValueError("separate same-unit DA read and boot_a restore authorization required")
     if boot_id is not None:
-        require(set(records) == {"start", "preflight", "legacy-reboot", "independent"}
-                and initial["active"] == "a" and re.fullmatch(abentry.ID, boot_id)
+        read_stages = {"start", "preflight", "legacy-reboot", "independent"}
+        require(initial["active"] == "a" and re.fullmatch(abentry.ID, boot_id)
                 and boot_id != initial["boot_id"] and not any(os.path.lexists(ctx.run / name)
-                    for name in ("entry-exchange", "entry-rollback", "entry-bootstrap", "download")),
-                "not a completed read-only stop")
+                    for name in ("entry-rollback", "entry-bootstrap", "download")),
+                "not a pre-installation stop")
         trial.check_host()
         abtransport.verify_tools(ctx)
+        if "exchange" in records:
+            stages = read_stages | {"recovery", "exchange-start", "entry-exchange-complete", "exchange"}
+            prepared = records.get("rollback-start")
+            if prepared is not None:
+                stages.update(("rollback-start", "logs-" + boot_id))
+                baseline = records["logs-" + boot_id]["sample"]
+                _check_logs(baseline, boot_id, baseline)
+            require(set(records) == stages and _usb(ctx) == "2c7c:7003",
+                    "not the first legacy B boot")
+            _exchange_chain(ctx, records)
+            source = abentry.inspect_b(ctx)
+            exchange = records["exchange"]
+            raw = upgrade.read(ctx.run / "entry-exchange/before", 1 << 20)
+            require(boot_id == source["boot_id"] != exchange["boot_id"] and
+                    source["misc_sha256"] == abentry.sha(abentry._changed(raw, source["control"])),
+                    "legacy B does not match completed exchange")
+            return _install(ctx, source, prepared=prepared)
+        require(set(records) == read_stages and not os.path.lexists(ctx.run / "entry-exchange"),
+                "not a completed read-only stop")
     observed = _entry_read(ctx, records)
     recovery = abservice.inspect(ctx, control, previous=initial["control"])
     ctx.event("recovery", **recovery)
@@ -722,7 +750,7 @@ def main():
     parser.add_argument("action", choices=("preflight", "service-plan", "migrate", "status"))
     parser.add_argument("run", type=Path)
     parser.add_argument("--after-read", metavar="RETURNED_BOOT_ID",
-                        help="continue only after a completed legacy A DA read, before any writes")
+                        help="continue from an observed legacy A or B boot before firmware installation")
     args = parser.parse_args()
     try:
         result = execute(args.action, args.run, after_read=args.after_read)

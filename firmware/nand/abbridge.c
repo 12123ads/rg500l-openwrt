@@ -340,11 +340,25 @@ static void command_line(int b)
 {
     char line[4096];
     int slots=0,owners=0,fd=open("/proc/cmdline",O_RDONLY|SAFE);
+#ifndef AB_BRIDGE_INIT
+    int preinit=0;
+#endif
+#line 343
     CHECK(fd>=0);
     ssize_t n=read(fd,line,sizeof(line));
     CHECK(n>0 && n<(ssize_t)sizeof(line) && line[n-1]=='\n' && !memchr(line,0,n) && !close(fd));
     line[n-1]=0;
     for (char *p=strtok(line," \t");p;p=strtok(NULL," \t")) {
+#ifndef AB_BRIDGE_INIT
+        /* Only the original B uses this OpenWrt entry point. Preserve the
+         * signed standalone bridge's original checks and line numbers. */
+        if (b && !strcmp(p,"init=/etc/preinit")) {
+            CHECK(!preinit);
+            preinit=1;
+            continue;
+        }
+#endif
+#line 348
         CHECK(strncmp(p,"init=",5) && strncmp(p,"rdinit=",7) && strncmp(p,"rgtest",6)
               && strncmp(p,"mtdparts=",9));
         if (!strncmp(p,"bootslot=",9)) {

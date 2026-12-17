@@ -152,7 +152,7 @@ class Field(unittest.TestCase):
 
         stored = self.run_dir / "dmesg-ramoops-0"
         stored.write_text("Kernel panic old\n")
-        prior = sample()
+        prior = sample("ramoops: registered")
         self.assertNotIn("private-radio-data", str(prior))
         field._check_logs(prior, boot, prior)
         stored.write_text("Kernel panic new\n")

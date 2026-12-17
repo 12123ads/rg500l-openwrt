@@ -253,7 +253,11 @@ def _reader(ctx):
         require(_transport(ctx.port) == transport, "old B transport changed")
         command = "sh -ec " + shlex.quote(script) + " && printf RG_DONE"
         raw = subprocess.check_output(["adb", "-t", transport, "exec-out", command], timeout=185)
-        require(raw.endswith(b"RG_DONE"), "old B command failed")
+        if not raw.endswith(b"RG_DONE"):
+            stop = re.search(rb"RG-BRIDGE stopped at line (\d+); do not retry", raw)
+            if stop:
+                raise ValueError("old B bridge stopped at line " + stop[1].decode())
+            raise ValueError("old B command failed")
         return raw[:-7]
     return read
 
