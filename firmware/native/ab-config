@@ -1,0 +1,167 @@
+#!/rom/bin/sh
+set -eu
+umask 077
+export PATH=/rom/bin:/rom/sbin:/rom/usr/bin:/rom/usr/sbin
+data=/rom/lib/rg500l/ab-config-data
+case "${1-}" in
+    export|check) exec "$data" "$@" ;;
+    restore) [ "$#" = 1 ] ;;
+    *) exit 1 ;;
+esac
+
+base=/overlay/rg-ab
+seed=$base/config
+marker=$base/applied
+absent() {
+    [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+regular() {
+    [ ! -L "$1" ] && [ -f "$1" ] || return 1
+    # Target BusyBox omits stat. Check link count and optional private mode.
+    ls -ldn "$1" | awk -v private="${2-}" '
+        NR == 1 && $2 == 1 && $3 == 0 && (!private || $1 == "-rw-------") {ok=1}
+        END {exit !(ok && NR == 1)}
+    '
+}
+directory() {
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    ls -ldn "$1" | awk -v mode="${2-}" '
+        NR == 1 && $3 == 0 && (!mode || $1 == mode) {ok=1}
+        END {exit !(ok && NR == 1)}
+    '
+}
+directory /overlay
+directory /overlay/upper drwxr-xr-x
+directory "$base" drwx------
+regular "$base/transaction.json" private
+directory /etc
+# Preserve the final LF and reject additional output, even blank lines.
+reply=$(/rom/usr/sbin/rg-ab check-seed && printf .)
+read -r mode batch digest <<EOF
+$reply
+EOF
+[ "$reply" = "$mode $batch $digest
+." ]
+case "$batch$digest" in *[!0-9a-f]*) exit 1 ;; esac
+[ "${#batch}" = 32 ]
+[ "${#digest}" = 64 ]
+case "$mode" in installed|keep|reset) ;; *) exit 1 ;; esac
+
+verify_seed() {
+    directory "$seed" drwx------
+    regular "$seed/SHA256SUMS" private
+    got=$("$data" check "$seed")
+    [ "$got" = "$digest" ]
+    sum=$(sha256sum "$seed/SHA256SUMS")
+    [ "${sum%% *}" = "$digest" ]
+}
+case "$mode" in
+    keep) verify_seed ;;
+    reset)
+        absent "$seed"
+        sum=$(printf 'reset\n' | sha256sum)
+        [ "${sum%% *}" = "$digest" ] ;;
+esac
+if ! absent "$marker"; then
+    regular "$marker" private
+    printf '%s %s\n' "$batch" "$digest" | cmp -s - "$marker"
+    exit 0
+fi
+[ "$mode" != installed ]
+
+# The only temporary name per directory belongs to this restore. A power
+# cut can leave it incomplete. Never open a pre-existing file for writing.
+stage() {
+    tmp=${1%/*}/.rg-ab-new
+    if ! absent "$tmp"; then
+        regular "$tmp"
+        rm "$tmp"
+    fi
+    (set -C; cat >"$tmp")
+    chmod 600 "$tmp"
+}
+shadow() {
+    awk -F: '
+        NR == FNR {
+            if (FNR != 1 || NF != 1 || !$0) exit 1
+            hash=$0
+            next
+        }
+        $1 == "root" {
+            if (++roots != 1 || NF != 9) exit 1
+            $2=hash
+        }
+        {print}
+        END {if (!hash || roots != 1) exit 1}
+    ' OFS=: "$seed/etc/shadow.root" /rom/etc/shadow
+}
+files() {
+    while read -r hash path; do
+        case "$path" in
+            etc/config/system|etc/config/network|etc/config/dhcp|etc/config/firewall|\
+            etc/config/dropbear|etc/config/luci|etc/config/wireless|etc/config/rg_ports|\
+            etc/rg500l/macs|etc/rg500l-mobile.json|etc/rgstats|etc/uhttpd.crt|etc/uhttpd.key|\
+            etc/dropbear/authorized_keys|etc/dropbear/dropbear_ed25519_host_key|\
+            etc/dropbear/dropbear_rsa_host_key|etc/dropbear/dropbear_ecdsa_host_key)
+                dest=/$path ;;
+            etc/shadow.root) dest=/etc/shadow ;;
+            *) exit 1 ;;
+        esac
+        directory "${dest%/*}"
+        regular "$seed/$path" private
+        if ! absent "$dest"; then regular "$dest"; fi
+        if [ "$1" = apply ]; then
+            if [ "$dest" = /etc/shadow ]; then
+                stage "$dest" </dev/null
+                shadow >"$tmp"
+            else
+                stage "$dest" <"$seed/$path"
+                sum=$(sha256sum "$tmp")
+                [ "${sum%% *}" = "$hash" ]
+            fi
+            mv -f "$tmp" "$dest"
+        fi
+        regular "$dest" private
+        if [ "$dest" = /etc/shadow ]; then
+            expected=$(shadow)
+            printf '%s\n' "$expected" | cmp -s - "$dest"
+        else
+            cmp -s "$seed/$path" "$dest"
+        fi
+    done <"$seed/SHA256SUMS"
+}
+
+chmod 755 /etc
+for dir in /etc/config /etc/dropbear /etc/rg500l; do
+    if absent "$dir"; then mkdir "$dir"; fi
+    directory "$dir"
+    case "$dir" in
+        /etc/dropbear) chmod 700 "$dir" ;;
+        *) chmod 755 "$dir" ;;
+    esac
+done
+case "$mode" in
+    reset)
+        regular /etc/shadow
+        cmp -s /rom/etc/shadow /etc/shadow
+        for path in /etc/rg500l/macs /etc/dropbear/authorized_keys /etc/dropbear/*_host_key /etc/uhttpd.crt /etc/uhttpd.key; do
+            absent "$path"
+        done ;;
+    keep)
+        files apply
+        verify_seed
+        files verify ;;
+esac
+
+for path in /etc/rg500l-restore /etc/rg500l-restore.failed /etc/rg500l-restore.running /tmp/sysupgrade.tgz /sysupgrade.tgz; do
+    if ! absent "$path"; then
+        regular "$path"
+        rm "$path"
+    fi
+done
+sync
+stage "$marker" <<EOF
+$batch $digest
+EOF
+mv -f "$tmp" "$marker"
+sync
