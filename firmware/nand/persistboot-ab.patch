@@ -1,0 +1,291 @@
+--- a/model.c
++++ b/model.c
+@@ -47,14 +47,13 @@
+ enum {
+     LEB = 253952,
+     ROOT_START = 2,
+-    ROOT_LEBS = 24,
+-    INITIAL_DATA_LEBS = 5,
+-    DATA_LEBS = 916,
++    ROOT_LEBS = ROOT_BYTES / LEB,
++    DATA_LEBS = 940 - ROOT_LEBS,
+     BAD_RESERVE = 80,
+     TOTAL_PEBS = 1024,
+     PARTITIONS = 50,
+-    SLOT_MTD = 29,
+-    SLOT_OFFSET = 0x13600000,
++    SLOT_MTD = RG_SLOT_B ? 42 : 29,
++    SLOT_OFFSET = RG_SLOT_B ? 0x2bc00000 : 0x13600000,
+     SLOT_SIZE = 0x10000000,
+     LAYOUT_VOLUME = 0x7fffefff,
+     TABLE_RECORDS = 128,
+@@ -71,13 +70,11 @@
+ #ifdef SIMULATED
+ #error "resident boot requires the physical board"
+ #endif
+-_Static_assert(!(RESIDENT_WRITABLE_MASK >> PARTITIONS) &&
+-               (RESIDENT_WRITABLE_MASK & (1ULL << 3)) &&
+-               (RESIDENT_WRITABLE_MASK & (1ULL << SLOT_MTD)),
+-               "expected AB256 mask with writable misc and rootfs_a");
++_Static_assert(RESIDENT_WRITABLE_MASK == RG_EXPECTED_MASK, "wrong release permissions");
+ #endif
+ 
+-_Static_assert(ROOT_BYTES == ROOT_LEBS * LEB, "ROOT_BYTES must be 24 LEBs");
++_Static_assert(ROOT_BYTES == ROOT_LEBS * LEB && ROOT_LEBS >= 24 && ROOT_LEBS <= 32,
++               "invalid release volume");
+ _Static_assert(sizeof(ROOT_DIGEST) - 1 == 64, "ROOT_DIGEST must be 64 hex characters");
+ _Static_assert(ROOT_LEBS + DATA_LEBS + BAD_RESERVE + 4 == TOTAL_PEBS,
+                "A-slot UBI layout");
+@@ -169,7 +166,7 @@
+ #endif
+ 
+ #if !defined(SIMULATED) || defined(PERSIST_HOST_POLICY)
+-/* The board keeps LK's unique bootslot=a and forbids any second UBI owner. */
++/* LK must select the signed slot with no second UBI owner. */
+ POLICY int overlay_cmdline_physical(const char *cmd)
+ {
+     unsigned slots = 0;
+@@ -187,7 +184,7 @@
+             end++;
+         length = (size_t)(end - token);
+         if (token_has(token, length, "bootslot=")) {
+-            if (!token_is(token, length, "bootslot=a"))
++            if (!token_is(token, length, "bootslot=" RG_SLOT))
+                 return 0;
+             slots++;
+         } else if (token_has(token, length, "ubi.") ||
+@@ -227,7 +224,7 @@
+ /* Only the authenticated cellular model root used by this resident build. */
+ POLICY int overlay_trial_marker(const char *text, size_t length)
+ {
+-    return length == 19 && !memcmp(text, "cellular\ngeneric\n6\n", 19);
++    return length == 19 && !memcmp(text, "cellular\ngeneric\n8\n", 19);
+ }
+ 
+ POLICY int overlay_vid_ok(const unsigned char vid[64])
+@@ -281,7 +278,7 @@
+     return 1;
+ }
+ 
+-/* Current table copy: 24 root LEBs, 916 data LEBs, no autoresize or update
++/* Current table copy: signed root and data sizes, no autoresize or update
+  * marker. A freshly installed or half-resized table is uninitialized. */
+ POLICY int overlay_table_state(const unsigned char *leb)
+ {
+@@ -306,27 +303,7 @@
+     return TABLE_OK;
+ }
+ 
+-/* The installed image still carries its original 5-LEB autoresize record.
+- * Such a table is accepted only as the retired original at its own PEB. */
+-POLICY int overlay_table_initial(const unsigned char *leb)
+-{
+-    unsigned root = 0, data = 0;
+ 
+-    if (!record_named(leb, "rootfs", &root) ||
+-        !record_named(leb + TABLE_RECORD, "rootfs_data", &data))
+-        return 0;
+-    if (leb[13] != 0 || leb[144] != 0)
+-        return 0;
+-    for (unsigned i = 2; i < TABLE_RECORDS; i++)
+-        if (!record_empty(leb + i * TABLE_RECORD))
+-            return 0;
+-    if (root != ROOT_LEBS || data != INITIAL_DATA_LEBS)
+-        return 0;
+-    if (leb[TABLE_RECORD + 13] != 0)
+-        return 0;
+-    return leb[TABLE_RECORD + 144] == 1;
+-}
+-
+ static int table_padding_ok(const unsigned char *leb)
+ {
+     int zero = 1, erased = 1;
+@@ -353,27 +330,18 @@
+ {
+     uint64_t sequence;
+     unsigned lnum, data_size;
+-    int copied, current;
++    int current;
++    (void)peb;
+ 
+     if (!overlay_vid_layout(vid, &sequence))
+         return TABLE_OK;
+     lnum = be32(vid + 12);
+     data_size = be32(vid + 20);
+-    copied = vid[6] != 0;
+-    if (lnum > 1 || !table_padding_ok(leb))
++    if (lnum > 1 || vid[6] != 1 || !table_padding_ok(leb) ||
++        !sequence || data_size != TABLE_IO ||
++        (overlay_crc32(leb, TABLE_IO) ^ 0xffffffffu) != be32(vid + 32))
+         return TABLE_BAD;
+-    if (copied) {
+-        if (!sequence || data_size != TABLE_IO ||
+-            (overlay_crc32(leb, TABLE_IO) ^ 0xffffffffu) != be32(vid + 32))
+-            return TABLE_BAD;
+-        current = overlay_table_state(leb);
+-    } else {
+-        /* Only the untouched installer copy: PEB 0/1, sequence 0, no data
+-         * CRC, still the 5-LEB autoresize layout. */
+-        if (sequence || data_size || peb != lnum || !overlay_table_initial(leb))
+-            return TABLE_BAD;
+-        current = TABLE_UNINITIALIZED;
+-    }
++    current = overlay_table_state(leb);
+     if (!found[lnum]) {
+         newest[lnum] = sequence;
+         state[lnum] = current;
+@@ -700,6 +668,8 @@
+                                 &conflict) == TABLE_BAD)
+             return TABLE_BAD;
+     }
++    if (!newest[0] || !newest[1] || newest[0] == newest[1])
++        return TABLE_BAD;
+     return overlay_layout_verdict(best, found, state, conflict);
+ }
+ 
+@@ -750,16 +720,17 @@
+     expect_number("/sys/class/ubi/ubi0/total_eraseblocks", TOTAL_PEBS);
+ 
+     vol_expect(0, "name", "rootfs");
+-    vol_expect(0, "reserved_ebs", "24");
++    expect_number("/sys/class/ubi/ubi0_0/reserved_ebs", ROOT_LEBS);
+     vol_expect(0, "type", "dynamic");
+     vol_expect(0, "alignment", "1");
+     vol_expect(0, "usable_eb_size", "253952");
+     vol_expect(0, "corrupted", "0");
+     vol_expect(0, "upd_marker", "0");
+-    vol_expect(0, "data_bytes", "6094848");
++    expect_number("/sys/class/ubi/ubi0_0/data_bytes", ROOT_BYTES);
+ 
+     vol_expect(1, "name", "rootfs_data");
+-    vol_expect(1, "reserved_ebs", "916");
++    expect_number("/sys/class/ubi/ubi0_1/reserved_ebs", DATA_LEBS);
++    expect_number("/sys/class/ubi/ubi0_1/data_bytes", DATA_LEBS * LEB);
+     vol_expect(1, "type", "dynamic");
+     vol_expect(1, "alignment", "1");
+     vol_expect(1, "usable_eb_size", "253952");
+@@ -881,6 +852,11 @@
+     }
+     CHECK(overlay_trial_marker(buffer, used));
+     CHECK(!close(fd));
++    char release[sizeof(RG_RELEASE)];
++    fd = open("/new/etc/rg500l/release", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    CHECK(fd >= 0 && read(fd, release, sizeof(release)) == sizeof(release) - 1);
++    CHECK(!memcmp(release, RG_RELEASE, sizeof(release) - 1));
++    CHECK(!close(fd));
+ }
+ 
+ static void mount_root_volume(void)
+@@ -1132,9 +1108,13 @@
+ {
+     char name[64];
+ 
++    static const struct { const char *name; unsigned offset, size; } parts[] = RG_PARTS;
++    _Static_assert(sizeof(parts) / sizeof(parts[0]) == PARTITIONS, "expected AB256");
+     for (int i = 0; i < PARTITIONS; i++) {
+         mtd_attr(i, "name", name, sizeof(name));
+-        CHECK(name[0]);
++        CHECK(!strcmp(name, parts[i].name));
++        CHECK(mtd_number(i, "offset") == parts[i].offset);
++        CHECK(mtd_number(i, "size") == parts[i].size);
+ #ifdef RESIDENT
+         CHECK(!!(mtd_number(i, "flags") & MTD_WRITEABLE) ==
+               !!(RESIDENT_WRITABLE_MASK & (1ULL << i)));
+@@ -1145,7 +1125,7 @@
+     CHECK(access("/sys/class/mtd/mtd50", F_OK) < 0 && errno == ENOENT);
+ 
+     mtd_attr(SLOT_MTD, "name", name, sizeof(name));
+-    CHECK(!strcmp(name, "rootfs_a"));
++    CHECK(!strcmp(name, "rootfs_" RG_SLOT));
+     CHECK(mtd_number(SLOT_MTD, "offset") == SLOT_OFFSET);
+     CHECK(mtd_number(SLOT_MTD, "size") == SLOT_SIZE);
+     CHECK(mtd_number(SLOT_MTD, "erasesize") == PEB);
+@@ -1157,25 +1137,44 @@
+     CHECK(!mtd_number(SLOT_MTD, "ecc_failures"));
+     CHECK(!mtd_number(SLOT_MTD, "corrected_bits"));
+ 
+-    mtd_attr(28, "name", name, sizeof(name));
+-    CHECK(!strcmp(name, "rootfs_sig_a"));
+-    CHECK(mtd_number(28, "offset") == 0x13500000);
+-    CHECK(mtd_number(28, "size") == 0x100000);
+-    mtd_attr(30, "name", name, sizeof(name));
+-    CHECK(!strcmp(name, "md1img_b"));
+-    CHECK(mtd_number(30, "offset") == 0x23600000);
+-    CHECK(mtd_number(30, "size") == 0x5000000);
+-    CHECK(mtd_number(28, "offset") + mtd_number(28, "size") == SLOT_OFFSET);
+-    CHECK((unsigned long)SLOT_OFFSET + SLOT_SIZE == mtd_number(30, "offset"));
++    CHECK(mtd_number(SLOT_MTD - 1, "offset") + 0x100000 == SLOT_OFFSET);
++    CHECK(mtd_number(SLOT_MTD + 1, "offset") == (unsigned long)SLOT_OFFSET + SLOT_SIZE);
+ }
+ 
+ static void check_ecc(void)
+ {
+-    expect_number("/sys/class/mtd/mtd29/ecc_failures", 0);
+-    expect_number("/sys/class/mtd/mtd29/corrected_bits", 0);
+-    expect_number("/sys/class/mtd/mtd29/bad_blocks", 0);
++    const int ids[] = {3, SLOT_MTD};
++    for (unsigned j = 0; j < 2; j++) {
++        int i = ids[j];
++        CHECK(!mtd_number(i, "ecc_failures") && !mtd_number(i, "corrected_bits"));
++        CHECK(!mtd_number(i, "bad_blocks"));
++    }
+ }
+ 
++static void check_control(void)
++{
++    static const unsigned char header[] = {0,65,66,48,255,255,255,255};
++    unsigned char copies[4][32];
++    int fd = open("/dev/mtd3ro", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++
++    CHECK(fd >= 0);
++    for (unsigned i = 0; i < 4; i++) {
++        CHECK(pread(fd, copies[i], 32, i * PEB + 2048) == 32);
++        CHECK(!memcmp(copies[i], header, 8) && !memcmp(copies[0], copies[i], 32));
++    }
++    CHECK(!close(fd));
++    const unsigned char *self = copies[0] + (RG_SLOT_B ? 12 : 8);
++    const unsigned char *peer = copies[0] + (RG_SLOT_B ? 8 : 12);
++    CHECK(self[0] == 15 && peer[0] == 14 && !self[3] && !peer[3]);
++    CHECK(self[1] <= 6 && peer[1] <= 6);
++    if (self[2] == 0)
++        CHECK(self[1] >= 5 && !peer[1] && peer[2] == 1);
++    else
++        CHECK(!RG_ROLLBACK && self[2] == 1 &&
++              (peer[2] == 1 || (!peer[2] && peer[1] == 6)));
++    check_ecc();
++}
++
+ int main(void)
+ {
+     char action[32];
+@@ -1192,7 +1191,11 @@
+ 
+     text("/proc/device-tree/chosen/rg500l,action", action, sizeof(action));
+ #ifdef RESIDENT
+-    CHECK(!strcmp(action, "resident"));
++    CHECK(!strcmp(action, RG_ACTION));
++    expect("/proc/device-tree/chosen/rg500l,root-sha256", ROOT_DIGEST);
++    expect_number("/proc/device-tree/chosen/rg500l,root-lebs", ROOT_LEBS);
++    expect_number("/proc/device-tree/chosen/rg500l,data-lebs", DATA_LEBS);
++    CHECK(!access("/proc/device-tree/nfi@11005000/nand@0/rg500l," RG_ACTION, F_OK));
+ #else
+     CHECK(!strcmp(action, "persistent"));
+ #endif
+@@ -1202,12 +1205,15 @@
+     check_layout();
+     watchdog_start();
+ 
+-    wait_path("/dev/mtd29ro");
+-    raw = open("/dev/mtd29ro", O_RDONLY | O_CLOEXEC);
++    check_control();
++    const char *root = RG_SLOT_B ? "/dev/mtd42ro" : "/dev/mtd29ro";
++    wait_path(root);
++    raw = open(root, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+     CHECK(raw >= 0);
+     check_root_mtd(raw);
+     check_initialized(raw);
+     CHECK(!close(raw));
++    check_ecc();
+ 
+     keepalive();
+     control = attach_ubi(SLOT_MTD, 20);

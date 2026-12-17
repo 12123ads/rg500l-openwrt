@@ -1,0 +1,161 @@
+--- a/drivers/mtd/nand/raw/mtk_nand.c
++++ b/drivers/mtd/nand/raw/mtk_nand.c
+@@ -539,7 +539,6 @@
+ static_assert(ARRAY_SIZE(mt6880_parts) == 50);
+ 
+ #define RG_MISC		3
+-#define RG_ROOTFS_A	29
+ 
+ /* Check before splitting requests, and again before issuing bus cycles. */
+ static bool mt6880_resident_range(u64 start, u64 len)
+@@ -1782,6 +1781,33 @@
+ 	       page == SZ_1G / SZ_4K - 2 * (SZ_256K / SZ_4K);
+ }
+ 
++/* Peer media health is a maintenance prerequisite, never a boot gate. */
++static bool mt6880_write_block_ok(struct mtd_info *mtd, u64 block)
++{
++	unsigned int i;
++
++	if (mtd_block_isbad(mtd, block))
++		return false;
++	if ((block >= mt6880_parts[RG_MISC].start && block < mt6880_parts[RG_MISC].end) ||
++	    (block >= mt6880_parts[RG_ACTIVE_ROOT].start &&
++	     block < mt6880_parts[RG_ACTIVE_ROOT].end))
++		return true;
++
++	for (i = 0; i < 2; i++) {
++		u8 marker;
++		struct mtd_oob_ops ops = {
++			.mode = MTD_OPS_RAW,
++			.oobbuf = &marker,
++			.ooblen = 1,
++		};
++
++		if (mtd_read_oob(mtd, block + i * SZ_4K, &ops) ||
++		    ops.oobretlen != 1 || marker != 0xff)
++			return false;
++	}
++	return true;
++}
++
+ static int mt6880_ubi_write_oob(struct mtd_info *mtd, loff_t to,
+ 				struct mtd_oob_ops *ops)
+ {
+@@ -1795,10 +1821,9 @@
+ 	    (ops->mode != MTD_OPS_PLACE_OOB && ops->mode != MTD_OPS_AUTO_OOB) ||
+ 	    !mt6880_resident_range(to, ops->len))
+ 		return -EROFS;
+-	/* Outside misc and rootfs_a, the BBT can contain bad blocks. */
+ 	for (block = round_down(to, SZ_256K); block < (u64)to + ops->len;
+ 	     block += SZ_256K)
+-		if (mtd_block_isbad(mtd, block))
++		if (!mt6880_write_block_ok(mtd, block))
+ 			return -EIO;
+ 	return priv->write_oob(mtd, to, ops);
+ }
+@@ -1813,6 +1838,8 @@
+ 	    instr->len != SZ_256K || !IS_ALIGNED(instr->addr, SZ_256K) ||
+ 	    !mt6880_resident_range(instr->addr, instr->len))
+ 		return -EROFS;
++	if (!mt6880_write_block_ok(mtd, instr->addr))
++		return -EIO;
+ 	return priv->erase(mtd, instr);
+ }
+ 
+@@ -1863,7 +1890,7 @@
+ 			return false;
+ 	}
+ 	return index == ARRAY_SIZE(mt6880_parts) && end == 0x3ff00000 &&
+-	       mt6880_parts[RG_MISC].writable && mt6880_parts[RG_ROOTFS_A].writable;
++	       mt6880_parts[RG_MISC].writable;
+ }
+ 
+ static u8 mt6880_bbt_entry(const u8 *table, unsigned int block)
+@@ -1951,7 +1978,7 @@
+ 	}
+ 
+ 	return mt6880_ubi_blocks_ok(mtd, buf, &mt6880_parts[RG_MISC]) &&
+-	       mt6880_ubi_blocks_ok(mtd, buf, &mt6880_parts[RG_ROOTFS_A]);
++	       mt6880_ubi_blocks_ok(mtd, buf, &mt6880_parts[RG_ACTIVE_ROOT]);
+ }
+ 
+ static bool mt6880_ubi_arg(const char *arg, size_t len, const char *prefix)
+@@ -1997,15 +2024,15 @@
+ 		    (len == sizeof("bootslot") - 1 && !memcmp(start, "bootslot", len)))
+ 			return false;
+ 
+-		if (len == sizeof("bootslot=a") - 1 &&
+-		    !memcmp(start, "bootslot=a", len))
++		if (len == sizeof("bootslot=" RG_SLOT) - 1 &&
++		    !memcmp(start, "bootslot=" RG_SLOT, len))
+ 			bootslot++;
+ 		else if (mt6880_ubi_arg(start, len, "bootslot="))
+ 			return false;
+ 
+ 		if (mt6880_ubi_arg(start, len, "ubi.") ||
+ 		    mt6880_ubi_arg(start, len, "mtdparts=") ||
+-		    mt6880_ubi_arg(start, len, "rgtest=") ||
++		    mt6880_ubi_arg(start, len, "rgtest") ||
+ 		    mt6880_ubi_arg(start, len, "rdinit=") ||
+ 		    mt6880_ubi_arg(start, len, "init="))
+ 			return false;
+@@ -2013,27 +2040,39 @@
+ 	return bootslot == 1;
+ }
+ 
++static bool mt6880_ab_selector(struct device_node *np)
++{
++	struct property *prop;
++	unsigned int selectors = 0;
++	const char *action;
++
++	if (!of_chosen || of_property_count_strings(of_chosen, "rg500l,action") != 1 ||
++	    of_property_read_string(of_chosen, "rg500l,action", &action) ||
++	    strcmp(action, RG_ACTION))
++		return false;
++	for_each_property_of_node(np, prop) {
++		if (strncmp(prop->name, "rg500l,", 7))
++			continue;
++		if (strcmp(prop->name, "rg500l," RG_ACTION) || prop->length)
++			return false;
++		selectors++;
++	}
++	return selectors == 1;
++}
++
+ static void mt6880_setup_ubi(struct nand_chip *chip, struct device_node *np)
+ {
+ 	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
+ 	struct mtd_info *mtd = nand_to_mtd(chip);
+-	int len;
+ 
+ 	/* Markbad can erase before writing the marker. Never enter that path. */
+ 	mtd->_block_markbad = NULL;
+ 	mtd->_panic_write = NULL;
+ 
+-	if (of_find_property(np, "rg500l,scratch-test", NULL) ||
+-	    of_find_property(np, "rg500l,ubi-test", NULL)) {
+-		dev_warn(mtd->dev.parent, "resident rejected: test selector present\n");
++	if (!mt6880_ab_selector(np)) {
++		dev_warn(mtd->dev.parent, "AB selector rejected\n");
+ 		return;
+ 	}
+-	if (!of_find_property(np, "rg500l,resident", &len))
+-		return;
+-	if (len) {
+-		dev_warn(mtd->dev.parent, "resident must be an empty boolean\n");
+-		return;
+-	}
+ 	if (!mt6880_ubi_bootargs_ok()) {
+ 		dev_warn(mtd->dev.parent, "ubi bootargs rejected\n");
+ 		return;
+@@ -2058,7 +2097,7 @@
+ 	priv->ubi = true;
+ 	chip->options &= ~NAND_ROM;
+ 	mtd->flags = MTD_CAP_NANDFLASH;
+-	dev_warn(mtd->dev.parent, "RG-RESIDENT factory MTD policy\n");
++	dev_warn(mtd->dev.parent, "RG-AB policy " RG_ACTION "\n");
+ }
+ 
+ static int mtk_nfc_nand_chip_init(struct device *dev, struct mtk_nfc *nfc,
