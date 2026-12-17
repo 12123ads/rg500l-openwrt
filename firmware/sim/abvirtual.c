@@ -256,7 +256,7 @@ static int nand_open(unsigned slot,int j,int mode)
     return fd;
 }
 
-enum probe { LIVE, ACTIVE, PEER, OLD_B, SERVICES, DOWNLOAD };
+enum probe { LIVE, SEED, ACTIVE, PEER, OLD_B, SERVICES, DOWNLOAD };
 static void live_read(struct ab_live *);
 static void verify_slot(enum probe,const struct ab_live *,const struct ab_release *,int);
 static void download(const struct ab_live *);
@@ -290,17 +290,18 @@ static void live_read(struct ab_live *l)
 
 static void verify_slot(enum probe op,const struct ab_live *l,const struct ab_release *r,int template)
 {
-    unsigned b=l->active^(op!=ACTIVE);
+    int local=op==ACTIVE || op==SEED;
+    unsigned b=l->active^!local;
     CHECK(l->active==guest_slot && !l->rollback && (op!=OLD_B || b) && b<2);
     const struct ab_slot *s=op==OLD_B?NULL:&r->slots[b];
-    if (op==ACTIVE) {
+    if (local) {
         CHECK(s->root_lebs==guest_lebs && !strcmp(s->root_sha256,roots[guest_slot]));
         int fd=open("/dev/ubiblock0_0",O_RDONLY|SAFE);
         char hash[65];
         CHECK(fd>=0 && !ab_sha256_fd(fd,s->root_lebs*LEB,hash) &&
               !strcmp(hash,s->root_sha256) && !close(fd));
     }
-    for (int j=0;j<16;j++) {
+    for (int j=op==SEED?12:0;j<(op==SEED?14:16);j++) {
         int fd=nand_open(b,j,O_RDONLY);
         const struct ab_region *base=&ab_expected[b][j];
         if (base->length) CHECK(virtual_pinned(fd,base));

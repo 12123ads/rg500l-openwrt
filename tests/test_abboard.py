@@ -9,6 +9,15 @@ from firmware.full import install
 
 
 class Board(unittest.TestCase):
+    def test_kernel_log(self):
+        source = (HERE / "nand/abboard.c").read_text()
+        pattern = source.split("grep -Ei 'kernel panic|", 1)[1].split("'", 1)[0]
+        for line, result in [("ramoops: registered\n[ 1.0] ramoops: using memory", 1),
+                             ("Oops: fault", 0), ("[ 2.0] Internal error: Oops: 960", 0)]:
+            with self.subTest(line=line):
+                self.assertEqual(subprocess.run(["grep", "-Eiq", pattern], input=line,
+                                                text=True).returncode, result)
+
     def test_board(self):
         with tempfile.TemporaryDirectory(dir=WORK) as tmp:
             folder = Path(tmp)
@@ -83,6 +92,7 @@ int main(void)
     assert(damaged_table(got,want));
     l.rollback=1;
     struct ab_package bad={0};
+    assert(ab_check_seed(&l,&bad.r)==-1);
     assert(ab_check_active(&l,&bad.r)==-1);
     assert(ab_check_peer(&l,&bad.r)==-1);
     assert(ab_check_failed_peer(&l,&bad)==-1);

@@ -25,6 +25,7 @@ struct ab_package {
 /* Return zero on success, -1 on any uncertainty. slot 0=A 1=B.
  * Caller serializes all operations, closes package descriptors on success. */
 int ab_live_read(struct ab_live *live);
+int ab_check_seed(const struct ab_live *live,const struct ab_release *r);
 int ab_check_active(const struct ab_live *live,const struct ab_release *r);
 int ab_check_peer(const struct ab_live *live,const struct ab_release *r);
 int ab_check_old_b(const struct ab_live *live);

@@ -270,10 +270,14 @@ static int locked(int argc,char **argv)
     if (ab_load(AB_CURRENT,&p))
         return -1;
     int rc=-1;
-    if (l.serial==p.r.serial && !strcmp(l.batch,p.r.batch) &&
-        (l.rollback ? pending(&l) && argc==2 && !strcmp(argv[1],"check-seed") :
-         !ab_check_active(&l,&p.r)))
-        rc=dispatch(argc,argv,&l,&p);
+    if (l.serial==p.r.serial && !strcmp(l.batch,p.r.batch)) {
+        int import=argc==2 && !strcmp(argv[1],"check-seed");
+        /* Pending ab_complete checks ACTIVE in healthy or ab_retrial. */
+        int defer=argc==2 && !strcmp(argv[1],"reconcile") && pending(&l);
+        if (l.rollback ? import && pending(&l) :
+            import ? !ab_check_seed(&l,&p.r) : defer || !ab_check_active(&l,&p.r))
+            rc=dispatch(argc,argv,&l,&p);
+    }
     ab_close_payloads(&p.f);
     return rc;
 }

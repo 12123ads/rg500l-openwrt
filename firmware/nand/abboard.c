@@ -515,22 +515,25 @@ static void failed_root(int fd,int template,const struct ab_slot *s)
     CHECK(damaged==1 && mapped);
 }
 
-enum probe { LIVE, ACTIVE, PEER, OLD_B, SERVICES, DOWNLOAD };
+enum probe { LIVE, SEED, ACTIVE, PEER, OLD_B, SERVICES, DOWNLOAD };
 
 static void verify_slot(enum probe op,const struct ab_live *l,const struct ab_release *r,int template)
 {
-    unsigned b=l->active^(op!=ACTIVE);
+    int local=op==ACTIVE || op==SEED;
+    unsigned b=l->active^!local;
     int old=op==OLD_B;
     CHECK(!l->rollback && (!old || b));
-    geometry(l,op!=ACTIVE);
+    geometry(l,!local);
     pinned(0);
     pinned(49);
     const struct ab_slot *s=old?NULL:&r->slots[b];
-    if (op==ACTIVE) {
+    if (local) {
         CHECK(l->serial==r->serial && !strcmp(l->batch,r->batch));
         current(s);
     }
-    for (unsigned j=0;j<16;j++) {
+    /* Preinit checked both layout copies before attach. For seed import
+     * current() hashes the mounted root, leaving boot and rootfs_sig. */
+    for (unsigned j=op==SEED?12:0;j<(op==SEED?14:16);j++) {
         const struct ab_region *fixed=&ab_expected[b][j];
         if (fixed->length) {
             CHECK(fixed->length==fixed->capacity);
@@ -665,7 +668,7 @@ static void services(const struct ab_live *l)
         "END\n)\n"
         "test \"$actual\" = \"$expected\"\n"
         "log=$(dmesg)\n"
-        "if echo \"$log\" | grep -Ei 'kernel panic|Oops:|BUG:|UBIFS error|UBI error|I/O error|uncorrectable ECC'; then exit 1; fi\n";
+        "if echo \"$log\" | grep -Ei 'kernel panic|(^|[^[:alnum:]_])Oops:|BUG:|UBIFS error|UBI error|I/O error|uncorrectable ECC'; then exit 1; fi\n";
     execle("/rom/bin/sh","sh","-c",script,(char *)NULL,
            (char *[]){"PATH=/rom/bin:/rom/sbin:/rom/usr/bin:/rom/usr/sbin","LC_ALL=C",NULL});
     _exit(1);
@@ -705,6 +708,11 @@ static int probe(enum probe op,const struct ab_live *l,const struct ab_release *
 int ab_live_read(struct ab_live *l)
 {
     return probe(LIVE,NULL,NULL,l,-1);
+}
+
+int ab_check_seed(const struct ab_live *l,const struct ab_release *r)
+{
+    return probe(SEED,l,r,NULL,-1);
 }
 
 int ab_check_active(const struct ab_live *l,const struct ab_release *r)
