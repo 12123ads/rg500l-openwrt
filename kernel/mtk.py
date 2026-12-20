@@ -1,5 +1,6 @@
 """MT6890 boot and detached root volume signatures."""
 import hashlib
+from pathlib import Path
 import struct
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -138,3 +139,15 @@ def boot_tree(raw):
     dtb = table[pos:pos+length]
     require(len(dtb) == length and struct.unpack_from(">II", dtb) == (0xd00dfeed, length), "FDT")
     return dtb
+
+
+HOST_TAINT = Path("/proc/sys/kernel/tainted")
+
+
+def check_host():
+    # Linux TAINT_MACHINE_CHECK, BAD_PAGE, DIE and SOFTLOCKUP. An oops
+    # may leave RCU and USB enumeration wedged even if adb still responds.
+    value = HOST_TAINT.read_text().strip()
+    require(value.isascii() and value.isdecimal(), "missing Linux host health data")
+    require(not int(value) & ((1 << 4) | (1 << 5) | (1 << 7) | (1 << 14)),
+            "host kernel fault; stop flashing, reboot host and verify again")

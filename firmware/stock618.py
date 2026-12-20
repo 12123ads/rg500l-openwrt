@@ -23,7 +23,7 @@ import zlib
 from kernel import mtk, pack
 from kernel.mtk import require
 from . import PRIVATE, ubi
-from .full.inputs import _entries, _file, _read
+from .squash import _entries, _file, _read
 from .upgrade import inflate, memory
 
 OTA = PRIVATE / "reference-500l-6.18.55/ota/Cyber500L_cpe_op618_1019-ota.bin"

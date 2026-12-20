@@ -27,7 +27,7 @@ import zlib
 
 from kernel import mtk
 from kernel.mtk import require
-from . import TOP, WORK, mtdpolicy, root, ubi, upgrade
+from . import TOP, WORK, mtdpolicy, squash, ubi, upgrade
 
 TABLE_RECORDS = 128
 RECORD = 172
@@ -44,7 +44,7 @@ LAYOUT_PEBS = 2
 WL_PEBS = 1
 EBA_PEBS = 1
 INTERNAL_PEBS = LAYOUT_PEBS + WL_PEBS + EBA_PEBS
-MIN_DATA_LEBS = root.MIN_DATA_PEBS
+MIN_DATA_LEBS = squash.MIN_DATA_PEBS
 ROOT_MTD = {"a": 29, "b": 42}
 SIG_MTD = {"a": 28, "b": 41}
 BOOT_MTD = {"a": 27, "b": 40}
@@ -198,7 +198,7 @@ def geometry(squash, *, slot, bad_blocks=0):
     capacity = pebs - reserve
     data_lebs = capacity - root_lebs
     try:
-        legacy = root.check_space(root_bytes)
+        legacy = squash.check_space(root_bytes)
     except ValueError as error:
         raise ValueError(f"insufficient AB256 capacity: {error}") from None
     require(data_lebs >= MIN_DATA_LEBS,

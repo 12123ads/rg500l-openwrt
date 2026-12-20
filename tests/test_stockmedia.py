@@ -12,7 +12,7 @@ import unittest
 import zlib
 
 from kernel import mtk
-from firmware import TOP, WORK, persistcheck as pc, root, stockmedia, ubi
+from firmware import TOP, WORK, persistcheck as pc, squash, stockmedia, ubi
 
 PAYLOAD_BYTES = 109504096
 PAGE_BYTES = 109506560
@@ -67,7 +67,7 @@ class StockMedia(unittest.TestCase):
         peer = stockmedia.geometry(self.payload, slot="b")
         self.assertEqual((peer.slot_mtd, peer.data_lebs, peer.capacity_lebs),
                          (42, DATA_LEBS, 940))
-        self.assertEqual(root.check_space(PAGE_BYTES), DATA_LEBS)
+        self.assertEqual(squash.check_space(PAGE_BYTES), DATA_LEBS)
 
     def test_bad_blocks_choose_a_shared_capacity(self):
         for bad, data, capacity, reserve in ((0, 508, 940, 84), (1, 508, 940, 84),

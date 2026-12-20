@@ -1,6 +1,0 @@
-#!/bin/sh
-[ "$BUTTON" = power ] || exit 0
-case "$ACTION" in
-	pressed|released) logger -t rg-controls "power $ACTION" ;;
-esac
-exit 0

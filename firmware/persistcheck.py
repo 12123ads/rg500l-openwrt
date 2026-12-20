@@ -1,8 +1,8 @@
 """Check an initialized, expanded two-volume UBI snapshot without writing.
 
 The snapshot is a 256 MiB MTD29 image without OOB bytes.  The candidate
-directory must already have passed install.candidate(), so its root volume is
-signed and bound to the boot image.  This reader accepts the layout Linux UBI
+directory must already have passed stockmedia's signed-root check, so its root
+volume is bound to the boot image.  This reader accepts the layout Linux UBI
 creates on the device (1024 PEBs, 80 PEBs reserved for bad-block handling plus
 the two internal and two layout PEBs); a nandsim snapshot with a different
 reserve is not a device snapshot.
@@ -11,15 +11,8 @@ Only the read-only rootfs logical volume is compared byte for byte.  The
 rootfs_data volume is checked for UBI structure, not for UBIFS health.  Any
 unknown or conflicting state is rejected; nothing is repaired.
 """
-import argparse
-import hashlib
-from pathlib import Path
-import struct
-import sys
-from zlib import crc32
-
 from kernel.mtk import align, require
-from . import install, root, ubi
+from . import squash, ubi
 
 SIZE = ubi.ROOT_LIMIT
 TOTAL_PEBS = SIZE // ubi.PEB
@@ -121,7 +114,7 @@ def verify_stream(stream, volume, *, initial=None, resident=False, expanded=Fals
     require(isinstance(volume, (bytes, bytearray)) and volume
             and len(volume) % ubi.LEB == 0 and len(volume) <= ubi.ROOT_LIMIT,
             "invalid candidate root volume")
-    expected_data = root.check_space(len(volume))
+    expected_data = squash.check_space(len(volume))
     expected_root = len(volume) // ubi.LEB
     wanted = memoryview(volume)
 
@@ -237,35 +230,3 @@ def verify_stream(stream, volume, *, initial=None, resident=False, expanded=Fals
     }
 
 
-def verify_snapshot(path, candidate):
-    """Verify an exact 256 MiB MTD29 file against a signed candidate directory."""
-    path = Path(path)
-    require(path.is_file() and not path.is_symlink(), "expected a regular snapshot file")
-    require(path.stat().st_size == SIZE, "snapshot is not exactly 256 MiB")
-    parts = install.candidate(Path(candidate))
-    volume = ubi.root_volume(parts[29], fresh=True)
-    with path.open("rb") as stream:
-        report = verify_stream(stream, volume, initial=parts[29])
-        require(stream.tell() == SIZE, "snapshot read did not stop at 256 MiB")
-    return report
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("snapshot", type=Path)
-    parser.add_argument("--candidate", required=True, type=Path)
-    opts = parser.parse_args(argv)
-    try:
-        report = verify_snapshot(opts.snapshot, opts.candidate)
-    except (ValueError, OSError) as error:
-        print(f"FAIL: {error}", file=sys.stderr)
-        return 1
-    print("PASS: initialized two-volume UBI snapshot")
-    for key in ("rootfs_leb", "rootfs_data_leb", "layout_copies", "retired_tables", "mapped_data_leb",
-                "retired_data_peb", "free_peb", "erased_peb", "image_seq", "root_sha256"):
-        print(f"{key}: {report[key]}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

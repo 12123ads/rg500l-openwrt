@@ -8,8 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import HERE, WORK, image, stockrollback, ubiprobe, upgrade
-from firmware.full import install
+from firmware import HERE, WORK, hostfs, stockrollback, tree, upgrade
 from tests import test_preloader
 
 
@@ -59,7 +58,7 @@ class Manager(unittest.TestCase):
                 cc, env = ubiprobe.toolchain()
             except (OSError, ValueError):
                 self.skipTest("requires the OpenWrt target toolchain")
-            usr = image.TREE / "staging_dir" / install.TARGET / "usr"
+            usr = tree.TREE / "staging_dir" / hostfs.TARGET / "usr"
             if not usr.is_dir():
                 self.skipTest("requires the OpenWrt target staging tree")
             env["TMPDIR"] = tmp

@@ -12,10 +12,8 @@ import tempfile
 
 from kernel import mtk, pack
 from kernel.mtk import require
-from . import HERE, PRIVATE, TOP, WORK, abrelease, mtdpolicy
-from . import stock618, stockboot, stockmedia, stockmedia_sim, stockroot, stocktrial, ubi, upgrade
-from .full import inputs
-from .sim.expanded import LINUX
+from . import HERE, PRIVATE, TOP, WORK, manifest, mtdpolicy, qemu
+from . import squash, stock618, stockboot, stockmedia, stockmedia_sim, stockroot, stocktrial, ubi, upgrade
 
 FORMAT = "rg500l-stock618-trial-v1"
 FILES = {"boot.img": (27, pack.BOOT_SIZE), "root_ro.sig": (28, 3680),
@@ -33,7 +31,7 @@ def _digest_file(path):
 
 
 def _json(path):
-    return json.loads(upgrade.read(path, 65536), object_pairs_hook=abrelease._unique)
+    return manifest.load(path)
 
 
 def _put(path, data):
@@ -159,7 +157,7 @@ def _verify(directory, source, *, kernel_addr=stockboot.KERNEL_ADDR):
     require(evidence.get("media_sha256") == manifest["files"]["root.ubi"]["sha256"]
             and evidence.get("log_sha256") == _sha(log)
             and evidence.get("kernel_sha256") ==
-            _digest_file(LINUX / "arch/arm64/boot/Image")
+            _digest_file(qemu.LINUX / "arch/arm64/boot/Image")
             and evidence.get("beb_limits") == [2, 20]
             and b"STOCK-MEDIA STOP" not in log
             and all(line in log for line in
@@ -223,7 +221,7 @@ def build(output, *, capture=CAPTURE):
         _put(stage / "media-qemu.log", log)
         _put(stage / "media-qemu.json", json.dumps({
             "media_sha256": media_sha, "log_sha256": _sha(log),
-            "kernel_sha256": _digest_file(LINUX / "arch/arm64/boot/Image"),
+            "kernel_sha256": _digest_file(qemu.LINUX / "arch/arm64/boot/Image"),
             "beb_limits": [2, 20],
         }, indent=2).encode() + b"\n")
         manifest = {

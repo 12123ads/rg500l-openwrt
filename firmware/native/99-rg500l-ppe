@@ -1,5 +1,0 @@
-#!/bin/sh
-if [ -x /opt/rg500l/vendor/usr/bin/ql_datacall ]; then
-    uci set firewall.@defaults[0].flow_offloading='1'
-    uci set firewall.@defaults[0].flow_offloading_hw='1'
-fi

@@ -28,7 +28,7 @@ import subprocess
 import tempfile
 
 from kernel.mtk import require
-from . import HERE, WORK, mtdpolicy, stockrollback, ubiprobe
+from . import HERE, WORK, mtdpolicy, stockrollback, toolchain
 
 TRIAL_SECONDS = 300
 CONFIRM_SECONDS = 240
@@ -111,7 +111,7 @@ def confirm_running_binary():
 
 def _compile(source):
     _check_table()
-    cc, env = ubiprobe.toolchain()
+    cc, env = toolchain.cross()
     env = dict(env, TMPDIR=str(WORK))
     with tempfile.TemporaryDirectory(dir=WORK, prefix="stocktrial-") as name:
         folder = Path(name)

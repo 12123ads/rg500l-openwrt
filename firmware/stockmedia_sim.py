@@ -6,8 +6,7 @@ import subprocess
 import tempfile
 
 from kernel.mtk import require
-from . import HERE, TOP, WORK, stockmedia, ubi, ubiprobe, upgrade
-from .sim.expanded import LINUX
+from . import HERE, TOP, WORK, qemu, stockmedia, toolchain, ubi, upgrade
 
 
 def run(media_path, root_value, *, bad_blocks=0, verify=None):
@@ -17,12 +16,12 @@ def run(media_path, root_value, *, bad_blocks=0, verify=None):
     report = stockmedia.check(raw, root_value, bad_blocks=bad_blocks, **options)
     del raw
     require(bad_blocks == 0, "this mount probe requires a clean simulated NAND")
-    kernel = LINUX / "arch/arm64/boot/Image"
-    cpio = LINUX / "usr/gen_init_cpio"
+    kernel = qemu.LINUX / "arch/arm64/boot/Image"
+    cpio = qemu.LINUX / "usr/gen_init_cpio"
     require(kernel.is_file() and cpio.is_file(), "missing cached NAND simulation kernel")
     with tempfile.TemporaryDirectory(dir=WORK, prefix="stockmedia-sim-") as name:
         folder = Path(name)
-        cc, env = ubiprobe.toolchain()
+        cc, env = toolchain.cross()
         program = folder / "check"
         subprocess.run([cc, "-std=gnu11", "-Os", "-static", "-Wall", "-Wextra", "-Werror",
                         f"-DRG_ROOT_LEBS={report.root_lebs}",

@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 
-from firmware import HERE, WORK, mtdpolicy, stocktrial, ubiprobe
+from firmware import HERE, WORK, mtdpolicy, stocktrial, toolchain
 
 MAGIC = bytes.fromhex("00414230ffffffff")
 TRIAL = bytes.fromhex(stocktrial.TRIAL)
@@ -48,7 +48,7 @@ class _Fixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
-            cc, env = ubiprobe.toolchain()
+            cc, env = toolchain.cross()
         except (OSError, ValueError):
             raise unittest.SkipTest("needs the OpenWrt target toolchain")
         cls.folder = Path(tempfile.mkdtemp(prefix="stocktrial-test-", dir=WORK))
@@ -767,7 +767,7 @@ class Build(unittest.TestCase):
 
     def test_build_returns_static_aarch64(self):
         try:
-            ubiprobe.toolchain()
+            toolchain.cross()
         except (OSError, ValueError):
             self.skipTest("needs the OpenWrt target toolchain")
         first = stocktrial.build()

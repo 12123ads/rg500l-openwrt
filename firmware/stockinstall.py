@@ -37,10 +37,10 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 
-from kernel import mtk, pack, trial
+from kernel import mtk, pack
 from kernel.mtk import require
-from . import (HERE, WORK, abaccept, mtdpolicy, stock618, stockboot,
-               stockrollback, ubi, upgrade)
+from . import (HERE, WORK, hostfs, mtdpolicy, stock618, stockboot,
+               stockrollback, tree, toolchain, ubi, upgrade, usbdev)
 
 PORT = "1-1.4"
 USB_PRODUCT = "RG500L-EU USB management"
@@ -231,8 +231,7 @@ def check_boot(boot, source, identity, root_lebs, data_lebs, *, kernel_addr=None
 
 @functools.lru_cache(maxsize=2)
 def ubiprobe_toolchain():
-    from . import ubiprobe
-    return ubiprobe.toolchain()
+    return toolchain.cross()
 
 
 def build_target(name):
@@ -240,11 +239,9 @@ def build_target(name):
     require(name == "misc-writer", "invalid helper")
     source = HERE / "stock/install.c"
     cc, base = ubiprobe_toolchain()
-    from . import image as image_module
-    from .full import install as full_install
-    usr = image_module.TREE / "staging_dir" / full_install.TARGET / "usr"
+    usr = tree.TREE / "staging_dir" / hostfs.TARGET / "usr"
     includes = [HERE / "nand", usr / "include"]
-    mtd_include = sorted(image_module.TREE.glob("build_dir/target-*/mtd-utils-*/include"))
+    mtd_include = sorted(tree.TREE.glob("build_dir/target-*/mtd-utils-*/include"))
     if mtd_include:
         includes.append(mtd_include[0])
     with tempfile.TemporaryDirectory(dir=WORK, prefix="stockinstall-helper-") as folder:
@@ -660,7 +657,7 @@ def expect_from_capture(captured):
 
 
 def check_usb_product(port=PORT):
-    root = (abaccept.USB / port).resolve(strict=True)
+    root = (usbdev.USB / port).resolve(strict=True)
     require(root.name == port, "USB port changed")
     require((root / "idVendor").read_text().strip() == USB_IDS[0]
             and (root / "idProduct").read_text().strip() == USB_IDS[1],
@@ -681,10 +678,10 @@ class Device:
     def refresh(self):
         require(self.port == PORT, "unsupported USB port")
         check_usb_product(self.port)
-        require(abaccept.identify(SimpleNamespace(port=self.port)) == self.interface,
+        require(usbdev.identify(SimpleNamespace(port=self.port)) == self.interface,
                 "USB interface changed")
-        require(abaccept._transport(abaccept._run(["adb", "devices", "-l"]),
-                                    self.port) == self.transport,
+        require(usbdev._transport(usbdev._run(["adb", "devices", "-l"]),
+                                  self.port) == self.transport,
                 "ADB transport changed")
 
     def _run(self, args, timeout):
@@ -764,8 +761,8 @@ def open_device(port=PORT):
     require(port == PORT, "unsupported USB port")
     check_usb_product(port)
     try:
-        interface = abaccept.identify(SimpleNamespace(port=port))
-        transport = abaccept._transport(abaccept._run(["adb", "devices", "-l"]), port)
+        interface = usbdev.identify(SimpleNamespace(port=port))
+        transport = usbdev._transport(usbdev._run(["adb", "devices", "-l"]), port)
     except (OSError, ValueError, KeyError, TypeError, IndexError,
             subprocess.SubprocessError) as error:
         raise RuntimeError("cannot bind the current USB management port") from error
@@ -1169,7 +1166,7 @@ def _write_and_reboot(device, remote, state, misc_sha256):
 def apply(directory, *, device=None):
     """One-time protected write; explicit apply only."""
     directory = mtdpolicy.private_dir(Path(directory))
-    trial.check_host()
+    mtk.check_host()
     with _host_lock(directory):
         require(not os.path.lexists(directory / "started"), "install already started; do not retry")
         require(not os.path.lexists(directory / "receipt.json"), "install already completed")
@@ -1332,7 +1329,7 @@ def _rearm_run(device, remote, state, helper_digest):
 def rearm(directory, *, device=None):
     """Explicitly re-arm the same signed A after a confirmed return to B."""
     directory = mtdpolicy.private_dir(Path(directory))
-    trial.check_host()
+    mtk.check_host()
     with _host_lock(directory):
         require(not os.path.lexists(directory / "rearm-started"),
                 "rearm already started; do not retry")
@@ -1396,7 +1393,7 @@ def replace_boot(new, previous, *, device=None):
     new = mtdpolicy.private_dir(Path(new))
     previous = mtdpolicy.private_dir(Path(previous))
     require(new != previous, "new and previous directories must differ")
-    trial.check_host()
+    mtk.check_host()
     with _host_lock(new):
         require(not os.path.lexists(new / "replace-started"),
                 "boot replacement already started; do not retry")

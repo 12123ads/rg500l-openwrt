@@ -29,7 +29,7 @@ import tempfile
 from kernel import mtk
 from kernel.mtk import require
 from . import HERE, WORK, stock618, ubi, upgrade
-from .full import inputs, install as full
+from . import hostfs as full, squash as inputs
 
 ASSETS = HERE / "stock"
 PREINIT = Path("lib/preinit/80_mount_root")
