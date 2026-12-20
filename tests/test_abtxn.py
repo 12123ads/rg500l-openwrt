@@ -123,3 +123,75 @@ class Transaction(unittest.TestCase):
                           lambda d: d.replace(b":8,", b":2147483648,"),
                           lambda d: b'{"source":"a",' + d[1:]):
             self.restore(None, transform=transform)
+
+
+class Manager(unittest.TestCase):
+    """Run the actual v2 reconcile and show the unprotected repair path.
+
+    This is the behaviour the 6.18.55 line (XZH/stock) suppresses on B with
+    its stockrollback wrapper; kept here because the manager under test lives
+    in firmware/nand/.
+    """
+
+    def test_unprotected_reconcile_repairs_a(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            folder = Path(tmp)
+            try:
+                cc, env = ubiprobe.toolchain()
+            except (OSError, ValueError):
+                self.skipTest("requires the OpenWrt target toolchain")
+            usr = image.TREE / "staging_dir" / install.TARGET / "usr"
+            if not usr.is_dir():
+                self.skipTest("requires the OpenWrt target staging tree")
+            env["TMPDIR"] = tmp
+            source = r'''
+#define _GNU_SOURCE
+#include "abruntime.h"
+#undef AB_STATE
+#define AB_STATE "."
+#define main device_entry
+#include "abmanager.c"
+#undef main
+#include <assert.h>
+
+static struct ab_live saved;
+static unsigned repairs, calls;
+
+int ab_control(const struct ab_live *l,const char *next) { (void)l; (void)next; calls++; return -1; }
+int ab_factory_control(const struct ab_live *l,const char *next) { (void)l; (void)next; calls++; return -1; }
+int ab_live_read(struct ab_live *l) { *l=saved; return 0; }
+int ab_restart(void) { calls++; return 0; }
+int ab_services(const struct ab_live *l) { (void)l; return 0; }
+int ab_complete(const struct ab_live *l,const struct ab_package *p) { (void)l; (void)p; calls++; return 0; }
+int ab_fault(const struct ab_live *l,const struct ab_package *p) { (void)l; (void)p; repairs++; return 0; }
+int ab_peer_receipt(const struct ab_live *l,const struct ab_release *r,const char *h)
+{ (void)l; (void)r; (void)h; return 0; }
+int ab_load(const char *path,struct ab_package *p) { (void)path; (void)p; return -1; }
+void ab_close_payloads(struct ab_payloads *p) { (void)p; }
+int ab_check_endc(const char *s) { (void)s; return 0; }
+
+int main(void)
+{
+    struct ab_package p={0};
+    struct ab_txn t={0};
+    p.r.version=2;
+    p.r.serial=13;
+    saved.active=1;
+    saved.serial=13;
+    strcpy(saved.state,"confirmed");
+    strcpy(saved.control,"0e0600000f000100");
+    assert(ab_factory_slots(saved.control,'b'));
+    assert(!reconcile(&saved,&p,&t));
+    assert(repairs==1 && calls==0);
+    return 0;
+}
+'''
+            binary = folder / "manager"
+            subprocess.run([cc, "-std=gnu11", "-Os", "-Werror", "-Wall", "-Wextra",
+                            "-static", "-ffunction-sections", "-Wl,--gc-sections",
+                            "-I", HERE / "nand", "-I", usr / "include",
+                            "-x", "c", "-", HERE / "nand/abtxn.c",
+                            "-L", usr / "lib", "-lmbedcrypto", "-o", binary],
+                           cwd=folder, env=env, input=source, text=True,
+                           check=True, timeout=60)
+            subprocess.run(["qemu-aarch64", binary], cwd=folder, check=True, timeout=10)
