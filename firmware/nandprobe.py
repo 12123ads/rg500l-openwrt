@@ -54,7 +54,7 @@ def tree(phase):
                                                  "partition@23600000"],"scratch location")
         require(subprocess.check_output(["fdtget","-t","x",dtb,node+"/"+nodes[30],"reg"],
                                         text=True).split()==["235c0000","40000"],"scratch geometry")
-        return dtb.read_bytes()
+        return image.nand_tree(dtb.read_bytes())
 
 
 def compile_init(folder, sim=False):

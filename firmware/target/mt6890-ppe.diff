@@ -1,0 +1,254 @@
+--- a/drivers/net/ethernet/mediatek/Makefile
++++ b/drivers/net/ethernet/mediatek/Makefile
+@@ -6,4 +6,5 @@
+ obj-$(CONFIG_NET_MEDIATEK_SOC) += mtk_eth.o
+ mtk_eth-y := mtk_eth_soc.o mtk_sgmii_mt6890.o mtk_eth_path.o mtk_ppe.o mtk_ppe_debugfs.o mtk_ppe_offload.o
++mtk_eth-y += mt6890_ppe.o
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed.o mtk_wed_mcu.o mtk_wed_wo.o
+ ifdef CONFIG_DEBUG_FS
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1143,4 +1143,5 @@
+ 	u16		vlan_tci;
+ 	u16		qid;
++	u8		to_ppe:1;
+ 	u8		gso:1;
+ 	u8		csum:1;
+@@ -1357,3 +1358,4 @@
+ 	struct mtk_ppe			*ppe[3];
++	struct rg_ppe			*rg_ppe;
+ 	struct rhashtable		flow_table;
+ 
+@@ -1528,3 +1530,10 @@
++struct mtk_mac *mt6890_ppe_mac(struct net_device *dev);
++bool mt6890_ppe_queue(struct net_device *dev, struct sk_buff *skb);
++void mt6890_ppe_rx(struct mtk_eth *eth, struct sk_buff *skb, u32 rxd4);
++void mt6890_ppe_init(struct mtk_eth *eth);
++void mt6890_ppe_start(struct mtk_eth *eth);
++void mt6890_ppe_stop(struct mtk_eth *eth);
++
+ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+ 		     void *type_data);
+ int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1612,3 +1612,5 @@
++	if (info->to_ppe)
++		data = PSE_PPE0_PORT << TX_DMA_FPORT_SHIFT_V2;
+ 	data |= TX_DMA_SWC_V2 |
+ 		QID_BITS_V2(eth->soc->qdma_v2 ? 0 : info->qid);	/* apply.py 21: MT6890 queue 0, as the vendor */
+ 	WRITE_ONCE(desc->txd4, data);
+@@ -1649,6 +1651,7 @@
+ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
+-		      int tx_num, struct mtk_tx_ring *ring, bool gso)
++		      int tx_num, struct mtk_tx_ring *ring, bool gso, bool to_ppe)
+ {
+ 	struct mtk_tx_dma_desc_info txd_info = {
++		.to_ppe = to_ppe,
+ 		.size = skb_headlen(skb),
+ 		.gso = gso,
+@@ -1770,4 +1773,4 @@
+ 	if (MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
+-		if (netif_xmit_stopped(txq) || !netdev_xmit_more())
++		if (to_ppe || netif_xmit_stopped(txq) || !netdev_xmit_more())
+ 			mtk_w32(eth, txd->txd2, soc->reg_map->qdma.ctx_ptr);
+ 	} else {
+@@ -1801,3 +1804,27 @@
++/* The caller holds page_lock. Only linear, non-GSO packets use this path.
++ * Restore the original skb on mapping failure for the nft software path.
++ */
++bool mt6890_ppe_queue(struct net_device *dev, struct sk_buff *skb)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_tx_ring *ring = &mac->hw->tx_ring;
++	struct net_device *in = skb->dev;
++	u16 queue = skb_get_queue_mapping(skb);
++
++	if (netif_xmit_stopped(netdev_get_tx_queue(dev, 0)) ||
++	    atomic_read(&ring->free_count) <= ring->thresh + 1)
++		return false;
++	skb->dev = dev;
++	skb_set_queue_mapping(skb, 0);
++	skb_push(skb, ETH_HLEN);
++	if (!mtk_tx_map(skb, dev, 1, ring, false, true))
++		return true;
++	skb_pull(skb, ETH_HLEN);
++	skb_set_queue_mapping(skb, queue);
++	skb->dev = in;
++	return false;
++}
++
+ static int mtk_cal_txd_req(struct mtk_eth *eth, struct sk_buff *skb)
+ {
+ 	int i, nfrags = 1;
+@@ -1893,3 +1920,3 @@
+-	if (mtk_tx_map(skb, dev, tx_num, ring, gso) < 0)
++	if (mtk_tx_map(skb, dev, tx_num, ring, gso, false) < 0)
+ 		goto drop;
+ 
+@@ -2284,4 +2311,5 @@
+ 		struct net_device *netdev;
+ 		u32 hash, reason;
++		bool ppe_return = false;
+ 		int mac = 0;
+ 
+@@ -2316,4 +2344,8 @@
+ 			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
++			if (eth->rg_ppe && (mac == PSE_QDMA_TX_PORT - 1 || mac == -1)) {
++				ppe_return = true;
++				mac = 0;
++			}
+ 		}
+ 
+ 		if (unlikely(mac < 0 || mac >= MTK_MAX_DEVS ||
+@@ -2413,4 +2445,8 @@
+ 		skb->dev = netdev;
+ 		bytes += skb->len;
++		if (ppe_return) {
++			mt6890_ppe_rx(eth, skb, trxd.rxd4);
++			goto skip_rx;
++		}
+ 
+ 		if (mtk_is_netsys_v3_or_greater(eth)) {
+@@ -3739,3 +3775,4 @@
++		mt6890_ppe_start(eth);
+ 		mtu = mtk_max_gmac_mtu(eth);
+ 		for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+ 			mtk_ppe_update_mtu(eth->ppe[i], mtu);
+@@ -3824,5 +3861,6 @@
+ 	if (!refcount_dec_and_test(&eth->dma_refcnt))
+ 		return 0;
++	mt6890_ppe_stop(eth);
+ 
+ 	for (i = 0; i < MTK_MAX_DEVS; i++)
+ 		mtk_gdm_config(eth, i, MTK_GDMA_DROP_ALL);
+@@ -4916,3 +4954,13 @@
++struct mtk_mac *mt6890_ppe_mac(struct net_device *dev)
++{
++	struct mtk_mac *mac;
++
++	if (!dev || dev->netdev_ops != &mtk_netdev_ops)
++		return NULL;
++	mac = netdev_priv(dev);
++	return mac->id < 2 && mac->hw->soc->qdma_v2 ? mac : NULL;
++}
++
+ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
+ {
+ 	const struct phylink_mac_ops *mac_ops = &mtk_phylink_ops;
+@@ -5458,3 +5506,5 @@
+ 	netif_napi_add(eth->dummy_dev, &eth->rx_napi, mtk_napi_rx);
++	platform_set_drvdata(pdev, eth);
++	mt6890_ppe_init(eth);
+ 
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+@@ -5474,3 +5524,2 @@
+-	platform_set_drvdata(pdev, eth);
+ 	if (!eth->soc->qdma_v2)
+ 		schedule_delayed_work(&eth->reset.monitor_work,
+--- a/drivers/misc/mediatek/ccmni/ccmni.c
++++ b/drivers/misc/mediatek/ccmni/ccmni.c
+@@ -25,3 +25,4 @@
+ #include <linux/netdevice.h>
++#include <linux/mt6890_ppe.h>
+ #include <linux/ethtool.h>
+ #include <linux/etherdevice.h>
+@@ -1360,3 +1361,9 @@
++bool mt6890_ccmni_rawip(const struct net_device *dev)
++{
++	return dev && dev->netdev_ops == &ccmni_netdev_ops && !IS_CCMNI_LAN(dev) &&
++	       dev->type == ARPHRD_RAWIP && !dev->header_ops;
++}
++
+ static const struct ethtool_ops ethtool_ops = {
+ 	.get_link_ksettings = get_link_ksettings,
+ };
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -8,3 +8,4 @@
+ #include <linux/netdevice.h>
++#include <linux/mt6890_ppe.h>
+ #include <net/ip.h>
+ #include <net/ip6_route.h>
+@@ -397,5 +398,7 @@
+ 	clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
+-	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
++	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags)) {
++		mt6890_ppe_forget(flow);
+ 		flow_offload_fixup_ct(flow);
++	}
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_teardown);
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -9,3 +9,4 @@
+ #include <linux/netdevice.h>
++#include <linux/mt6890_ppe.h>
+ #include <linux/if_ether.h>
+ #include <net/gso.h>
+@@ -409,4 +410,15 @@
+ 	flow_offload_refresh(flow_table, flow, false);
++
++	if (!ctx->offset && !skb->rg_ppe_accounted && nf_flowtable_hw_offload(flow_table)) {
++		bool account = flow_table->flags & NF_FLOWTABLE_COUNTER;
++		unsigned int len = skb->len;
++
++		if (mt6890_ppe_xmit(flow, dir, skb, account)) {
++			if (account)
++				nf_ct_acct_update(flow->ct, dir, len);
++			return -EINPROGRESS;
++		}
++	}
+ 
+ 	nf_flow_encap_pop(skb, tuplehash);
+ 	thoff -= ctx->offset;
+@@ -426,6 +438,7 @@
+ 
+-	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
++	if ((flow_table->flags & NF_FLOWTABLE_COUNTER) && !skb->rg_ppe_accounted)
+ 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
++	skb->rg_ppe_accounted = 0;
+ 
+ 	return 1;
+ }
+@@ -453,3 +466,5 @@
+ 	ret = nf_flow_offload_forward(&ctx, flow_table, tuplehash, skb);
++	if (ret == -EINPROGRESS)
++		return NF_STOLEN;
+ 	if (ret < 0)
+ 		return NF_DROP;
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -216,5 +216,8 @@
+ 				      u32 extra_jiffies)
+ {
+-	__nf_ct_refresh_acct(ct, ctinfo, extra_jiffies, skb->len);
++	/* A miss may outlive its nft flow. Still refresh the timeout but
++	 * do not charge the same bytes again on the ordinary IP path. */
++	__nf_ct_refresh_acct(ct, ctinfo, extra_jiffies,
++			     skb->rg_ppe_accounted ? 0 : skb->len);
+ }
+ 
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -2014,4 +2014,6 @@
+ 		if ((tmpl && !nf_ct_is_template(tmpl)) ||
+-		     ctinfo == IP_CT_UNTRACKED)
++		     ctinfo == IP_CT_UNTRACKED) {
++			skb->rg_ppe_accounted = 0;
+ 			return NF_ACCEPT;
++		}
+ 		skb->_nfct = 0;
+@@ -2081,4 +2083,5 @@
+ out:
++	skb->rg_ppe_accounted = 0;
+ 	if (tmpl)
+ 		nf_ct_put(tmpl);
+ 
+@@ -2114,4 +2117,5 @@
+ {
+-	nf_ct_acct_update(ct, CTINFO2DIR(ctinfo), skb->len);
++	if (!skb->rg_ppe_accounted)
++		nf_ct_acct_update(ct, CTINFO2DIR(ctinfo), skb->len);
+ 
+ 	return nf_ct_delete(ct, 0, 0);

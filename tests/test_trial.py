@@ -1,4 +1,4 @@
-"""Exercise the A-only trial guards without an ADB transport."""
+"""Exercise the A-slot trial guards with a confirmed B, without an ADB transport."""
 import hashlib
 import struct
 import unittest

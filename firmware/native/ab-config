@@ -33,7 +33,7 @@ directory() {
 directory /overlay
 directory /overlay/upper drwxr-xr-x
 directory "$base" drwx------
-regular "$base/transaction.json" private
+if absent "$marker"; then regular "$base/transaction.json" private; fi
 directory /etc
 # Preserve the final LF and reject additional output, even blank lines.
 reply=$(/rom/usr/sbin/rg-ab check-seed && printf .)

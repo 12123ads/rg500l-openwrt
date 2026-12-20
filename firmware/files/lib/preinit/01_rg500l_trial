@@ -6,6 +6,11 @@ rg500l_trial() {
 	# cycle the first MAC before netifd brings up the shared frame engine.
 	pi_preinit_no_failsafe=y
 	grep -qw bootslot=a /proc/cmdline || { reboot -f; return 1; }
+	# Arm DPMAIF before netifd or the vendor network agent starts the first call.
+	if [ -e /proc/device-tree/chosen/rg500l,ppe-forward-lab ]; then
+		echo Y >/sys/module/ccci_hif_all/parameters/trace_rx_ra ||
+			echo 'RG500L DPMAIF RA tracing unavailable' >/dev/kmsg
+	fi
 	(
 		echo 'RG500L trial started, returning in 300 seconds' >/dev/kmsg
 		sleep 300

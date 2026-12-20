@@ -3,7 +3,12 @@
 . /usr/share/libubox/jshn.sh
 umask 077
 dir=/tmp/rg500l
-at() { timeout 4 chroot /modemroot /usr/bin/mipc_wan_cli --at_cmd "$1" 2>/dev/null | tr -d '\r'; }
+at() {
+	(
+		flock 9 || exit 1
+		exec timeout -s KILL 4 chroot /modemroot /usr/bin/mipc_wan_cli --at_cmd "$1"
+	) 9>"$dir/at.lock" 2>/dev/null | tr -d '\r'
+}
 while sleep 5; do
 	[ "$(cat "$dir/modem" 2>/dev/null)" = ready ] || continue
 	pin=$(at 'AT+CPIN?' | awk '/^\+CPIN: / {print $2;exit}')

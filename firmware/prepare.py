@@ -1,4 +1,5 @@
 """Fetch an immutable OpenWrt checkout and local feed trees, separate from device data."""
+import os
 import subprocess
 import tarfile
 import tempfile
@@ -46,8 +47,8 @@ def fetch(name, revision, digest):
 
 
 def prepare():
-    from .full.build import guard
-    guard()
+    if os.environ.get("RG_FULL_PROFILE") or os.environ.get("RG_MODEL_BASE", "0") != "0":
+        raise RuntimeError("unsupported legacy build profile")
     if any(c.isspace() for c in str(TOP)):
         raise RuntimeError("OpenWrt needs a build path without spaces")
     for name, pair in SOURCES.items():

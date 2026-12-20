@@ -31,6 +31,34 @@ def device_tree():
     return subprocess.check_output(["dtc", "-q", "-I", "dts", "-O", "dtb", BOARD])
 
 
+USB3_LAB = b"rg500l,usb3-lab"
+ADB_LAB = b"rg500l,adb-lab"
+FORWARD_LAB = b"rg500l,ppe-forward-lab"
+RESTART_LAB = b"rg500l,normal-restart-lab"
+SIM_LAB = b"rg500l,sim-eint-lab"
+SIM_PROPERTY = b"mediatek,md-eint"
+
+
+USB_FFS = {"CONFIG_USB_CONFIGFS_F_FS=y", "CONFIG_USB_F_FS=y", "CONFIG_DMA_SHARED_BUFFER=y"}
+
+
+def check_adb(kernel, tree):
+    require(ADB_LAB not in tree and USB_FFS.issubset(image_config(kernel)),
+            "expected built-in FunctionFS without the old diagnostic profile")
+
+
+def check_usb3(kernel, tree, enabled):
+    require((USB3_LAB in kernel) == (USB3_LAB in tree) == enabled,
+            "RAM USB3 kernel and device tree mismatch")
+
+
+def nand_tree(tree):
+    require(not any(tag in tree for tag in (USB3_LAB, ADB_LAB, SIM_LAB, RESTART_LAB, FORWARD_LAB, b"rg500l,ppe-learn-lab",
+                                             b"rg500l,radio-thermal-lab")),
+            "RAM trial device tree not allowed on NAND")
+    return tree
+
+
 def image_config(data):
     require(data[56:60] == b"ARM\x64" and b"Linux version 6.18.67" in data,
             "unexpected ARM64 Image")
@@ -43,6 +71,8 @@ def image_config(data):
 
 
 def check_kernel(data, ram=True):
+    require(b"rg_med_register_owner" not in data and b"MED stop unconfirmed" not in data,
+            "unqualified MED-MCU transport is restricted to isolated builds")
     lines = image_config(data)
     features = """ARM64 RELOCATABLE ARCH_MEDIATEK COMMON_CLK_MT6890 MEDIATEK_WATCHDOG PSTORE_CONSOLE
         MTD_RAW_NAND MTD_NAND_MTK MTD_UBI MTD_UBI_BLOCK YAFFS_FS JFFS2_LZMA
@@ -75,7 +105,11 @@ def validated(boot, dtb):
 
 
 def verify(boot):
-    image = validated(boot, device_tree())
+    tree = device_tree()
+    image = validated(boot, tree)
+    check_usb3(image, tree, USB3_LAB in tree)
+    check_adb(image, tree)
+    require((SIM_LAB in tree) == (SIM_PROPERTY in image), "wrong SIM metadata profile")
     check_kernel(image)
     require(image == (kernel_dir() / "Image-initramfs").read_bytes(), "stale native Image")
     return image
@@ -86,7 +120,27 @@ def publish():
     OUT.mkdir(parents=True, exist_ok=True)
     image = (kernel_dir() / "Image-initramfs").read_bytes()
     check_kernel(image)
-    boot = sign(image, device_tree())
+    require((b"mt6890_ppe_xmit" in image) == (os.environ.get("RG_TRIAL_PPE") == "1"),
+            "RAM kernel PPE profile mismatch")
+    tree = device_tree()
+    require((SIM_LAB in tree) == (SIM_PROPERTY in image) ==
+            (os.environ.get("RG_TRIAL_SIM_EINT") == "1"), "RAM SIM profile mismatch")
+    check_usb3(image, tree, os.environ.get("RG_TRIAL_USB3") == "1")
+    from . import adb
+    check_adb(image, tree)
+    adb.check_initrd(image)
+    require((RESTART_LAB in image) == (RESTART_LAB in tree) ==
+            (os.environ.get("RG_TRIAL_RESTART") == "1"), "RAM restart profile mismatch")
+    probe = b"rg500l,ppe-learn-lab"
+    require((probe in tree) == (os.environ.get("RG_TRIAL_PPE_PROBE") == "1") and
+            (probe not in tree or probe in image), "RAM PPE diagnostic mismatch")
+    radio = b"rg500l,radio-thermal-lab"
+    require((radio in image) == (radio in tree) ==
+            (os.environ.get("RG_TRIAL_RADIO_THERMAL") == "1"), "RAM radio thermal profile mismatch")
+    require((FORWARD_LAB in tree) ==
+            (os.environ.get("RG_TRIAL_PPE") == "1" and probe not in tree and radio not in tree),
+            "RAM forwarding profile mismatch")
+    boot = sign(image, tree)
     with tempfile.TemporaryDirectory(dir=OUT) as stage:
         path = Path(stage)/"Image"
         path.write_bytes(verify(boot))

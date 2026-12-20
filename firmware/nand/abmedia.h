@@ -12,6 +12,9 @@ int ab_check_template(const struct ab_slot *slot, int template_fd);
  * and excludes concurrent changes. Checks both atomic tables and logical
  * root, not UBIFS contents. */
 int ab_check_installed(const struct ab_slot *slot, int fd);
+/* Mounted active root only. Skips unused data pages and ordinary UBIFS
+ * payloads. Never use for write preflight or as a UBIFS health check. */
+int ab_check_active_root(const struct ab_slot *slot, int fd);
 /* Call ab_check_payloads first. seed is an absolute private, frozen directory
  * prepared locally by the transaction owner, never extracted from the bundle.
  * output must be absent in a private directory outside seed. digest covers

@@ -34,7 +34,10 @@ proto_rg500l_teardown() {
 	[ "$interface" = wan ] && [ -n "$ERROR" ] || return 0
 	case "$(cat /tmp/rg500l/wan 2>/dev/null)" in
 		connecting|online)
-			timeout -s KILL 3 chroot /modemroot /usr/bin/ql_datacall --data_call_deact 1 >/dev/null 2>&1 || :
+			# A stopped modem already dropped the context; deactivating
+			# now could land on the next call.
+			[ "$(cat /tmp/rg500l/modem 2>/dev/null)" = ready ] &&
+				timeout -s KILL 3 chroot /modemroot /usr/bin/ql_datacall --data_call_deact 1 >/dev/null 2>&1 || :
 			echo offline >/tmp/rg500l/wan;;
 	esac
 }

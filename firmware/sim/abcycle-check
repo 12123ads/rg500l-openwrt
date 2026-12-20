@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 umask 077
-if [ "${1-}" = --prepare-virtual ]; then
+if [ "${1-}" = --prepare-virtual ] || [ "${1-}" = --prepare-factory ]; then
     [ "$#" = 4 ]
     case "$3:$4" in a:ab-a|a:ab-rollback|b:ab-b) ;; *) exit 1 ;; esac
     set -C
     # Retain the production parser and timer, with /rom already mounted.
     sed -e "s/@SLOT@/$3/g;s/@ACTION@/$4/g" -e 's,6</ ,6</rom ,' \
+        -e 's,< /etc/rg500l/release,< /rom/etc/rg500l/release,' \
         -e 's,6</rom </dev/null >/dev/null,6</rom </dev/null >/dev/console,' \
         -e '/^rg_ab_timer() {/a\
     echo "ABCYCLE TIMER armed"' \
@@ -19,21 +20,20 @@ if [ "${1-}" = --prepare-virtual ]; then
         sleep 15\
         exec /rom/usr/sbin/rg-ab timeout "$1" "$2" ;;\
     esac' firmware/nand/01_rg500l_ab >"$2/hook"
-    # Keep the actual write, snapshot, interrupted-page and resume logic.
+    # Keep production writes and inject faults at the device boundary.
+    numbers='s/mtd_num","29"/mtd_num","7"/;s/mtd_num","42"/mtd_num","11"/'
+    [ "$1" != --prepare-factory ] || numbers=''
     sed -e '/^static int nand_open(/,/^}/d' \
         -e 's/TEXT(ATTR "name","misc");/virtual_guard();/' \
-        -e 's/!padded(fd,base)/!virtual_pinned(fd,base)/' \
-        -e 's/mtd_num","29"/mtd_num","7"/;s/mtd_num","42"/mtd_num","11"/' \
+        -e "$numbers" \
         -e 's/now.uptime=ts.tv_sec;/now.uptime=virtual_time(ts.tv_sec);/' \
         -e 's/commit_block(j,image);/virtual_commit(j,image,next);/' \
         -e 's/pwrite(fd,buf+k,PAGE,off+k)/virtual_page(fd,buf+k,off+k)/' \
         -e 's/!close(fd) \&\& !syscall(SYS_sync)/!close(fd) \&\& !virtual_sync()/' \
         -e '/^int ab_restart(/,$d' firmware/nand/abio.c >"$2/virtual-io.inc"
     sed -n -e '/^static size_t read_small(/,/^}/p' \
-        -e '/^static void line(/,/^}/p' -e '/^static void begin_hash(/,/^}/p' \
-        -e '/^static void end_hash(/,/^}/p' -e '/^static void verify_b(/,/^}/p' \
+        -e '/^static void line(/,/^}/p' \
         -e '/^static int record_ok(/,/^}/p' -e '/^static int release_info(/,/^}/p' \
-        -e '/^static int damaged_table(/,/^}/p' -e '/^static void failed_root(/,/^}/p' \
         -e '/^static int download_ok(/,/^}/p' -e '/^static int listener(/,/^}/p' \
         -e '/^static void sockets(/,/^}/p' \
         -e '/^static void services(/,${

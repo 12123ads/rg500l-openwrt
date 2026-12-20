@@ -6,6 +6,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 
 ROOT = "edf343d880317d38c6cd9ba2ab77505156045024cd6cfdb0a7addda997bebe68"
 IMAGE = "051e3c5a1d927b9c756a339e62ed04124d9e3f54246c66fb3202ecffeae26a87"
+FACTORY_013424 = "91cdfb7990b480449659bbc8db3a5bdf1279c95ad1121603bba7e99e24a92e0b"
 MARK = bytes.fromhex("88168858")
 PSS = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
 OID = bytes.fromhex("06076086769316")
@@ -51,9 +52,13 @@ def der_items(raw):
 
 
 def certificates(block, *, last=True):
+    return _certificates(block, (ROOT, IMAGE), last=last)
+
+
+def _certificates(block, keyids, *, last):
     cursor = 0
     certs = []
-    for num, keyid in enumerate((ROOT, IMAGE), 1):
+    for num, keyid in enumerate(keyids, 1):
         require(len(block) >= cursor + 512 and block[cursor:cursor+4] == MARK and
                 block[cursor+8:cursor+40].rstrip(b"\0") == f"cert{num}".encode(), "bad cert wrapper")
         if num == 2:
@@ -79,7 +84,16 @@ def certificates(block, *, last=True):
 
 
 def check_pair(pair, payload, header, *, last=True):
-    _, cert2 = certificates(pair, last=last)
+    _check_pair(pair, payload, header, (ROOT, IMAGE), last=last)
+
+
+def check_013424_pair(pair, payload, header):
+    """Verify original 013424 evidence under its separate factory trust anchor."""
+    _check_pair(pair, payload, header, (FACTORY_013424, FACTORY_013424), last=True)
+
+
+def _check_pair(pair, payload, header, keyids, *, last):
+    _, cert2 = _certificates(pair, keyids, last=last)
     attrs = cert2[3]
     require(attrs[OID+b"\x02\x01"][1] == b"\0" + sha(payload), "payload hash")
     expected = sha(header) if header else b"\0"

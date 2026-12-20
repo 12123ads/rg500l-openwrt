@@ -1,0 +1,12 @@
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -1033,6 +1033,9 @@
+ #endif
+ 	__u8			unreadable:1;
+ 	__u8			tc_depth:2;
++	/* MT6890 RAM trial only. An original frame returned by PPE has
++	 * already contributed to this ingress flow's software counters. */
++	__u8			rg_ppe_accounted:1;
+ #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
+ 	__u16			tc_index;	/* traffic control index */
+ #endif

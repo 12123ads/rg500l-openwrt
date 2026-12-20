@@ -1,0 +1,60 @@
+--- a/drivers/mtd/nand/raw/mtk_nand.c
++++ b/drivers/mtd/nand/raw/mtk_nand.c
+@@ -540,5 +540,5 @@
+ 
+ #define RG_MISC		3
+-#define RG_ROOTFS_A	29
++#define RG_ROOTFS_B	42
+ 
+ /* Check before splitting requests, and again before issuing bus cycles. */
+@@ -1796,5 +1796,5 @@
+ 	    !mt6880_resident_range(to, ops->len))
+ 		return -EROFS;
+-	/* Outside misc and rootfs_a, the BBT can contain bad blocks. */
++	/* Outside misc and rootfs_b, the BBT can contain bad blocks. */
+ 	for (block = round_down(to, SZ_256K); block < (u64)to + ops->len;
+ 	     block += SZ_256K)
+@@ -1864,5 +1864,5 @@
+ 	}
+ 	return index == ARRAY_SIZE(mt6880_parts) && end == 0x3ff00000 &&
+-	       mt6880_parts[RG_MISC].writable && mt6880_parts[RG_ROOTFS_A].writable;
++	       !mt6880_parts[RG_MISC].writable && mt6880_parts[RG_ROOTFS_B].writable;
+ }
+ 
+@@ -1952,5 +1952,5 @@
+ 
+ 	return mt6880_ubi_blocks_ok(mtd, buf, &mt6880_parts[RG_MISC]) &&
+-	       mt6880_ubi_blocks_ok(mtd, buf, &mt6880_parts[RG_ROOTFS_A]);
++	       mt6880_ubi_blocks_ok(mtd, buf, &mt6880_parts[RG_ROOTFS_B]);
+ }
+ 
+@@ -1998,6 +1998,6 @@
+ 			return false;
+ 
+-		if (len == sizeof("bootslot=a") - 1 &&
+-		    !memcmp(start, "bootslot=a", len))
++		if (len == sizeof("bootslot=b") - 1 &&
++		    !memcmp(start, "bootslot=b", len))
+ 			bootslot++;
+ 		else if (mt6880_ubi_arg(start, len, "bootslot="))
+@@ -2024,10 +2024,11 @@
+ 	mtd->_panic_write = NULL;
+ 
+-	if (of_find_property(np, "rg500l,scratch-test", NULL) ||
++	if (of_find_property(np, "rg500l,resident", NULL) ||
++	    of_find_property(np, "rg500l,scratch-test", NULL) ||
+ 	    of_find_property(np, "rg500l,ubi-test", NULL)) {
+ 		dev_warn(mtd->dev.parent, "resident rejected: test selector present\n");
+ 		return;
+ 	}
+-	if (!of_find_property(np, "rg500l,resident", &len))
++	if (!of_find_property(np, "rg500l,peer-trial", &len))
+ 		return;
+ 	if (len) {
+@@ -2059,5 +2060,5 @@
+ 	chip->options &= ~NAND_ROM;
+ 	mtd->flags = MTD_CAP_NANDFLASH;
+-	dev_warn(mtd->dev.parent, "RG-RESIDENT factory MTD policy\n");
++	dev_warn(mtd->dev.parent, "RG-PEER read-only A and misc\n");
+ }
+ 

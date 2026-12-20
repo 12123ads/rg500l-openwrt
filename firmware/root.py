@@ -75,9 +75,9 @@ def verify(ubi_image, signature):
     return hashlib.sha256(volume).hexdigest()
 
 
-def signed(squash):
+def signed(squash, *, peer=False):
     raw = make_ubi(squash)
-    _, template = ubi.original("a")
+    _, template = ubi.original("b" if peer else "a")
     signer=mtk.TestSigner(TOP/"private/keys")
     sig = signer.sign_pair(template, ubi.payload(ubi.root_volume(raw, fresh=True)), b"")
     return raw, sig, verify(raw,sig)

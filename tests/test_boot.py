@@ -35,53 +35,23 @@ class Inputs(unittest.TestCase):
     def test_sources(self):
         names = set(sourcekit.manifest())
         required = {
-            "firmware/full/build.py",
-            "firmware/full/config.sh",
-            "firmware/full/early.py",
-            "firmware/full/inputs.py",
-            "firmware/full/install.py",
-            "firmware/full/lkverify.h",
-            "firmware/full/luci.patch",
-            "firmware/full/platform.sh",
-            "firmware/full/procd-failure.patch",
-            "firmware/full/production.py",
-            "firmware/full/rg-full-restore",
-            "firmware/full/rgfull.c",
-            "firmware/full/rgfull.h",
-            "firmware/full/spflash.py",
-            "firmware/full/stage2.patch",
-            "firmware/full/sysupgrade.patch",
-            "firmware/full/verify.c",
-            "firmware/full/write.c",
-            "firmware/fullimage.py",
-            "firmware/nand/aonlyboot.h",
-            "firmware/nand/mt6880-aonly.patch",
-            "firmware/nand/persistboot-aonly.patch",
-            "firmware/sim/full.py",
-            "firmware/sim/fullguest.py",
-            "firmware/sim/fullinit.c",
-            "firmware/sim/fullweb.py",
+            "firmware/abrelease.py", "firmware/abdiff.py", "firmware/nand/abmanifest.c",
+            "firmware/nand/abmanifest.h", "tests/test_abrelease.py", "tests/test_abdiff.py",
+            "tests/test_abmanifest.py",
+            "firmware/COMPARISON.md", "firmware/EL2_FAILURE.md",
+            "tests/test_dpmaif_tx.py", "tests/test_dpmaif_queues.py",
+            "firmware/luci_root.py", "tests/test_luci_root.py",
+            "firmware/packages/luci-app-rg500l/files/www/luci-static/resources/rg500l/link.js",
+            "firmware/abbackup.py", "firmware/dual.py", "firmware/MODEL.md", "firmware/model.pub",
+            "firmware/full/early.py", "firmware/full/inputs.py", "firmware/full/install.py",
+            "firmware/full/qualification.py", "firmware/full/runtime.py", "firmware/full/spflash.py",
+            "firmware/fullimage.py", "firmware/nand/persistboot-model.patch",
+            "firmware/sim/expanded.py", "firmware/sim/fullinit.c", "firmware/persistcheck.py",
             "firmware/target/procd-download.patch",
-            "tests/fullguard.c",
-            "tests/fullprocd.c",
-            "tests/fullverify.c",
-            "tests/fullwrite.c",
-            "tests/test_download.py",
-            "tests/test_fullcli.py",
-            "tests/test_fullearly.py",
-            "tests/test_fullguard.py",
-            "tests/test_fullguest.py",
-            "tests/test_fullimage.py",
-            "tests/test_fullinit.py",
-            "tests/test_fullinputs.py",
-            "tests/test_fullinstall.py",
-            "tests/test_fullluci.py",
-            "tests/test_fullprocd.py",
-            "tests/test_fullsim.py",
-            "tests/test_fullspflash.py",
-            "tests/test_fullupgrade.py",
-            "tests/test_fullverify.py",
-            "tests/test_fullwrite.py",
+            "tests/preloader.S", "tests/test_preloader.py", "tests/test_download.py",
+            "tests/test_abbackup.py", "tests/test_qualification.py", "tests/test_persistcheck.py",
+            "tests/test_fullearly.py", "tests/test_fullinit.py", "tests/test_fullimage.py",
+            "tests/test_fullinputs.py", "tests/test_fullspflash.py", "tests/test_model_runtime.py",
             "Makefile", "README.md", "ROADMAP.md",
             "kernel/device", "kernel/inputs.sha256", "kernel/rg500l.dts",
             "kernel/ab256.dtsi", "kernel/mtk.py", "kernel/trial.py",
@@ -99,6 +69,13 @@ class Inputs(unittest.TestCase):
         self.assertFalse(required - names)
         local = ("private/", "work/", "dist/", ".tools/")
         self.assertFalse({name for name in names if name.startswith(local)})
+        excluded = {".git", "node_modules", "htdocs", ".npm-fwa-temp", "admin.pass", "admin",
+                    "private", ".npmrc", "39Wrt-SoftwarePackage", "workspaces"}
+        for name in names:
+            path = Path(name)
+            self.assertFalse(path.is_absolute() or ".." in path.parts or excluded.intersection(path.parts), name)
+            self.assertFalse(name.startswith("firmware/webui/"), name)
+        self.assertTrue({"firmware/panel.py", "tests/test_panel.py"}.isdisjoint(names))
 
 
 class Board(unittest.TestCase):
@@ -144,6 +121,19 @@ class Board(unittest.TestCase):
         table = payload[4096:4096 + len(dtb) + 64]
         sections = kernel + struct.pack("<4I", len(kernel), 0, 0, 0) + table + struct.pack("<I", len(table))
         self.assertEqual(hashlib.sha1(sections, usedforsecurity=False).digest(), header[576:596])
+
+    def test_android_boot_v2_kernel_addr(self):
+        kernel = b"K" * 2049
+        dtb = pack.device_tree()
+        default, default_payload = pack.unsigned(kernel, dtb)
+        header, payload = pack.unsigned(kernel, dtb, kernel_addr=0x40200000)
+        self.assertEqual(struct.unpack_from("<I", default, 12), (0x40080000,))
+        self.assertEqual(struct.unpack_from("<I", header, 12), (0x40200000,))
+        self.assertEqual(header[:12], default[:12])
+        self.assertEqual(header[16:], default[16:])
+        self.assertEqual(payload, default_payload)
+        with self.assertRaises(ValueError):
+            pack.unsigned(kernel, dtb, kernel_addr=1 << 32)
 
     def test_reject_bad_headers(self):
         for raw in (b"", bytes(4096), bytes(pack.BOOT_SIZE)):

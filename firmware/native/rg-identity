@@ -1,0 +1,48 @@
+#!/bin/sh /etc/rc.common
+START=10
+boot() (
+    set -eu
+    umask 077
+    mkdir -p /tmp/rg500l
+    rm -f /tmp/rg500l/management-ready
+    [ "$(cat /rom/etc/rg500l/model)" = "$(printf 'cellular\ngeneric\n7')" ]
+    cmp -s /rom/etc/rg500l/model /etc/rg500l/model
+    for f in /etc/rg500l-restore /etc/rg500l-restore.failed /etc/rg500l-restore.running /tmp/sysupgrade.tgz /sysupgrade.tgz; do
+        [ ! -e "$f" ] && [ ! -L "$f" ]
+    done
+    [ "$(uci -q get network.usb.proto)" = static ]
+    [ "$(uci -q get network.usb.device)" = usb0 ]
+    [ "$(uci -q get network.usb.ipaddr)" = 192.168.77.1 ]
+    [ "$(uci -q get firewall.usb.input)" = ACCEPT ]
+    changes=$(uci changes)
+    [ -z "$changes" ]
+    . /rom/lib/rg500l/config.sh
+    rg_identity
+    # Filter by ingress even when cellular traffic targets a local address.
+    nft -f - <<'NFT'
+table inet rg_management {
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "lo" accept
+        iifname "usb0" accept
+        iifname "br-lan" accept
+        tcp dport { 22, 80, 443 } drop
+    }
+}
+NFT
+    tmp=$(mktemp /etc/config/.dropbear.XXXXXXXX)
+    cat >"$tmp" <<'CFG'
+config dropbear
+    option Port '22'
+    option PasswordAuth 'on'
+    option RootPasswordAuth 'on'
+    option RootLogin 'on'
+CFG
+    if cmp -s "$tmp" /etc/config/dropbear; then
+        rm "$tmp"
+    else
+        mv "$tmp" /etc/config/dropbear
+    fi
+    uci -q export dropbear >/dev/null
+    touch /tmp/rg500l/management-ready
+)

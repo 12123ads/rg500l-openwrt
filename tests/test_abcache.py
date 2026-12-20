@@ -27,7 +27,7 @@ int main(int argc,char **argv)
     if (!strcmp(argv[1],"capture")) return ab_capture(hash)!=0;
     if (!strcmp(argv[1],"marker")) return ab_applied(batch,hash)!=0;
     if (!strcmp(argv[1],"freeze")) {
-        struct ab_package p;
+        struct ab_package p={.source=AB_DROP};
         if (ab_verify_open(AB_DROP,AB_KEY,&p.r,&p.f)) return 2;
         int rc=ab_incoming(&p);
         ab_close_payloads(&p.f);
@@ -47,15 +47,26 @@ int main(int argc,char **argv)
     strcpy(t.manifest_sha256,r.manifest_sha256);
     strcpy(t.config_sha256,hash);
     strcpy(t.boot_id,l.id);
-    if (!strcmp(argv[1],"seed")) {
-        struct ab_package p;
-        if (ab_verify_open(AB_CURRENT,AB_KEY,&p.r,&p.f)) return 2;
+    int upgrade=!strcmp(argv[1],"upgrade-seed");
+    if (upgrade || !strcmp(argv[1],"seed") || !strcmp(argv[1],"standby")) {
+        struct ab_package p={.source=upgrade?AB_DROP:AB_CURRENT};
+        struct ab_release previous;
+        if (ab_verify_open(p.source,AB_KEY,&p.r,&p.f) ||
+            ab_verify_cached_manifest(AB_CURRENT,AB_KEY,&previous)) return 2;
         strcpy(l.batch,p.r.batch);
         strcpy(t.batch,p.r.batch);
         strcpy(t.manifest_sha256,p.r.manifest_sha256);
-        strcpy(t.phase,"pending");
-        strcpy(t.control,"0e0001000f050000");
-        int rc=ab_receipt(&l,&p.r,hash) || seed_package("state/seed",&p,&p.r,&t);
+        int factory=p.r.version==2;
+        l.serial=t.serial=p.r.serial;
+        if (upgrade) {
+            strcpy(t.purpose,"upgrade");
+            strcpy(t.phase,"pending");
+            strcpy(t.control,"0e0201000f030000");
+        } else {
+            strcpy(t.phase,factory?"standby":"pending");
+            strcpy(t.control,factory?"0f0001000e000000":"0e0001000f050000");
+        }
+        int rc=(!factory && ab_receipt(&l,&p.r,hash)) || seed_package("state/seed",&p,&previous,&t);
         char state[2];
         if (!rc && (readlink("state/seed/.fs_state",state,2)!=1 || state[0]!='2')) rc=1;
         ab_close_payloads(&p.f);
@@ -124,16 +135,63 @@ class Cache(unittest.TestCase):
                 self.assertEqual(leaf.read_bytes(), copy.read_bytes())
         self.assertEqual(list(self.state.iterdir()), [dest])
 
-    def test_repair_seed(self):
-        fixtures.Manifest.setUp(self)
-        current = self.state / "current"
-        shutil.copytree(self.tree, current)
+    def seed_export(self):
         seed = self.state / "seed"
         seed.mkdir(0o700)
         command = self.d / "export"
         command.write_text('#!/bin/sh\nset -e\nif [ "$1" = export ]; then '
                            '/bin/mkdir -m 700 "$2"; fi\necho ' + "c"*64 + "\n")
         command.chmod(0o700)
+        return seed
+
+    def test_factory_cache_and_seed(self):
+        fixtures.Manifest.setUp(self)
+        vendor = fixtures.VENDOR_INFO
+        fixtures.put(self.tree / "vendor_info", vendor)
+        produce = fixtures.Manifest.produce.__func__
+        previous = produce(type(self), serial=10)
+        self.sign(previous)
+        current = self.state / "current"
+        shutil.copytree(self.tree, current)
+        files = {"MCF_OTA_2.img": b"mcf-two", "loader_ext-r12.img": b"new loader"}
+        (self.tree / "payload").mkdir(0o700)
+        for leaf, blob in files.items():
+            fixtures.put(self.tree / "payload" / leaf, blob)
+        self.sign(produce(type(self), serial=12, payloads=files))
+        self.check("freeze")
+        incoming = self.state / "incoming"
+        self.assertEqual((incoming / "vendor_info").read_bytes(), vendor)
+        shutil.rmtree(incoming)
+        seed = self.seed_export()
+        self.check("upgrade-seed")
+        target = seed / "rg-ab"
+        self.assertEqual((target / "previous/manifest.json").read_bytes(), previous)
+        self.assertFalse((target / "previous/vendor_info").exists())
+        self.assertEqual((target / "current/vendor_info").read_bytes(), vendor)
+        # Boot the provisioned target and build the standby without the OTA.
+        shutil.rmtree(self.tree / "payload")
+        shutil.rmtree(current)
+        (target / "current").rename(current)
+        shutil.rmtree(seed)
+        seed = self.seed_export()
+        self.check("standby")
+        state = seed / "rg-ab"
+        self.assertFalse((state / "peer").exists())
+        self.assertEqual({f.name for f in (state / "previous").iterdir()},
+                         {"manifest.json", "manifest.sig"})
+        cached = state / "current"
+        self.assertEqual((cached / "vendor_info").read_bytes(), vendor)
+        self.assertEqual({p.relative_to(cached) for p in cached.rglob("*")},
+                         {p.relative_to(current) for p in current.rglob("*")})
+        for leaf, blob in files.items():
+            self.assertEqual((cached / "payload" / leaf).read_bytes(), blob)
+            self.assertFalse(os.path.samefile(cached / "payload" / leaf, current / "payload" / leaf))
+
+    def test_repair_seed(self):
+        fixtures.Manifest.setUp(self)
+        current = self.state / "current"
+        shutil.copytree(self.tree, current)
+        seed = self.seed_export()
         self.check("seed")
         state = seed / "rg-ab"
         self.assertEqual((state / "peer").read_bytes(), (self.state / "receipt").read_bytes())

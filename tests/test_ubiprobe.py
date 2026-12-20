@@ -73,3 +73,71 @@ class DeviceTree(unittest.TestCase):
         table.write_bytes(table.read_bytes().replace(b"read-only;", b"", 1))
         with self.assertRaisesRegex(ValueError, "AB256"):
             ubiprobe.tree("verify")
+
+
+class ResidentDrivers(unittest.TestCase):
+    def test_cached_dpmaif_mmio(self):
+        from tests.test_nand_ubi import run_c
+        WORK.mkdir(exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=WORK) as name:
+            tmp = Path(name)
+            port = Path("drivers/misc/mediatek/eccci/port")
+            dma = Path("drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c")
+            dvfs = Path("drivers/soc/mediatek/mtk-dvfsrc-mt6890.c")
+            registers = Path("drivers/misc/mediatek/eccci/mt6890/ap_md_reg_dump.c")
+            ports = (port / "port_cfg.c", port / "port_rpc.c", port / "port_proxy.c")
+            for src in (dma, dvfs, registers, *ports):
+                cached = tmp / src
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                cached.write_text("stale")
+                cached.with_suffix(".o").write_bytes(b"old object")
+            header = dma.with_suffix(".h")
+            (tmp / header).write_text("stale queue layout")
+            ubiprobe.refresh_resident_drivers(tmp)
+            self.assertEqual((tmp / header).read_bytes(), (TOP / "kernel/src" / header).read_bytes())
+            for src in (dma, dvfs, registers, *ports):
+                self.assertEqual((tmp / src).read_bytes(), (TOP / "kernel/src" / src).read_bytes())
+                self.assertFalse((tmp / src).with_suffix(".o").exists())
+            code = (tmp / dma).read_text()
+            body = code[code.index("static void dpmaif_dump_register("):
+                        code.index("void dpmaif_dump_reg(void)")]
+            self.assertNotIn("ccci_util_mem_dump(", body)
+            self.assertIn("dpmaif_pd_wdma_base, 0x58 + 4", body)
+            helper = code[code.index("static void dpmaif_dump_mmio("):
+                          code.index("static void dpmaif_dump_register(")]
+            run_c(tmp, r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint32_t u32;
+#define __iomem
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define IS_ALIGNED(n,a) (!((n)% (a)))
+static void ccci_dump_write(int id, int t, int f, const char *format, ...)
+{
+    (void)id; (void)t; (void)f; (void)format;
+}
+static int pos, limit;
+static unsigned int read32(void *base, int off)
+{
+    assert(base == (void *)0x1000 && !(off & 3) && off == pos && off+4 <= limit);
+    pos += 4;
+    return pos;
+}
+#define dpmaif_read32 read32
+""" + helper + r"""
+int main(void)
+{
+    int lengths[] = {4, 12, 16, 0x5c, 0xc4, 0x200};
+    for (unsigned i=0; i<ARRAY_SIZE(lengths); i++) {
+        pos=0; limit=lengths[i];
+        dpmaif_dump_mmio(0,5,(void *)0x1000,limit);
+        assert(pos==limit);
+    }
+    pos=0;
+    dpmaif_dump_mmio(0,5,NULL,4);
+    dpmaif_dump_mmio(0,5,(void *)0x1001,4);
+    dpmaif_dump_mmio(0,5,(void *)0x1000,15);
+    assert(!pos);
+}
+""")

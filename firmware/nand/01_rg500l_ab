@@ -6,6 +6,15 @@ rg_ab_state() {
 		b) peer="${2%????????}" active="${2#????????}" ;;
 		*) return 1 ;;
 	esac
+	if [ "${3:-8}" -ge 10 ]; then
+		case "$active:$peer" in
+			0f0[0-6]0000:0e0[0-6]0100) echo pending ;;
+			0f0[0-6]0100:0e0[0-6]0100) echo confirmed ;;
+			0f0[0-6]010[02]:0e0[0-6]0000) echo recovery ;;
+			*) return 1 ;;
+		esac
+		return 0
+	fi
 	case "$active:$peer" in
 		0f0[56]0000:0e000100) echo pending ;;
 		0f0[0-6]0100:0e0[0-6]0100) echo confirmed ;;
@@ -15,7 +24,7 @@ rg_ab_state() {
 }
 
 rg_ab_begin() {
-	local first copy block attr value control state boot
+	local first copy block attr value control state boot serial
 	flock -x 9 || return 1
 	awk '{ for (i=1; i<=NF; i++) if ($i ~ /^bootslot=/) {
 		slots++; if ($i == "bootslot=@SLOT@") correct++
@@ -34,12 +43,13 @@ rg_ab_begin() {
 	control="${first%????????????????????????????????}"
 	[ "${control%????????????????}" = 00414230ffffffff ] || return 1
 	control="${control#????????????????}"
-	state="$(rg_ab_state @SLOT@ "$control")" || return 1
+	read -r serial < /etc/rg500l/release || return 1
+	state="$(rg_ab_state @SLOT@ "$control" "$serial")" || return 1
 	[ '@ACTION@' != ab-rollback ] || [ "$state" = pending ] || return 1
 	read -r boot < /proc/sys/kernel/random/boot_id || return 1
 	printf '%s\n' "$state" > /tmp/rg500l-resident-state.$$ &&
 		mv /tmp/rg500l-resident-state.$$ /tmp/rg500l-resident-state || return 1
-	[ "$state" != pending ] || printf '%s %s\n' "$boot" "$control"
+	[ "$serial" -ge 10 ] || [ "$state" != pending ] || printf '%s %s\n' "$boot" "$control"
 }
 
 # /proc/uptime includes suspend time. Recheck after waking and round up.

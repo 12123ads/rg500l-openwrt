@@ -1,0 +1,88 @@
+#!/bin/sh
+# PID 1 in the dummy_hcd guest. Never attach a physical USB controller.
+set -eu
+export PATH=/bin HOME=/tmp
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+trap 'echo RG-ADB-FAILED; cat /proc/net/tcp /proc/net/dev; poweroff -f' EXIT
+[ "$(cat /proc/device-tree/model)" = linux,dummy-virt ]
+mkdir -p /dev/pts /run/netns /var/run/netns /etc/netns /etc/rg500l /root
+mount -t devpts devpts /dev/pts
+ifconfig lo up
+echo 02:00:00:00:00:01 >/etc/rg500l/usb0
+echo 02:00:00:00:00:02 >/etc/rg500l/host
+. /etc/init.d/rg-usb
+# Run the command supplied to procd directly. Exercise both ACM settings.
+uci() { echo "$at"; }
+procd_open_instance() { :; }
+procd_set_param() {
+    if [ "$1" = command ]; then
+        shift
+        "$@" &
+        worker=$!
+    fi
+}
+procd_close_instance() { :; }
+client() { LD_LIBRARY_PATH=/client/usr/lib:/lib "$@"; }
+adb() { client /client/usr/bin/adb "$@"; }
+ip() { client /client/sbin/ip "$@"; }
+ecm() {
+    for i in $(seq 1 8); do
+        [ ! -d /sys/class/net/usb1 ] || break
+        sleep 1
+    done
+    ip netns add pc
+    ip link set usb1 netns pc
+    ifconfig usb0 192.0.2.1 up
+    ip -n pc addr add 192.0.2.2/24 dev usb1
+    ip -n pc link set usb1 up
+    ping -c 1 -W 3 192.0.2.2
+    ip -n pc link set usb1 netns 1
+    ip netns del pc
+    echo RG-ECM-DATA
+}
+
+at=0
+if grep -qw rg_at=1 /proc/cmdline; then at=1; fi
+start_service
+base=/sys/kernel/config/usb_gadget/rg
+ecm
+[ "$at" = 0 ] || test -L "$base/configs/c.1/acm.GS0"
+cat /sys/class/udc/dummy_udc.0/current_speed
+test -L "$base/configs/c.1/ffs.adb"
+# The only ADB server in this VM is started below, on loopback.
+if grep -q ' 0A ' /proc/net/tcp /proc/net/tcp6; then exit 1; fi
+adb devices -l
+LD_LIBRARY_PATH=/client/usr/lib:/lib timeout 10 /client/usr/bin/adb -d wait-for-device
+adb -d shell 'id; uname -r; id -u >/tmp/shell-uid; echo shell-ok >/tmp/reply'
+grep -qx 0 /tmp/shell-uid
+grep -qx shell-ok /tmp/reply
+dd if=/dev/urandom of=/tmp/sent bs=4096 count=3
+adb -d push /tmp/sent /tmp/received
+cmp /tmp/sent /tmp/received
+adb -d pull /tmp/received /tmp/returned
+cmp /tmp/sent /tmp/returned
+adb kill-server
+kill "$(cat /tmp/rg500l/adbd.pid)"
+wait "$worker" || :
+[ ! -L "$base/configs/c.1/ffs.adb" ]
+[ "$(cat "$base/UDC")" = dummy_udc.0 ]
+ecm
+/usr/libexec/rg-adb dummy_udc.0 &
+worker=$!
+# A second host identity must not depend on the first client's keys.
+export HOME=/tmp/host2
+mkdir "$HOME"
+LD_LIBRARY_PATH=/client/usr/lib:/lib timeout 10 /client/usr/bin/adb -d wait-for-device
+adb -d shell 'echo again >/tmp/reconnect'
+grep -qx again /tmp/reconnect
+test -s /tmp/.android/adbkey.pub
+test -s "$HOME/.android/adbkey.pub"
+if cmp /tmp/.android/adbkey.pub "$HOME/.android/adbkey.pub" >/dev/null; then exit 1; fi
+adb kill-server
+kill "$worker"
+wait "$worker"
+echo RG-ADB-PASS
+trap - EXIT
+poweroff -f

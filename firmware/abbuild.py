@@ -56,7 +56,7 @@ def program(folder, name, sources, *, flags=(), libs=()):
 def _boot(folder, old, slot, volume, serial, batch, *, rollback=False):
     folder.mkdir(mode=0o700)
     rd = dual.release_initramfs(folder, ubi.payload(volume), volume, slot, rollback=rollback)
-    kernel = ubiprobe.link_release_kernel(folder, rd, old, slot, rollback=rollback)
+    kernel = ubiprobe.link_release_kernel(folder, rd, old, slot, serial=serial, rollback=rollback)
     key = fullimage.sha(kernel)
     pre = fullimage.sha(upgrade.read(folder / "preinit", 32768))
     tree = early.release_tree(key, volume, slot, serial=serial, batch=batch, preinit=pre,
@@ -87,7 +87,7 @@ def cross_check(directory, public, pin, pins, data):
                 "device release verification disagreed")
 
 
-RUNTIME = ("abtxn.c", "abboard.c", "abio.c", "abcache.c", "abflow.c")
+RUNTIME = ("abtxn.c", "abboard.c", "abio.c", "abcache.c", "abarchive.c", "abinput.c", "abflow.c")
 
 
 def scripts():
@@ -124,14 +124,15 @@ def assemble(folder, old, squash, public, serial, batch, shadow, pins, refs, bac
     return tuple(candidates)
 
 
-def inspect(bundle, public, expected, desc, pins):
+def inspect(bundle, public, expected, desc, pins, extra=None):
     """No script or compiler input is taken from an unverified image."""
     slot = bundle.slot
     volume = abmedia.validate(bundle)
     require(desc["root_sha256"] == fullimage.sha(volume) and
             desc["root_lebs"] * ubi.LEB == len(volume), "wrong logical root")
-    serial, batch, _ = expected.decode("ascii").splitlines()
-    tree = early.release_tree(desc["kernel"], volume, slot, serial=int(serial), batch=batch,
+    number, batch, _ = expected.decode("ascii").splitlines()
+    serial = int(number)
+    tree = early.release_tree(desc["kernel"], volume, slot, serial=serial, batch=batch,
                               preinit=desc["preinit"])
     image.nand_tree(tree)
     kernel = image.validated(bundle.boot, tree)
@@ -144,10 +145,10 @@ def inspect(bundle, public, expected, desc, pins):
     with tempfile.TemporaryDirectory(dir=WORK) as name:
         tmp = Path(name)
         rd = dual.release_initramfs(tmp, squash, volume, slot)
-        ubiprobe.check_release_kernel(kernel, rd, slot)
+        ubiprobe.check_release_kernel(kernel, rd, slot, serial=serial)
         pre = fullimage.sha(upgrade.read(tmp / "preinit", 32768))
     item = ar.Candidate(bundle, key, pre, volume)
-    require(item.description(pins) == desc, "wrong signed component descriptions")
+    require(item.description(pins, extra) == desc, "wrong signed component descriptions")
     return item, shadow
 
 

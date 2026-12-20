@@ -1,0 +1,120 @@
+--- a/model.c
++++ b/model.c
+@@ -1,4 +1,4 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* One-shot PID1 for A-slot persistence.
++/* One-shot PID1 for offline B trial.
+  *
+  * Physical builds require their own signed action and MTD permissions.
+@@ -54,6 +54,6 @@
+     TOTAL_PEBS = 1024,
+     PARTITIONS = 50,
+-    SLOT_MTD = 29,
+-    SLOT_OFFSET = 0x13600000,
++    SLOT_MTD = 42,
++    SLOT_OFFSET = 0x2bc00000,
+     SLOT_SIZE = 0x10000000,
+     LAYOUT_VOLUME = 0x7fffefff,
+@@ -72,8 +72,6 @@
+ #error "resident boot requires the physical board"
+ #endif
+-_Static_assert(!(RESIDENT_WRITABLE_MASK >> PARTITIONS) &&
+-               (RESIDENT_WRITABLE_MASK & (1ULL << 3)) &&
+-               (RESIDENT_WRITABLE_MASK & (1ULL << SLOT_MTD)),
+-               "expected AB256 mask with writable misc and rootfs_a");
++_Static_assert(RESIDENT_WRITABLE_MASK == (1ULL << SLOT_MTD),
++               "only the trial B root may be writable");
+ #endif
+ 
+@@ -170,5 +168,5 @@
+ 
+ #if !defined(SIMULATED) || defined(PERSIST_HOST_POLICY)
+-/* The board keeps LK's unique bootslot=a and forbids any second UBI owner. */
++/* The board keeps LK's unique bootslot=b and forbids any second UBI owner. */
+ POLICY int overlay_cmdline_physical(const char *cmd)
+ {
+@@ -188,5 +186,5 @@
+         length = (size_t)(end - token);
+         if (token_has(token, length, "bootslot=")) {
+-            if (!token_is(token, length, "bootslot=a"))
++            if (!token_is(token, length, "bootslot=b"))
+                 return 0;
+             slots++;
+@@ -1146,5 +1144,5 @@
+ 
+     mtd_attr(SLOT_MTD, "name", name, sizeof(name));
+-    CHECK(!strcmp(name, "rootfs_a"));
++    CHECK(!strcmp(name, "rootfs_b"));
+     CHECK(mtd_number(SLOT_MTD, "offset") == SLOT_OFFSET);
+     CHECK(mtd_number(SLOT_MTD, "size") == SLOT_SIZE);
+@@ -1158,21 +1156,38 @@
+     CHECK(!mtd_number(SLOT_MTD, "corrected_bits"));
+ 
+-    mtd_attr(28, "name", name, sizeof(name));
+-    CHECK(!strcmp(name, "rootfs_sig_a"));
+-    CHECK(mtd_number(28, "offset") == 0x13500000);
+-    CHECK(mtd_number(28, "size") == 0x100000);
+-    mtd_attr(30, "name", name, sizeof(name));
+-    CHECK(!strcmp(name, "md1img_b"));
+-    CHECK(mtd_number(30, "offset") == 0x23600000);
+-    CHECK(mtd_number(30, "size") == 0x5000000);
+-    CHECK(mtd_number(28, "offset") + mtd_number(28, "size") == SLOT_OFFSET);
+-    CHECK((unsigned long)SLOT_OFFSET + SLOT_SIZE == mtd_number(30, "offset"));
++    mtd_attr(41, "name", name, sizeof(name));
++    CHECK(!strcmp(name, "rootfs_sig_b"));
++    CHECK(mtd_number(41, "offset") == 0x2bb00000);
++    CHECK(mtd_number(41, "size") == 0x100000);
++    mtd_attr(43, "name", name, sizeof(name));
++    CHECK(!strcmp(name, "loader_ext_a"));
++    CHECK(mtd_number(43, "offset") == 0x3bc00000);
++    CHECK(mtd_number(43, "size") == 0x100000);
++    CHECK(mtd_number(41, "offset") + mtd_number(41, "size") == SLOT_OFFSET);
++    CHECK((unsigned long)SLOT_OFFSET + SLOT_SIZE == mtd_number(43, "offset"));
++}
++
++/* Reject all but the last pending attempt with an intact confirmed A. */
++static void check_peer_trial(void)
++{
++    static const unsigned char expected[16] = {0,65,66,48,255,255,255,255,14,0,1,0,15,6,0,0};
++    unsigned char copies[4][32];
++    int fd = open("/dev/mtd3ro", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++
++    CHECK(fd >= 0);
++    for (unsigned i = 0; i < 4; i++) {
++        CHECK(pread(fd, copies[i], 32, i * PEB + 2048) == 32);
++        CHECK(!memcmp(copies[i], expected, 16) && !memcmp(copies[0], copies[i], 32));
++    }
++    CHECK(!close(fd));
++    CHECK(!mtd_number(3, "ecc_failures") && !mtd_number(3, "corrected_bits") &&
++          !mtd_number(3, "bad_blocks"));
+ }
+ 
+ static void check_ecc(void)
+ {
+-    expect_number("/sys/class/mtd/mtd29/ecc_failures", 0);
+-    expect_number("/sys/class/mtd/mtd29/corrected_bits", 0);
+-    expect_number("/sys/class/mtd/mtd29/bad_blocks", 0);
++    expect_number("/sys/class/mtd/mtd42/ecc_failures", 0);
++    expect_number("/sys/class/mtd/mtd42/corrected_bits", 0);
++    expect_number("/sys/class/mtd/mtd42/bad_blocks", 0);
+ }
+ 
+@@ -1193,5 +1208,5 @@
+     text("/proc/device-tree/chosen/rg500l,action", action, sizeof(action));
+ #ifdef RESIDENT
+-    CHECK(!strcmp(action, "resident"));
++    CHECK(!strcmp(action, "peer-trial"));
+ #else
+     CHECK(!strcmp(action, "persistent"));
+@@ -1202,7 +1217,8 @@
+     check_layout();
+     watchdog_start();
+-
+-    wait_path("/dev/mtd29ro");
+-    raw = open("/dev/mtd29ro", O_RDONLY | O_CLOEXEC);
++    check_peer_trial();
++
++    wait_path("/dev/mtd42ro");
++    raw = open("/dev/mtd42ro", O_RDONLY | O_CLOEXEC);
+     CHECK(raw >= 0);
+     check_root_mtd(raw);

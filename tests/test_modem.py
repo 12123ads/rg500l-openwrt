@@ -26,8 +26,9 @@ proto_block_restart() { log block "$@"; }
 proto_init_update() { update="$1 $2"; }
 proto_add_ipv4_address() { update="$update v4=$1/$2"; }
 proto_add_ipv6_address() { update="$update v6=$1/$2"; }
+proto_add_ipv6_prefix() { update="$update prefix=$1"; }
 proto_add_ipv4_route() { update="$update route=$1/$2:$5"; }
-proto_add_ipv6_route() { update="$update route=$1/$2:$4"; }
+proto_add_ipv6_route() { update="$update route=$1/$2:$4${3:+ via=$3}"; }
 proto_add_dns_server() { update="$update dns=$1"; }
 proto_send_update() {
     log notify "$1" "$update"
@@ -42,7 +43,15 @@ jsonfilter() {
         @.result) [ "$fault" = rejected ] && echo 1 || echo 0;;
         @.ifname) echo "$2";;
         @.v4_addr) [ "$fault" = address ] || echo "192.0.2.${2#ccmni}";;
-        @.v6_addr) [ "$fault" = address ] || echo "2001:db8::${2#ccmni}";;
+        @.v6_addr)
+            case "$fault" in
+                address|kernel_iid|ambiguous_iid) ;;
+                linklocal) echo "fe80::1";;
+                *) echo "2001:db8::${2#ccmni}";;
+            esac;;
+        @.v6_prefix) case "$fault" in prefix*) echo "2001:db8:1234::";; esac;;
+        @.v6_prefix_len) case "$fault" in prefix) echo 56;; prefix_invalid) echo 129;; esac;;
+        @.v6_gw) [ "$fault" != gateway ] || echo "fe80::42";;
         @.v4_dns1) echo "198.51.100.${2#ccmni}";;
         @.v6_dns1) echo "2001:db8:1::${2#ccmni}";;
     esac
@@ -54,6 +63,12 @@ ip() {
         '-4 addr show dev '*)
             [ "$fault" != cycles ] || return 1
             echo "inet 192.0.2.2/32 scope global";;
+        '-6 -o addr show dev ccmni2 scope link')
+            echo '4: ccmni2 inet6 fe80::abcd/64 scope link proto kernel_ll'
+            echo '4: ccmni2 inet6 fe80::1/128 scope link'
+            [ "$fault" != ambiguous_iid ] || echo '4: ccmni2 inet6 fe80::2/128 scope link';;
+        '-6 addr show dev ccmni2 to fe80::1/128 scope link')
+            echo "inet6 fe80::1/128 scope link";;
         '-6 addr show dev '*)
             [ "$fault" != down ] || return 1
             echo "inet6 2001:db8::2/128 scope global";;
@@ -77,6 +92,19 @@ case "$0" in
             cycles:12|roam:12|down:12) exit 0;;
             cycles:2) [ "$(cat calls)" -lt 11 ] && exit 0;;
             backoff:*) [ "$1" = 32 ] || exit 0;;
+            recover:2) exit 0;;
+            recover:4) echo gen-2 >work/modem.generation; echo ready >work/modem; exit 0;;
+            recover:12)
+                n=$(($(cat restarts 2>/dev/null) + 1))
+                echo "$n" >restarts
+                if [ "$n" = 1 ]; then
+                    echo handshake >work/modem
+                elif [ "$n" = 2 ]; then
+                    echo gen-3 >work/modem.generation
+                else
+                    stop_session
+                fi
+                exit 0;;
         esac
         stop_session;;
 esac
@@ -89,10 +117,19 @@ case "$7" in
             echo "MIPC_NW_REGISTER_STATE_$network"
         fi;;
     --apn_provision_by_sim) [ "$fault" != apn ] || exit 1; echo auto;;
+    --data_call_deact_apn)
+        [ "$fault" != cleanup ] || exit 1
+        echo "$8" > cleared_apn;;
     --data_call_act)
+        # Activation must follow successful cleanup of this APN.
+        [ "$(cat cleared_apn 2>/dev/null)" = internet ] || exit 1
+        rm cleared_apn
         n=$(($(cat calls 2>/dev/null) + 1))
         echo "$n" > calls
         echo dial >> trace
+        if [ "$fault" = early_ra ]; then
+            echo "before activation: $(cat net/ccmni3/accept_ra) $(cat net/ccmni3/accept_ra_defrtr) active=$(cat net/ccmni2/accept_ra) lan=$(cat net/br-lan/accept_ra)" >>trace
+        fi
         case "$fault" in
             interrupt) stop_session;;
             failed) exit 1;;
@@ -108,7 +145,7 @@ esac
 
 class Modem(unittest.TestCase):
     def simulate(self, fault="", *, apn="-", family="3", roaming="0", routes="1", dns="1",
-                 sim="READY", network="HOME", code=0, teardown=None):
+                 sim="READY", network="HOME", code=0, teardown=None, generation=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # No real ip, chroot, ubus, timeout or other network tools on PATH.
@@ -121,9 +158,17 @@ class Modem(unittest.TestCase):
                 device = root / "net" / name
                 device.mkdir(parents=True)
                 (device / "carrier").write_text("1")
+                (device / "flags").write_text("0x80\n" if fault == "pdn_down" else "0x81\n")
                 (device / "accept_ra").write_text("2")
+                (device / "accept_ra_defrtr").write_text("1" if routes == "0" else "0")
+            if fault == "early_ra":
+                (root / "net/ccmni3/flags").write_text("0x80\n")
+                for name in ("ccmni2", "ccmni3", "br-lan"):
+                    (root / "net" / name / "accept_ra").write_text("1")
             (root / "work").mkdir()
             (root / "work/modem").write_text("ready")
+            if generation:
+                (root / "work/modem.generation").write_text(generation)
             source = SESSION.read_text()
             if teardown is not None:
                 (root / "work/wan").write_text("online")
@@ -139,7 +184,9 @@ class Modem(unittest.TestCase):
             self.assertEqual(proc.returncode, code, (trace, proc.stderr))
             self.assertFalse(list(root.glob("tmp.*")))
             if "sleep 12" in trace:
-                ra = "0" if routes == "0" or family == "1" else "2"
+                ra = "0" if family == "1" else "2"
+                if family != "1":
+                    self.assertEqual((root / "net/ccmni2/accept_ra_defrtr").read_text().strip(), routes)
                 self.assertEqual((root / "net/ccmni2/accept_ra").read_text().strip(), ra)
             if (root / "interrupted").exists():
                 pid = (root / "interrupted").read_text().strip()
@@ -153,7 +200,7 @@ class Modem(unittest.TestCase):
             n = 2 + index % 2
             expected.extend(["dial", f"ip link set dev ccmni{n} mtu 1430 up",
                              f"notify wan ccmni{n} 1 v4=192.0.2.{n}/32 route=0.0.0.0/0:23"
-                             f" v6=2001:db8::{n}/128 route=::/0:23 dns=198.51.100.{n} dns=2001:db8:1::{n}"])
+                             f" v6=2001:db8::{n}/128 dns=198.51.100.{n} dns=2001:db8:1::{n}"])
             for _ in range(3):
                 expected.extend(["sleep 12", f"ip -4 addr show dev ccmni{n} to 192.0.2.{n}/32 scope global"])
             expected.extend([f"notify wan ccmni{n} 0", f"ip link set dev ccmni{n} down",
@@ -162,7 +209,7 @@ class Modem(unittest.TestCase):
         self.assertEqual(state, "offline")
 
     def test_partial_activation_and_lost_notification(self):
-        for fault in ("failed", "rejected", "lan", "absent", "address", "mtu", "up"):
+        for fault in ("failed", "rejected", "lan", "absent", "pdn_down", "address", "mtu", "up"):
             with self.subTest(fault=fault):
                 trace, state = self.simulate(fault)
                 reason = "RG_ACTIVATION" if fault in ("failed", "rejected") else "RG_BAD_LINK"
@@ -172,6 +219,11 @@ class Modem(unittest.TestCase):
                 else:
                     self.assertEqual(trace[:-3], ["dial"])
                 self.assertEqual(state, "offline")
+
+    def test_failed_apn_cleanup_never_activates(self):
+        trace, state = self.simulate("cleanup")
+        self.assertEqual(trace, ["error wan RG_ACTIVATION", "sleep 2"])
+        self.assertEqual(state, "offline")
 
     def test_carrier_loss_with_addresses_still_present(self):
         trace, _ = self.simulate("carrier")
@@ -200,6 +252,41 @@ class Modem(unittest.TestCase):
         self.assertEqual(self.simulate(apn="bad apn", code=1),
                          (["error wan RG_BAD_APN", "block wan"], "RG_BAD_APN"))
 
+    def test_carrier_prefix_publication(self):
+        for family, fault, expected in (("3", "prefix", True), ("2", "prefix", True),
+                                        ("1", "prefix", False), ("3", "prefix_invalid", False),
+                                        ("3", "prefix_missing_length", False)):
+            with self.subTest(family=family, fault=fault):
+                trace, _ = self.simulate(fault, family=family, routes="0")
+                online = next(line for line in trace if line.startswith("notify wan ccmni2 1"))
+                prefixes = [word for word in online.split() if word.startswith("prefix=")]
+                self.assertEqual(prefixes, ["prefix=2001:db8:1234::/56"] if expected else [])
+
+    def test_ipv6_gateway_from_activation(self):
+        for routes in ("0", "1"):
+            trace, _ = self.simulate("gateway", family="2", routes=routes)
+            online = next(line for line in trace if line.startswith("notify wan ccmni2 1"))
+            self.assertEqual("route=::/0:23 via=fe80::42" in online, routes == "1")
+
+    def test_link_local_reply_in_dual_stack_and_ipv6_only(self):
+        trace, _ = self.simulate("linklocal")
+        self.assertIn("notify wan ccmni2 1 v4=192.0.2.2/32 route=0.0.0.0/0:23 v6=fe80::1/128 dns=198.51.100.2", trace)
+        trace, _ = self.simulate("linklocal", family="2")
+        self.assertIn("error wan RG_BAD_LINK", trace)
+        self.assertFalse(any(line.startswith("notify wan ccmni2 1") for line in trace))
+
+    def test_missing_reply_uses_only_an_unambiguous_kernel_iid(self):
+        for fault in ("kernel_iid", "ambiguous_iid"):
+            trace, _ = self.simulate(fault)
+            online = next(line for line in trace if line.startswith("notify wan ccmni2 1"))
+            self.assertEqual("v6=fe80::1/128" in online, fault == "kernel_iid")
+            self.assertNotIn("route=::/0", online)
+
+    def test_router_discovery_before_interface_selection(self):
+        for family, routes, expected in (("3", "1", "2 1"), ("2", "0", "2 0"), ("1", "1", "0 0")):
+            trace, _ = self.simulate("early_ra", family=family, routes=routes)
+            self.assertIn(f"before activation: {expected} active=1 lan=1", trace)
+
     def test_roaming_while_online_disconnects_immediately(self):
         trace, _ = self.simulate("roam")
         self.assertEqual(trace[-6:], ["sleep 12", "notify wan ccmni2 0", "ip link set dev ccmni2 down",
@@ -209,9 +296,38 @@ class Modem(unittest.TestCase):
         for family, address in (("1", "v4=192.0.2.2/32"), ("2", "v6=2001:db8::2/128")):
             trace, state = self.simulate(apn="internet", network="ROAMING", roaming="1",
                                          family=family, routes="0", dns="0")
-            self.assertEqual(trace[2:], ["notify wan ccmni2 1 " + address, "sleep 12",
+            offset = 2
+            if family != "1":
+                self.assertEqual(trace[1], "ip -6 route flush exact ::/0 proto ra dev ccmni2")
+                offset += 1
+            self.assertEqual(trace[offset:], ["notify wan ccmni2 1 " + address, "sleep 12",
                                          "notify wan ccmni2 0", "ip link set dev ccmni2 down", "deactivate 1"])
             self.assertEqual(state, "offline")
+
+    def test_modem_restart_withdraws_wan_and_redials(self):
+        # The modem stops after the first dial, stays down across a backoff,
+        # then returns ready as a new instance. A second restart hides fully
+        # inside one 12 s poll gap and still changes the generation.
+        trace, state = self.simulate("recover", generation="gen-1")
+        ccmni2 = ("notify wan ccmni2 1 v4=192.0.2.2/32 route=0.0.0.0/0:23"
+                  " v6=2001:db8::2/128 dns=198.51.100.2 dns=2001:db8:1::2")
+        ccmni3 = ("notify wan ccmni3 1 v4=192.0.2.3/32 route=0.0.0.0/0:23"
+                  " v6=2001:db8::3/128 dns=198.51.100.3 dns=2001:db8:1::3")
+        self.assertEqual(trace, [
+            "dial", "ip link set dev ccmni2 mtu 1430 up", ccmni2, "sleep 12",
+            # Leaving ready withdraws at once, without a blind deactivation.
+            "notify wan ccmni2 0", "ip link set dev ccmni2 down",
+            "error wan RG_STARTING", "sleep 2",
+            # Still starting: stay off the modem until it is ready again.
+            "error wan RG_STARTING", "sleep 4",
+            "dial", "ip link set dev ccmni3 mtu 1430 up", ccmni3, "sleep 12",
+            # A restart inside the poll gap is still a different modem.
+            "notify wan ccmni3 0", "ip link set dev ccmni3 down",
+            "error wan RG_STARTING", "sleep 2",
+            "dial", "ip link set dev ccmni2 mtu 1430 up", ccmni2, "sleep 12",
+            # A manual stop on a live context still deactivates exactly once.
+            "notify wan ccmni2 0", "ip link set dev ccmni2 down", "deactivate 1"])
+        self.assertEqual(state, "offline")
 
     def test_teardown_only_falls_back_if_session_already_died(self):
         self.assertEqual(self.simulate(teardown=""), (["kill wan"], "online"))

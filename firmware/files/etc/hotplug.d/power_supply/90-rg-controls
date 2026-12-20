@@ -1,0 +1,37 @@
+# Observe Linux supply events only. No AT, USB mode or shutdown actions.
+[ "$SUBSYSTEM" = power_supply ] || return 0
+case "$POWER_SUPPLY_NAME" in
+	''|.|..|*[!a-zA-Z0-9_.-]*) return 0 ;;
+esac
+case "$ACTION" in
+	add|change)
+		case "$POWER_SUPPLY_ONLINE" in
+			0) state=offline ;;
+			1) state=online ;;
+			*) return 0 ;;
+		esac ;;
+	remove) state=removed ;;
+	*) return 0 ;;
+esac
+# Linux may publish both add and change with the same online state.
+(
+    umask 077
+    dir=/tmp/rg500l
+    [ ! -L "$dir" ] && mkdir -p "$dir" || exit 0
+    record=$dir/supply.$POWER_SUPPLY_NAME
+    [ ! -L "$dir/.supply.lock" ] || exit 0
+    (
+        flock -x 9 || exit 0
+        [ ! -L "$record" ] || exit 0
+        if [ -f "$record" ] && read -r old <"$record" && [ "$old" = "$state" ]; then
+            exit 0
+        fi
+        tmp=$(mktemp "$dir/.supply.XXXXXXXX") || exit 0
+        trap 'rm -f "$tmp"' EXIT
+        printf '%s\n' "$state" >"$tmp" && mv "$tmp" "$record" || exit 0
+        trap - EXIT
+        logger -t rg-controls "supply $POWER_SUPPLY_NAME $state"
+    ) 9>>"$dir/.supply.lock"
+)
+return 0
+return 0

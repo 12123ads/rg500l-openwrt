@@ -63,8 +63,7 @@ class Entry(unittest.TestCase):
                 patch.object(entry, "_ssh_a", return_value=("pin", ["ssh", "-nT", "host"], {})), \
                 patch.object(entry.downloadreturn, "usb_port", return_value=ctx.port), \
                 patch.object(entry.downloadreturn, "trust", return_value="pin"), \
-                patch.object(entry.abvisit, "inspect_a"), patch.object(entry.abvisit, "check_chain"), \
-                patch.object(entry, "_pins"), patch.object(entry.abbuild, "_unit",
+                patch.object(entry, "_inspect_a"), patch.object(entry.abbuild, "_unit",
                     return_value=entry.sha(b"0"*32)), patch.object(entry.subprocess, "run") as run:
             ctx.run = Path(tmp)
             with self.assertRaisesRegex(ValueError, "before_exchange"):
@@ -78,6 +77,26 @@ class Entry(unittest.TestCase):
             folder.assert_not_called()
             self.assertEqual(seen, [(dict(active="a", boot_id=boot, control=entry._control(raw),
                                           writes=[], misc_sha256=entry.sha(raw)), raw)])
+
+    def test_zero_count_uses_bridge(self):
+        boot = b"12345678-1234-1234-1234-123456789abc\n"
+        raw = entry._changed(misc(), entry.abvisit.A)
+        swapped = entry._changed(raw, entry.abvisit.B[0])
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp, patch.object(entry, "_inspect_a"), \
+                patch.object(entry, "_unit"), patch.object(entry.trial, "check_host"), \
+                patch.object(entry.downloadreturn, "usb_port", return_value="1-1.4"), \
+                patch.object(entry.downloadreturn, "trust", return_value="pin"), \
+                patch.object(entry.subprocess, "run") as run:
+            ctx = SimpleNamespace(run=Path(tmp), port="1-1.4", old_hosts=None,
+                                  extras={"abbridge": b"helper"}, event=lambda *a, **kw: None)
+            run.side_effect = [SimpleNamespace(returncode=0, stdout=value) for value in
+                               (boot, raw, b"", boot, raw, b"", b"RG-BRIDGE checked\n",
+                                b"RG-BRIDGE complete\n", boot, swapped, b"")]
+            result = entry._authorized(ctx, "usb0", True, "pin", ["ssh"], {}, lambda *a: True)
+            self.assertEqual(result["control"], entry.abvisit.B[0])
+            calls = [c.args[0][-1] for c in run.call_args_list if " from-a " in c.args[0][-1]]
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1] + " --check")
 
     def test_legacy_reboot_is_bound_and_not_retried(self):
         from firmware.abfield import Context
@@ -133,7 +152,62 @@ class Entry(unittest.TestCase):
     def test_unsafe_order_stops_before_transport(self):
         for order in ((27, 28, 29), (29, 28), (42, 41, 40), (29, 29, 27)):
             with self.assertRaises(ValueError):
-                entry._program(self.fail, "", b"", b"", {}, dict.fromkeys(order), order)
+                entry._program(self.fail, "", b"", b"", dict.fromkeys(order), order)
+
+    def test_isolated_rollback(self):
+        boot = "12345678-1234-1234-1234-123456789abc"
+        raw = entry._changed(misc(), entry.FAILED)
+        pending = entry._changed(raw, entry.trial.TRY_A)
+        pin = "a"*64
+        digest = entry.sha(raw)
+        line = f"{boot} {pin} rollback {digest} {digest}\n".encode()
+
+        def read(command):
+            if command == entry.trial.BOOT_ID:
+                return (boot+"\n").encode()
+            if command == "cat /dev/mtd3ro":
+                return next(controls)
+            if command == "cat /proc/cmdline":
+                return b"bootslot=b ubi.mtd=42"
+            if command.startswith("df "):
+                return b"1000000"
+            if command == "cat " + entry.PREFIX + "isolated":
+                return line
+            self.assertNotRegex(command, r"/dev/(ubi|mtd(?!3ro))")
+            return b""
+
+        def seed(run, release, slot, phase, identity, path):
+            self.assertEqual((slot, phase, identity), ("a", "rollback-test", boot))
+            path.write_bytes(bytes(entry.ubi.PEB))
+            return entry.sha(bytes(entry.ubi.PEB))
+
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp, patch.object(entry, "_inputs"), \
+                patch.object(entry, "_reader", return_value=read), patch.object(entry, "_unit"), \
+                patch.object(entry.install, "guard"), patch.object(entry, "_upload"), \
+                patch.object(entry.abseed, "make", seed), patch.object(entry, "_bridge") as bridge, \
+                patch.object(entry, "_program") as program:
+            bundle = SimpleNamespace(signature=bytes(3680), media=b"template")
+            ctx = SimpleNamespace(run=Path(tmp), pin=pin, event=lambda *a, **kw: None,
+                                  release=(None, [SimpleNamespace(bundle=bundle)]),
+                                  extras={"rollback.img": b"trial", "abbridge": b"helper"})
+            for identity, returned, control in ((None, None, raw), ("0"+boot[1:], None, raw),
+                                                (boot, {}, raw), (boot, None, misc())):
+                controls = iter([control])
+                with self.assertRaises(ValueError):
+                    entry.inspect_b(ctx, isolated_boot=identity, returned=returned)
+            controls = iter([raw, raw])
+            self.assertEqual(entry.inspect_b(ctx, isolated_boot=boot)["control"], entry.FAILED)
+            controls = iter([raw, raw, raw, pending])
+            result = entry.stage_a(ctx, isolated_boot=boot)
+            self.assertNotIn("previous", result)
+            self.assertEqual(result["writes"], [29, 28, 27])
+            self.assertEqual(program.call_args.args[2:4], (raw, line))
+            self.assertEqual([call.args[4] for call in bridge.call_args_list],
+                             ["isolate-a", "isolate-a", "try-a", "try-a"])
+            controls = iter([raw])
+            with self.assertRaises(ValueError):
+                entry.stage_a(ctx, isolated_boot=boot)
+            program.assert_called_once()
 
     def test_old_adb_payload(self):
         ctx = SimpleNamespace(port="1-1.4")
@@ -145,8 +219,7 @@ class Entry(unittest.TestCase):
             send.assert_not_called()
             order = (29, 28, 27)
             send.return_value = b"synced-29\nsynced-28\nsynced-27\nRG_DONE"
-            entry._program(read, "0"*36, misc(), b"line", {str(i): "a"*64 for i in order},
-                           dict.fromkeys(order, "b"*64), order)
+            entry._program(read, "0"*36, misc(), b"line", dict.fromkeys(order, "b"*64), order)
             send.assert_called_once()
 
     def test_missing_sync_rejects_without_retry(self):
@@ -156,11 +229,10 @@ class Entry(unittest.TestCase):
                 commands.append(command)
                 return b"synced-29\n"
             with self.assertRaises(ValueError):
-                entry._program(incomplete, "0"*36, misc(), b"line", {str(i): "a"*64 for i in order},
-                               dict.fromkeys(order, "b"*64), order)
+                entry._program(incomplete, "0"*36, misc(), b"line", dict.fromkeys(order, "b"*64), order)
             command, = commands
             self.assertLess(command.index("flock -n"), command.index("flash_erase"))
             for i in order:
-                tail = command.split(f"flash_erase -q /dev/mtd{i} ", 1)[1]
-                self.assertNotIn(f"/dev/mtd{i}ro", tail)
+                self.assertIn(f"flash_erase -q /dev/mtd{i} ", command)
+                self.assertNotIn(f"/dev/mtd{i}ro", command)
             self.assertNotIn("reboot", command)

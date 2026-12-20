@@ -1,0 +1,5 @@
+#!/bin/sh
+# procd system.sysupgrade execs /sbin/upgraded directly.  Keep that old ubus
+# path fail-closed as well; the isolated trial root must never write firmware.
+echo "firmware upgrade helper disabled on the 500L 6.18.55 trial root" >&2
+exit 1

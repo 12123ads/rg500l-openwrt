@@ -185,9 +185,10 @@ def check_parts(parts):
     stream = boot[pack.PAGE:pack.PAGE + mtk.u32(boot, 8)]
     require(inflate(stream, limit) == read(disk.KERNEL / "arch/arm64/boot/Image", limit),
             "unexpected native kernel")
-    tree = image.device_tree()
+    tree = image.nand_tree(image.device_tree())
     check_tree(tree)
     native = image.validated(boot, tree)
+    require(image.USB3_LAB not in native, "RAM-only USB3 kernel")
     image.check_kernel(native)
     initrd = read(disk.KERNEL / "usr/initramfs_inc_data", limit)
     early = read(WORK / "early/init", limit)
@@ -197,26 +198,26 @@ def check_parts(parts):
     check_trial(root.aligned_squash(ubi.payload(volume)))
 
 
-def header(name, size):
-    require(0 < size <= LIMITS[name], f"bad size: {name}")
+def header(name, size, limit=None):
+    require(0 < size <= (LIMITS[name] if limit is None else limit), f"bad size: {name}")
     info = tarfile.TarInfo(name)
     info.size = size
     return info.tobuf(tarfile.USTAR_FORMAT)
 
 
-def write_member(f, name, data):
-    f.write(header(name, len(data)))
+def write_member(f, name, data, limit=None):
+    f.write(header(name, len(data), limit))
     f.write(data)
     f.write(bytes(-len(data) % 512))
 
 
-def read_member(f, name):
+def read_member(f, name, limit=None):
     # Reject aliases, duplicate names, links, extensions and alternate encodings
     # before interpreting any data. No generic tar parser or extraction path.
     block = f.read(512)
     require(len(block) == 512, "short package header")
     size = int(block[124:135], 8)
-    require(block == header(name, size), f"unexpected tar header for {name}")
+    require(block == header(name, size, limit), f"unexpected tar header for {name}")
     data = f.read(size)
     pad = -size % 512
     require(len(data) == size and f.read(pad) == bytes(pad), f"short or dirty member: {name}")

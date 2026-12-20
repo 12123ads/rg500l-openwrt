@@ -1,5 +1,6 @@
 """Read-only RG500L soak observations from the controller. See firmware/SOAK.md."""
 import argparse
+from contextlib import contextmanager
 import ipaddress
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -79,25 +81,58 @@ echo end
 """
 
 
-def ssh_command(host, hosts, bind=None):
-    """Use only the supplied trust store and identities already in ssh-agent."""
+def ssh_command(host, hosts, bind=None, *, model=False):
+    """Use the dedicated trust store and only the selected authentication method."""
     path = hosts.resolve(strict=True)
     if not re.fullmatch(r"[\w./-]+", str(path)) or not path.is_file() or not path.stat().st_size:
         raise ValueError("invalid known_hosts")
     if bind is not None and not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", bind):
         raise ValueError("invalid bind interface")
     options = [
-        "BatchMode=yes", "IdentityFile=none", "PreferredAuthentications=publickey",
+        "IdentityFile=none",
         "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "VerifyHostKeyDNS=no",
         "GlobalKnownHostsFile=/dev/null", f"UserKnownHostsFile={path}",
         "ClearAllForwardings=yes", "ForwardAgent=no", "ConnectTimeout=5",
     ]
+    if model:
+        options += ["PubkeyAuthentication=no", "KbdInteractiveAuthentication=no",
+                    "PasswordAuthentication=yes", "NumberOfPasswordPrompts=1",
+                    "ServerAliveInterval=20", "ServerAliveCountMax=3"]
+    else:
+        options += ["BatchMode=yes", "PreferredAuthentications=publickey"]
     cmd = ["ssh", "-F", "/dev/null", "-nT"]
     for option in options:
         cmd.extend(("-o", option))
     if bind:
         cmd.extend(("-B", bind))
     return [*cmd, "root@" + str(ipaddress.IPv4Address(host)), PROBE]
+
+
+@contextmanager
+def observation_command(host, hosts, bind, model):
+    command = ssh_command(host, hosts, bind, model=model)
+    if not model:
+        yield command
+        return
+    if host != "192.168.77.1" or not bind:
+        raise ValueError("model observations require a bound USB interface")
+    from firmware import WORK
+    with tempfile.TemporaryDirectory(dir=WORK, prefix="sm-") as tmp:
+        # Keep the UNIX socket path short even with a long build root.
+        local = Path(tmp).relative_to(Path.cwd()) / "s"
+        if len(os.fsencode(local)) >= 100:
+            raise ValueError("control socket path too long")
+        base = command[:-2]
+        destination = command[-2]
+        # OpenSSH prompts on the controlling terminal. Never keep a login secret
+        # in argv, in the environment, or in the observation file.
+        connect = [*base, "-S", str(local)]
+        subprocess.run([*connect, "-MNf", destination], check=True)
+        try:
+            yield [*connect, "-o", "BatchMode=yes", destination, PROBE]
+        finally:
+            subprocess.run([*connect, "-O", "exit", destination], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def check(condition):
@@ -358,17 +393,18 @@ def main(argv=None):
     parser.add_argument("--host", required=True, help="management IPv4 address")
     parser.add_argument("--known-hosts", required=True, type=Path, help="preverified known_hosts")
     parser.add_argument("--bind", help="optional controller interface")
+    parser.add_argument("--model", action="store_true", help="prompt once on the trusted USB connection")
     parser.add_argument("--output", type=Path, required=True, help="new controller JSONL file")
     parser.add_argument("--duration", type=int, default=REQUIRED, help="minimum seconds (0 = one sample)")
     parser.add_argument("--interval", type=int, default=60, help="seconds between polls (15 to 300)")
     args = parser.parse_args(argv)
     try:
         window = Window(args.interval, args.duration)
-        command = ssh_command(args.host, args.known_hosts, args.bind)
-        with open(args.output, "x", encoding="ascii",
-                  opener=lambda p, flags: os.open(p, flags, 0o600)) as journal:
-            report = run(command, window, journal)
-    except (OSError, ValueError):
+        with observation_command(args.host, args.known_hosts, args.bind, args.model) as command:
+            with open(args.output, "x", encoding="ascii",
+                      opener=lambda p, flags: os.open(p, flags, 0o600)) as journal:
+                report = run(command, window, journal)
+    except (OSError, ValueError, subprocess.SubprocessError):
         print("Check host, interface, timing, known_hosts and new output path.", file=sys.stderr)
         return 2
     print(json.dumps(report, sort_keys=True))

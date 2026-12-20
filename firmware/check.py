@@ -14,6 +14,7 @@ import time
 
 from kernel.mtk import require
 from . import PRIVATE, TOP, WORK
+from .identity import trial_secret
 
 _SSH_BASE = ["-F", "/dev/null", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes",
              "-o", "IdentitiesOnly=yes", "-o", "LogLevel=ERROR"]
@@ -56,7 +57,7 @@ def login(https_port, *, secret=None, expect_rejection=False, timeout=7):
     client = http.client.HTTPSConnection("127.0.0.1", https_port, timeout=timeout,
                                          context=ssl._create_unverified_context())
     if secret is None:
-        secret = (PRIVATE/"admin.pass").read_text().strip()
+        secret = trial_secret()
     body = urllib.parse.urlencode({"luci_username":"root", "luci_password":secret})
     client.request("POST", "/cgi-bin/luci/", body,
                    {"Content-Type":"application/x-www-form-urlencoded"})
@@ -94,7 +95,20 @@ def service_checks(run, *, lan_ip="192.168.78.1"):
         'fw4 check; nft list table inet fw4 >/dev/null; test -d /www/luci-static; '
         'test -s /lib/apk/db/installed; '
         'test "$(uci get network.usb.ipaddr)" = 192.168.77.1; '
-        'test "$(uci get dropbear.@dropbear[0].PasswordAuth)" = off; '
+        'test "$(uci get dropbear.@dropbear[0].PasswordAuth)" = on; '
+        'test "$(uci get dropbear.@dropbear[0].RootPasswordAuth)" = on; '
+        'test "$(uci get dropbear.@dropbear[0].RootLogin)" = on; '
+        'test -z "$(uci -q get dropbear.@dropbear[0].DirectInterface)"; '
+        'test -z "$(uci -q get dropbear.@dropbear[0].Interface)"; '
+        'test -z "$(uci -q get firewall.rg_no_lan_web)"; '
+        'test "$(uci get firewall.rg_no_wan_management.src)" = wan; '
+        'test "$(uci get firewall.rg_no_wan_management.target)" = DROP; '
+        'test "$(uci get firewall.rg_no_wan_management.proto)" = tcp; '
+        'test "$(uci get firewall.rg_no_wan_management.dest_port)" = "22 80 443"; '
+        'test "$(uci get firewall.usb.input)" = ACCEPT; '
+        'test -s /etc/dropbear/authorized_keys; '
+        'for port in 0016 0050 01BB; do '
+        'grep -Eq " 00000000:$port 00000000:0000 0A " /proc/net/tcp; done; '
         'test "$(uci get luci.main.lang)" = zh_cn')
     print("PASS: procd, ubus, LuCI zh_cn, SSH, dnsmasq, LAN, USB profile, firewall4 and APK")
 
@@ -121,7 +135,7 @@ def qemu_command(image, *, lan_ip="192.168.78.1", append=""):
 
 
 @contextmanager
-def guest(cmd, env, sshport, log, seconds=135):
+def guest(cmd, env, sshport, log, seconds=135, *, transport=None):
     """Keep one QEMU process and its transient SSH host keys scoped to a test."""
     with log.open("wb") as output, tempfile.TemporaryDirectory(dir=WORK) as tmp:
         hosts = Path(tmp)/"known_hosts"
@@ -129,7 +143,10 @@ def guest(cmd, env, sshport, log, seconds=135):
                                 stdin=subprocess.DEVNULL, env=env)
         try:
             def run(script, *, stdin=None, timeout=15):
-                p = ssh("127.0.0.1",sshport,script,hosts,stdin=stdin,timeout=timeout)
+                if transport is None:
+                    p = ssh("127.0.0.1",sshport,script,hosts,stdin=stdin,timeout=timeout)
+                else:
+                    p = transport.execute(sshport, script, stdin=stdin, timeout=timeout)
                 error = p.stderr[-300:] if stdin is None else "stdin redacted"
                 require(p.returncode == 0, f"guest command failed ({p.returncode}): {error}")
                 return p.stdout

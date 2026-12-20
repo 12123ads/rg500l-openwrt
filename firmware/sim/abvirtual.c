@@ -27,14 +27,14 @@ static unsigned virtual_time(unsigned);
 static void virtual_commit(int,unsigned char [4][262144],const char *);
 static ssize_t virtual_page(int,const void *,off_t);
 static int virtual_sync(void);
-static int nand_open(unsigned,int,int);
-static int virtual_pinned(int,const struct ab_region *);
+static int nand_open(const struct ab_live *,unsigned,int,int);
 static size_t read_small(const char *,char *,size_t);
+#ifdef FACTORY_OTA
+#define ab_program virtual_program
+#endif
 #include "virtual-io.inc"
+#undef ab_program
 #undef exit
-#define PERSIST_HOST_POLICY
-#define ROOT_BYTES 6094848
-#include "persistboot.c"
 #endif
 #include <dirent.h>
 #include <linux/fs.h>
@@ -73,7 +73,12 @@ static int virtual_range(unsigned off,unsigned len,unsigned *base,int mode)
     for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);i++) {
         unsigned end=start+sizes[i]*BLOCK;
         if (off>=start && off<end && len<=end-off) {
+#ifdef FACTORY_OTA
+            CHECK(off==start && len==end-start && ((i>=10 && i<=13) ||
+                  (i>=17 && i<=26) || (i>=30 && i<=39) || i==43 || i==44));
+#else
             CHECK(i==4 || i==8 || i==12);
+#endif
             *base=off-start;
             char path[64];
             struct stat st;
@@ -115,7 +120,11 @@ static void virtual_guard(void)
     CHECK(start==4096u*BLOCK);
     char state[2];
     CHECK(readlink("/overlay/.fs_state",state,sizeof(state))==1 && state[0]=='2');
+#ifdef FACTORY_OTA
+    expect("/sys/class/ubi/ubi0/mtd_num",guest_slot?"42\n":"29\n",3);
+#else
     expect("/sys/class/ubi/ubi0/mtd_num",guest_slot?"11\n":"7\n",guest_slot?3:2);
+#endif
 }
 
 static unsigned virtual_time(unsigned now)
@@ -133,6 +142,22 @@ static void event(const char *type,const char *value)
     int fd=open("/dev/console",O_WRONLY|O_NOFOLLOW);
     CHECK(fd>=0 && dprintf(fd,"ABCYCLE %s%s%s\n",type,*value?" ":"",value)>0 && !close(fd));
 }
+
+#ifdef FACTORY_OTA
+int ab_program(const struct ab_live *l,const struct ab_package *p,const char *media,
+               const char *digest,unsigned diff,const struct ab_txn *intent)
+{
+    int rc=virtual_program(l,p,media,digest,diff,intent);
+    if (rc) return rc;
+    struct stat st;
+    char value[104];
+    CHECK(!stat(media,&st) && st.st_size>0 &&
+          snprintf(value,sizeof(value),"%lld %s",(long long)st.st_size,digest)>0);
+    event("MEDIA",value);
+    event("SEED",intent->config_sha256);
+    return 0;
+}
+#endif
 
 static void cut(const char *name)
 {
@@ -195,32 +220,35 @@ int ab_restart(void)
     return reboot(RB_AUTOBOOT);
 }
 
-/* Hash exactly the authenticated absolute extent in its merged MTD. */
-static int virtual_pinned(int fd,const struct ab_region *r)
+static int nand_open(const struct ab_live *l,unsigned slot,int j,int mode)
 {
-    unsigned base;
-    int raw=virtual_range(r->offset,r->capacity,&base,O_RDONLY);
-    struct stat a,b;
-    CHECK(!fstat(fd,&a) && !fstat(raw,&b) && a.st_rdev==b.st_rdev && !close(raw));
-    mbedtls_sha256_context ctx;
-    unsigned char sum[32];
-    mbedtls_sha256_init(&ctx);
-    CHECK(!mbedtls_sha256_starts(&ctx,0));
-    for (unsigned k=0;k<r->capacity;k+=BLOCK) {
-        int64_t pos=base+k;
-        CHECK(!ioctl(fd,MEMGETBADBLOCK,&pos) && pread(fd,buf,BLOCK,pos)==BLOCK);
-        CHECK(!mbedtls_sha256_update(&ctx,buf,BLOCK));
-    }
-    CHECK(!mbedtls_sha256_finish(&ctx,sum));
-    mbedtls_sha256_free(&ctx);
+#ifdef FACTORY_OTA
+    CHECK(l->active==guest_slot && slot<2 && j>=0 && j<16 &&
+          (mode==O_RDONLY || (mode==O_RDWR && slot!=guest_slot)));
+    const struct ab_region *region=&ab_expected[slot][j];
+    unsigned id=region->mtd,start=0;
+    CHECK(id<sizeof(sizes)/sizeof(*sizes));
+    for (unsigned i=0;i<id;i++) start+=sizes[i]*BLOCK;
+    CHECK(start==region->offset && sizes[id]*BLOCK==region->capacity);
+    char path[48];
+    snprintf(path,sizeof(path),"/dev/mtd%u%s",id,mode==O_RDONLY?"ro":"");
+    int fd=open(path,mode|SAFE);
+    struct stat st;
+    struct mtd_info_user info;
+    CHECK(fd>=0 && !fstat(fd,&st) && S_ISCHR(st.st_mode) &&
+          st.st_rdev==makedev(90,2*id+(mode==O_RDONLY)));
+    CHECK(!ioctl(fd,MEMGETINFO,&info) && info.type==MTD_NANDFLASH &&
+          info.size==region->capacity && info.writesize==PAGE && info.erasesize==BLOCK);
+    for (int64_t off=0;off<info.size;off+=BLOCK) CHECK(!ioctl(fd,MEMGETBADBLOCK,&off));
     check_ecc(fd);
-    return overlay_digest_hex(sum,r->sha256);
-}
-
-static int nand_open(unsigned slot,int j,int mode)
-{
-    CHECK(slot<2 && j>=0 && j<16);
-    if (slot!=guest_slot && !strcmp(FAULT,"ecc")) {
+    if (mode==O_RDWR) {
+        writing_part=j;
+        event("WRITE",region->label);
+    }
+    return fd;
+#else
+    CHECK(l->active==guest_slot && slot<2 && slot!=guest_slot && j>=0 && j<16);
+    if (!strcmp(FAULT,"ecc")) {
         char args[256];
         size_t n=read_small("/proc/self/cmdline",args,sizeof(args));
         size_t first=strlen(args)+1;
@@ -234,9 +262,11 @@ static int nand_open(unsigned slot,int j,int mode)
     if (r->length) {
         CHECK(mode==O_RDONLY && r->length==r->capacity);
         unsigned base;
-        return virtual_range(r->offset,r->capacity,&base,O_RDONLY);
+        int fd=virtual_range(r->offset,r->capacity,&base,O_RDONLY);
+        check_ecc(fd);
+        return fd;
     }
-    CHECK(j>=BOOT && j<=ROOT && (mode==O_RDONLY || (mode==O_RDWR && slot!=guest_slot)));
+    CHECK(j>=BOOT && j<=ROOT && (mode==O_RDONLY || mode==O_RDWR));
     unsigned id=(slot?9:5)+j-BOOT,start=0;
     for (unsigned i=0;i<id;i++) start+=sizes[i]*BLOCK;
     CHECK(start==r->offset && sizes[id]*BLOCK==r->capacity);
@@ -254,11 +284,12 @@ static int nand_open(unsigned slot,int j,int mode)
         event("WRITE",j==ROOT?"root":j==SIG?"sig":"boot");
     }
     return fd;
+#endif
 }
 
-enum probe { LIVE, SEED, ACTIVE, PEER, OLD_B, SERVICES, DOWNLOAD };
+enum probe { LIVE, SEED, SERVICES, DOWNLOAD };
 static void live_read(struct ab_live *);
-static void verify_slot(enum probe,const struct ab_live *,const struct ab_release *,int);
+static void verify_seed(const struct ab_live *,const struct ab_release *);
 static void download(const struct ab_live *);
 #include "virtual-board.inc"
 
@@ -284,41 +315,16 @@ static void live_read(struct ab_live *l)
     unsigned char h[4][32];
     for (int i=0;i<4;i++) CHECK(pread(fd,h[i],32,i*BLOCK+HEAD)==32);
     check_ecc(fd);
-    CHECK(!close(fd) && record_ok(h));
+    CHECK(!close(fd) && record_ok(h,l->serial,l->active));
     for (int i=0;i<8;i++) snprintf(l->control+2*i,3,"%02x",h[0][8+i]);
 }
 
-static void verify_slot(enum probe op,const struct ab_live *l,const struct ab_release *r,int template)
+static void verify_seed(const struct ab_live *l,const struct ab_release *r)
 {
-    int local=op==ACTIVE || op==SEED;
-    unsigned b=l->active^!local;
-    CHECK(l->active==guest_slot && !l->rollback && (op!=OLD_B || b) && b<2);
-    const struct ab_slot *s=op==OLD_B?NULL:&r->slots[b];
-    if (local) {
-        CHECK(s->root_lebs==guest_lebs && !strcmp(s->root_sha256,roots[guest_slot]));
-        int fd=open("/dev/ubiblock0_0",O_RDONLY|SAFE);
-        char hash[65];
-        CHECK(fd>=0 && !ab_sha256_fd(fd,s->root_lebs*LEB,hash) &&
-              !strcmp(hash,s->root_sha256) && !close(fd));
-    }
-    for (int j=op==SEED?12:0;j<(op==SEED?14:16);j++) {
-        int fd=nand_open(b,j,O_RDONLY);
-        const struct ab_region *base=&ab_expected[b][j];
-        if (base->length) CHECK(virtual_pinned(fd,base));
-        else if (j==ROOT) {
-            if (!s) verify_b(fd);
-            else if (ab_check_installed(s,fd)) {
-                CHECK(op==PEER && template>=0);
-                failed_root(fd,template,s);
-            }
-        } else if (s) CHECK(padded(fd,&s->regions[j]));
-        else {
-            char hash[65];
-            CHECK(!ab_sha256_fd(fd,base->capacity,hash) && !strcmp(hash,regions[base->mtd].sha));
-        }
-        if (!base->length) check_ecc(fd);
-        CHECK(!close(fd));
-    }
+    CHECK(l->active==guest_slot && !l->rollback && l->serial==r->serial && !strcmp(l->batch,r->batch));
+    virtual_guard();
+    const struct ab_slot *s=&r->slots[guest_slot];
+    CHECK(s->root_lebs==guest_lebs && !strcmp(s->root_sha256,roots[guest_slot]));
 }
 
 static void download(const struct ab_live *l)

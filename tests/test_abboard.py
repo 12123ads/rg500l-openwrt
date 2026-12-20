@@ -38,15 +38,25 @@ int main(void)
 {
     unsigned char h[4][32]={{0,65,66,48,255,255,255,255,15,5,0,0,14,0,1,0}};
     for (int i=1;i<4;i++) memcpy(h[i],h[0],32);
-    assert(record_ok(h));
+    assert(record_ok(h,9,0));
     for (int i=0;i<4;i++) for (int j=0;j<32;j++) {
         h[i][j]^=1;
-        assert(!record_ok(h));
+        assert(!record_ok(h,9,0));
         h[i][j]^=1;
     }
     for (unsigned n=0;n<256;n++) {
         for (int i=0;i<4;i++) h[i][9]=n;
-        assert(record_ok(h)==(n<=6));
+        assert(record_ok(h,9,0)==(n<=6));
+    }
+    for (unsigned b=0;b<2;b++) {
+        unsigned char *source=h[0]+8+4*b, *peer=h[0]+8+4*(1-b);
+        memcpy(source,"\017\000\001\002",4);
+        memcpy(peer,"\016\000\000\000",4);
+        for (int i=1;i<4;i++) memcpy(h[i],h[0],32);
+        assert(record_ok(h,10,b) && !record_ok(h,9,b) && !record_ok(h,10,1-b));
+        peer[2]=1;
+        for (int i=1;i<4;i++) memcpy(h[i],h[0],32);
+        assert(!record_ok(h,10,b));
     }
     struct ab_live l={0};
     assert(!release_info(&l,"08\n0123456789abcdef0123456789abcdef\na\n"));
@@ -63,8 +73,11 @@ int main(void)
         assert(command_ok(cmd,b));
         for (int i=0;i<50;i++) {
             int want=i==3 || i==29 || i==42 || (b?(i==27 || i==28):(i==40 || i==41));
-            assert(writable(i,b,0)==want);
-            assert(writable(i,0,1)==(i==3 || i==29));
+            assert(ab_partition_writable(i,regions[i].name,b,9,0)==want);
+            assert(ab_partition_writable(i,regions[i].name,0,8,1)==(i==3 || i==29));
+            int peer=b ? i==10 || i==11 || (i>=17 && i<=29) || i==43
+                       : i==12 || i==13 || (i>=30 && i<=42) || i==44;
+            assert(ab_partition_writable(i,regions[i].name,b,10,0)==(i==3 || i==(b?42:29) || peer));
         }
         strcpy(l.control,b?"0e0301000f040100":"0f0401000e030100");
         l.uptime=300;
@@ -83,20 +96,13 @@ int main(void)
     assert(listener("0: 00000000:15B3 00000000:0000 01",&ports));
     assert(listener("1: 00000000:0016 00000000:0000 0A",&ports) && ports==1);
     assert(!listener("incomplete",&ports));
-    static unsigned char got[BLOCK],want[BLOCK];
-    got[PAGE]=1;
-    assert(damaged_table(got,want));
-    got[PAGE+1]=1;
-    assert(!damaged_table(got,want));
-    memset(got,255,BLOCK);
-    assert(damaged_table(got,want));
+    struct ab_release r={.serial=l.serial};
+    strcpy(r.batch,l.batch);
+    l.active=2;
+    assert(ab_check_seed(&l,&r)==-1);
+    l.active=1;
     l.rollback=1;
-    struct ab_package bad={0};
-    assert(ab_check_seed(&l,&bad.r)==-1);
-    assert(ab_check_active(&l,&bad.r)==-1);
-    assert(ab_check_peer(&l,&bad.r)==-1);
-    assert(ab_check_failed_peer(&l,&bad)==-1);
-    assert(ab_check_old_b(&l)==-1);
+    assert(ab_check_seed(&l,&r)==-1);
     assert(ab_services(&l)==-1);
     assert(ab_download_ready(&l)==-1);
     return 0;

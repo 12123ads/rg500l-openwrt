@@ -16,8 +16,23 @@ fail() {
 	proto_notify_error "$iface" "$1"
 }
 stop_config() { fail "$1"; proto_block_restart "$iface"; exit 1; }
+modem_ready() { [ "$(cat "$work/modem" 2>/dev/null)" = ready ]; }
+generation() { cat "$work/modem.generation" 2>/dev/null; }
+# True while the dial still belongs to the ready modem instance observed
+# before activation. A runtime without the generation file never changes.
+bound() { modem_ready && [ "$(generation)" = "$gen" ]; }
 # capture runs this in a child. BusyBox timeout execs the vendor command.
-call() { exec timeout -s KILL 14 chroot /modemroot /usr/bin/ql_datacall "$@" 2>/dev/null; }
+call() {
+	local limit=14
+	# A dual-stack request can take over 17 seconds to return an IPv4 lease.
+	[ "$1" != --data_call_act ] || limit=25
+	exec timeout -s KILL "$limit" chroot /modemroot /usr/bin/ql_datacall "$@" 2>/dev/null
+}
+clear_apn() {
+	# Factory ql_mipc_setup clears by APN before activating. A call ID
+	# cannot clear the context left behind by a restarted netagent.
+	exec timeout -s KILL 14 chroot /modemroot /usr/bin/mipc_wan_cli --data_call_deact_apn "$1" 2>/dev/null
+}
 field() { jsonfilter -s "$result" -e "@.$1" 2>/dev/null; }
 valid_apn() {
 	[ "${#1}" -le 100 ] || return 1
@@ -29,6 +44,12 @@ valid4() {
 valid6() {
 	case "$1" in ''|::|::1|[Ff][Ee][89aAbB]*|[Ff][Ff]*|*[!0-9A-Fa-f:]*) return 1;; *:*) return 0;; *) return 1;; esac
 }
+check_network() {
+	# Open in the capture child, so teardown releases the lock with its PID.
+	exec 9>"$work/at.lock"
+	PATH=/usr/bin:/bin flock 9 || return 1
+	exec timeout -s KILL 5 chroot /modemroot /usr/bin/mipc_wan_cli --check_nw_status
+}
 registered() {
 	[ "$(cat "$work/modem" 2>/dev/null)" = ready ] || { reason=RG_STARTING; return 1; }
 	capture call --show_sim_status || { reason=RG_SIM_MISSING; return 1; }
@@ -37,7 +58,7 @@ registered() {
 		*PIN*|*PUK*) reason=RG_SIM_LOCKED; return 1;;
 		*) reason=RG_SIM_MISSING; return 1;;
 	esac
-	capture timeout -s KILL 5 chroot /modemroot /usr/bin/mipc_wan_cli --check_nw_status 2>/dev/null ||
+	capture check_network 2>/dev/null ||
 		{ reason=RG_REGISTERING; return 1; }
 	case "$result" in
 		*MIPC_NW_REGISTER_STATE_ROAMING*) [ "$roaming" = 1 ] || { reason=RG_ROAMING; return 1; };;
@@ -77,7 +98,11 @@ disconnect() {
 	fi
 	if [ "$dialed" = 1 ]; then
 		dialed=0
-		timeout -s KILL 3 chroot /modemroot /usr/bin/ql_datacall --data_call_deact 1 >/dev/null 2>&1 || :
+		# A stopped or restarted modem dropped the context with it. A
+		# blind deact could land on the next call instead.
+		if [ "$1" != 1 ]; then
+			timeout -s KILL 3 chroot /modemroot /usr/bin/ql_datacall --data_call_deact 1 >/dev/null 2>&1 || :
+		fi
 	fi
 	return "$rc"
 }
@@ -89,11 +114,11 @@ stop() {
 		wait "$child" 2>/dev/null || :
 	fi
 	[ -z "$reply" ] || rm -f "$reply"
-	disconnect
+	if bound; then disconnect; else disconnect 1; fi
 	state offline
 }
 activate() {
-	local result apn="$requested" size="$mtu" args dev ns server ra=0
+	local result apn="$requested" size="$mtu" args dev flags ns server gateway ra=0 accept_default=1
 	v4ok=0 v6ok=0
 	if [ "$apn" = - ]; then
 		capture call --apn_provision_by_sim || { reason=RG_NO_APN; return 1; }
@@ -117,22 +142,43 @@ activate() {
 	args=$(json_dump)
 	state connecting
 	reason=RG_ACTIVATION
+	# netagent starts discovery before it returns the selected ccmni name.
+	[ "$family" = 1 ] || ra=2
+	[ "$default_route" != 0 ] || accept_default=0
+	local candidate conf
+	for candidate in /sys/class/net/ccmni[0-9] /sys/class/net/ccmni1[0-9] /sys/class/net/ccmni20; do
+		conf=/proc/sys/net/ipv6/conf/${candidate##*/}
+		[ -e "$conf/accept_ra" ] || continue
+		read -r flags <"$candidate/flags" || return 1
+		[ "$((flags & 1))" = 0 ] || continue
+		if [ "$ra" = 2 ]; then
+			echo "$accept_default" >"$conf/accept_ra_defrtr" || return 1
+		fi
+		echo "$ra" >"$conf/accept_ra" || return 1
+	done
+	capture clear_apn "$apn" || return 1
 	dialed=1
 	capture call --data_call_act "$args" || return 1
 	[ "$(field result)" = 0 ] || return 1
 	dev=$(field ifname)
 	reason=RG_BAD_LINK
 	case "$dev" in ccmni[0-9]|ccmni1[0-9]|ccmni20) ;; *) return 1;; esac
-	[ -e "/sys/class/net/$dev" ] || return 1
+	# As in the factory dialer, the PDN may already be down when activation returns.
+	read -r flags <"/sys/class/net/$dev/flags" || return 1
+	[ "$((flags & 1))" -ne 0 ] || return 1
 	link="$dev"
 	v4=$(field v4_addr)
 	v6=$(field v6_addr)
 	[ "$family" = 2 ] || ! valid4 "$v4" || v4ok=1
 	[ "$family" = 1 ] || ! valid6 "$v6" || v6ok=1
 	[ "$v4ok$v6ok" != 00 ] || return 1
-	if [ "$v6ok" = 1 ]; then
+	# Prefix discovery remains useful when another WAN owns the default route.
+	if [ "$family" != 1 ]; then
+		echo "$accept_default" >"/proc/sys/net/ipv6/conf/$dev/accept_ra_defrtr" || return 1
 		echo 0 >"/proc/sys/net/ipv6/conf/$dev/disable_ipv6" || return 1
-		[ "$default_route" = 0 ] || ra=2
+		if [ "$accept_default" = 0 ]; then
+			ip -6 route flush exact ::/0 proto ra dev "$dev" || return 1
+		fi
 	fi
 	# A reused IPv4-only link must not inherit RA routes from a dual-stack call.
 	if [ -e "/proc/sys/net/ipv6/conf/$dev/accept_ra" ]; then
@@ -146,7 +192,42 @@ activate() {
 	fi
 	if [ "$v6ok" = 1 ]; then
 		proto_add_ipv6_address "$v6" 128
-		[ "$default_route" = 0 ] || proto_add_ipv6_route :: 0 "" "$cost"
+		if [ "$default_route" != 0 ]; then
+			gateway=$(field v6_gw)
+			case "$gateway" in
+				*[!0-9A-Fa-f:]*) return 1;;
+			esac
+			[ -z "$gateway" ] || proto_add_ipv6_route :: 0 "$gateway" "$cost"
+		fi
+	fi
+	# Keep the modem's link-local IID across netifd's first device claim.
+	# A link-local address alone supplies neither a default route nor DNS.
+	if [ "$family" = 3 ] && [ "$v6ok" = 0 ]; then
+		# netagent may install the IID while ql_datacall returns no v6_addr.
+		if [ -z "$v6" ]; then
+			v6=$(ip -6 -o addr show dev "$dev" scope link | awk '
+				$3 == "inet6" && $4 ~ /\/128$/ && !/ (tentative|dadfailed)( |$)/ {
+					sub(/\/128$/, "", $4); candidate=$4; count++
+				}
+				END { if (count == 1) print candidate }')
+		fi
+		case "$v6" in
+			[Ff][Ee][89aAbB][0-9a-fA-F]:*)
+				if ip -6 addr show dev "$dev" to "$v6/128" scope link 2>/dev/null | grep -q 'inet6 '; then
+					proto_add_ipv6_address "$v6" 128
+				fi;;
+		esac
+	fi
+	if [ "$family" != 1 ]; then
+		local prefix prefix_len
+		prefix=$(field v6_prefix)
+		if valid6 "$prefix"; then
+			prefix_len=$(field v6_prefix_len)
+			case "$prefix_len" in
+				[1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])
+					proto_add_ipv6_prefix "$prefix/$prefix_len";;
+			esac
+		fi
 	fi
 	if [ "$dns" != 0 ]; then
 		for ns in v4_dns1 v4_dns2 v6_dns1 v6_dns2; do
@@ -175,17 +256,26 @@ healthy() {
 }
 case "$family" in 1|2|3) ;; *) stop_config RG_BAD_FAMILY;; esac
 [ "$requested" = - ] || valid_apn "$requested" || stop_config RG_BAD_APN
-child= reply= link= dialed=0
+child= reply= link= dialed=0 gen=
 trap stop EXIT
 trap 'exit 0' HUP TERM INT
 backoff=2
 while :; do
+	pause=0
 	if registered; then
+		gen=$(generation)
 		if activate; then
 			backoff=2
 			missed=0
 			while run_child sleep 12; do
 				reason=RG_LINK_LOST
+				if ! bound; then
+					# The modem left ready or came back as another
+					# instance: this link belongs to the old one.
+					pause=1
+					reason=RG_STARTING
+					break
+				fi
 				if healthy; then
 					missed=0
 					continue
@@ -195,9 +285,15 @@ while :; do
 				[ "$missed" -ge 3 ] && break
 			done
 		fi
+		if [ "$pause" = 0 ] && ! bound; then
+			# Activation or a health miss raced a modem restart.
+			pause=1
+			reason=RG_STARTING
+		fi
 		# Never publish another link over a failed withdrawal. Exiting
 		# makes netifd tear down this protocol instance and flush its IPs.
-		disconnect || exit 1
+		disconnect "$pause" || exit 1
+		[ "$pause" = 0 ] || backoff=2
 	fi
 	fail "$reason"
 	run_child sleep "$backoff"

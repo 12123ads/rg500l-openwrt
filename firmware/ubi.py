@@ -1,12 +1,11 @@
 """Read the signed SquashFS volume on AB256. Never import an existing writable layer."""
 import hashlib
 import struct
-import subprocess
 from zlib import crc32
 
 from kernel import mtk
 from kernel.mtk import require
-from . import PRIVATE, TOP
+from . import PRIVATE
 
 PAGE, PEB = 4096, 262144
 LEB = PEB - 2 * PAGE
@@ -69,25 +68,19 @@ def original(slot, original_dir=PRIVATE / "original"):
     from kernel.trial import B_VOLUME
     index, expected = {"a": (29, A_VOLUME), "b": (42, B_VOLUME)}[slot]
     volume = root_volume((original_dir / f"mtd{index}").read_bytes())
-    require(hashlib.sha256(volume).hexdigest() == expected, "unexpected read-only volume")
     sig = (original_dir / f"mtd{index-1}").read_bytes()
-    require(sig[3680:] == b"\xff" * (len(sig)-3680), "root signature trailer")
-    mtk.check_pair(sig[:3680], payload(volume), b"")
-    return volume, sig[:3680]
+    return volume, verify_original(volume, sig, expected)
 
 
-def extract_a():
-    volume, _ = original("a")
-    sq = PRIVATE / "root-a.sqfs"
-    sq.write_bytes(payload(volume))
-    exe = TOP / ".tools/usr/bin/unsquashfs"
-    subprocess.run([exe if exe.exists() else "unsquashfs", "-no-progress", "-d",
-                    PRIVATE / "root-a", sq, "usr", "lib", "bin", "sbin", "etc"], check=True)
+def verify_original(volume, sig, expected):
+    """Verify the signed logical root against its known digest and detached partition."""
+    require(hashlib.sha256(volume).hexdigest() == expected, "unexpected read-only volume")
+    require(sig.count(b"\xff", 3680) == len(sig) - 3680, "root signature trailer")
+    signature = sig[:3680]
+    mtk.check_pair(signature, payload(volume), b"")
+    return signature
 
 
 if __name__ == "__main__":
-    import os
-    os.umask(0o077)
     for slot in ("a","b"):
         print("PASS: signed original volume", slot, len(original(slot)[0]))
-    extract_a()

@@ -1,0 +1,102 @@
+#!/bin/sh
+# Read-only snapshots. Replay accepts the same records on stdin.
+set -eu
+read_field() {
+	local value
+	if IFS= read -r value 2>/dev/null < "$1"; then
+		printf '%s' "$value"
+	else
+		printf '?'
+	fi
+}
+snapshot() {
+	local z t c s policy
+	policy=/sys/devices/system/cpu/cpufreq/policy0
+	printf 'policy %s | %s | %s | %s\n' "$(read_field "$policy/related_cpus")" \
+		"$(read_field "$policy/scaling_available_frequencies")" \
+		"$(read_field "$policy/scaling_cur_freq")" "$(read_field "$policy/scaling_max_freq")"
+	for s in /sys/devices/system/cpu/cpu[0-3]/cpuidle/state*; do
+		[ -d "$s" ] || continue
+		printf 'idle %s %s %s %s\n' "${s#/sys/devices/system/cpu/}" \
+			"$(read_field "$s/name")" "$(read_field "$s/usage")" "$(read_field "$s/time")"
+	done
+	for z in /sys/class/thermal/thermal_zone*; do
+		t=$(read_field "$z/type")
+		case "$t" in md_5g|md_4g|md_3g|md_rf|rf_ntc|nrpa_ntc|ltepa_ntc) ;; *) continue ;; esac
+		printf 'zone %s %s %s %s\n' "$t" "$(read_field "$z/temp")" \
+			"$(read_field "$z/trip_point_0_temp")" "$(read_field "$z/trip_point_0_hyst")"
+		for c in "$z"/cdev[0-9]*; do
+			[ -L "$c" ] || continue
+			[ "$(read_field "${c}_trip_point")" = 0 ] || continue
+			printf 'cooler %s %s %s %s\n' "$t" "$(read_field "$c/type")" \
+				"$(read_field "$c/cur_state")" "$(read_field "$c/max_state")"
+		done
+	done
+	echo end
+}
+case "${1:-status}" in
+	raw) snapshot; exit ;;
+	status) source_mode=live ;;
+	replay) source_mode=stdin ;;
+	*) echo 'usage: power [status|raw|replay]' >&2; exit 2 ;;
+esac
+if [ "$source_mode" = live ]; then snapshot; else cat; fi | awk '
+function uint(v) { return v ~ /^[0-9]+$/ }
+function pos(v) { return uint(v) && v+0 > 0 }
+function report_policy(    n,a,i,cur,limit,found,cap) {
+	n=split($0,a,/[ ]*[|][ ]*/)
+	if (n!=4 || a[1]!="policy 0 1 2 3" || !pos(a[3]) || !pos(a[4])) return "unavailable"
+	cur=a[3]+0
+	limit=a[4]+0
+	n=split(a[2],freq," ")
+	for (i=1;i<=n;i++) {
+		if (!pos(freq[i])) return "invalid-table"
+		if (freq[i]+0==cur) found=1
+		if (freq[i]+0<=limit && freq[i]+0>cap) cap=freq[i]+0
+	}
+	if (!found || !cap) return "invalid-policy"
+	return "current_khz=" cur " ceiling_khz=" cap " " (cur>cap?"above-limit":"within-limit")
+}
+$1=="policy" { print "cpu",report_policy(); next }
+$1=="idle" {
+	idle=1
+	if (NF!=5 || !uint($4) || !uint($5)) {print $2,"invalid"; delete usage[$2]; next}
+	print $2,$3,"usage=" $4,"time_us=" $5
+	if ($2 in usage && $4>=usage[$2] && $5>=duration[$2])
+		print $2,"entries_delta=" $4-usage[$2],"time_delta_us=" $5-duration[$2]
+	usage[$2]=$4; duration[$2]=$5; next
+}
+$1=="zone" {
+	z=$2; seen[z]=1; valid[z]=0
+	if (NF!=5 || $3 !~ /^-?[0-9]+$/ || $3<=-273150 || $3>=2147483647) {
+		delete hot[z]; print z,"invalid-sample"; next
+	}
+	if (!pos($4) || !uint($5) || $5>=$4) {delete hot[z]; print z,"temp_mc=" $3,"trip-unavailable"; next}
+	valid[z]=1
+	if ($3 >= $4) hot[z]=1
+	else if ($3 < $4-$5) hot[z]=0
+	print z,"temp_mc=" $3,(!(z in hot)?"hysteresis-unknown":hot[z]?"above-trip":"below-trip")
+	next
+}
+$1=="cooler" {
+	z=$2; mapped[z]=1
+	if (NF!=5 || !uint($4) || !pos($5) || $4>$5) print z,$3,"feedback-unavailable"
+	else {
+		status=""
+		if (valid[z] && z in hot && hot[z]!=($4>0))
+			status=hot[z]?"no-throttle-observed":"release-unobserved"
+		print z,$3,"state=" $4,status
+	}
+	next
+}
+$1=="end" {
+	if (!idle) print "idle unavailable"
+	n=split("md_5g md_4g nrpa_ntc ltepa_ntc md_3g md_rf rf_ntc",zones," ")
+	for(i=1;i<=n;i++) {
+		z=zones[i]
+		if (!seen[z]) { print z,"unavailable"; delete hot[z] }
+		else if (i<=4 && !mapped[z]) print z,"cooler-unavailable"
+		delete seen[z]; delete mapped[z]; delete valid[z]
+	}
+	idle=0
+}'

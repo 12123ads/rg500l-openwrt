@@ -73,7 +73,6 @@ static int uuid_ok(const char *id)
 
 #ifndef BRIDGE_POLICY_ONLY
 #include "abmanifest.h"
-#include "abparts.h"
 #include "abrefs.h"
 #include "abunit.h"
 #include <mbedtls/sha256.h>
@@ -168,26 +167,27 @@ static int mtd(unsigned i)
     return fd;
 }
 
-static void part(unsigned i,const char *pin,char out[65])
+static void check_pmt(void)
 {
-    int fd=mtd(i);
-    CHECK(!ab_sha256_fd(fd,strtoul(regions[i].size,NULL,10),out));
+    char sha[65];
+    int fd=mtd(49);
+    CHECK(regions[49].sha && !ab_sha256_fd(fd,strtoul(regions[49].size,NULL,10),sha));
     check_ecc(fd);
-    CHECK(!close(fd) && (!pin || !strcmp(pin,out)));
+    CHECK(!close(fd) && !strcmp(sha,regions[49].sha));
 }
 
-/* Unattached roots only. Never attach the inactive UBI. Read whole PEBs
- * once, binding the raw pre-write snapshot separately from logical content. */
-static void scan_root(int fd,unsigned i,unsigned count,const char *pin,char raw[65],unsigned blocks)
+#ifndef AB_BRIDGE_INIT
+/* Only the staged regular file on tmpfs is eligible for this scan. */
+static void scan_root(int fd,unsigned count,const char *pin,char raw[65],unsigned blocks)
 {
     static unsigned char peb[BLOCK], table[2][TABLE_IO];
     static const unsigned char blank[BLOCK]={[0 ... BLOCK-1]=255};
-    unsigned offsets[123]={0},copies=0,seq=0,tail=0,mapped=0;
-    unsigned data=count==123 ? 889 : 940-count;
+    unsigned offsets[32]={0},copies=0,seq=0,tail=0,mapped=0;
+    unsigned data=940-count;
     uint64_t versions[TOTAL_PEBS]={0};
     unsigned char sum[32], *vid=peb+PAGE, *body=peb+2*PAGE;
     mbedtls_sha256_context ctx;
-    CHECK((i==42 && count==123) || (i==29 && count>=24 && count<=32));
+    CHECK(count>=24 && count<=32);
     mbedtls_sha256_init(&ctx);
     CHECK(!mbedtls_sha256_starts(&ctx,0));
     CHECK(blocks && blocks<=TOTAL_PEBS);
@@ -233,7 +233,7 @@ static void scan_root(int fd,unsigned i,unsigned count,const char *pin,char raw[
             mapped++;
         }
     }
-    CHECK(copies==3 && !memcmp(table[0],table[1],TABLE_IO) && (mapped || i==42));
+    CHECK(copies==3 && !memcmp(table[0],table[1],TABLE_IO) && mapped);
     for (unsigned j=0;j<TABLE_RECORDS;j++) {
         unsigned char *r=table[0]+j*TABLE_RECORD;
         unsigned size;
@@ -254,13 +254,7 @@ static void scan_root(int fd,unsigned i,unsigned count,const char *pin,char raw[
     mbedtls_sha256_free(&ctx);
 }
 
-static void raw_root(unsigned i,unsigned count,const char *pin,char raw[65])
-{
-    int fd=mtd(i);
-    scan_root(fd,i,count,pin,raw,TOTAL_PEBS);
-    check_ecc(fd);
-    CHECK(!close(fd));
-}
+#endif
 
 static void geometry(int b,int init)
 {
@@ -310,29 +304,6 @@ static void geometry(int b,int init)
         TEXT(UBI "ubi0_1/corrupted","0");
         TEXT(UBI "ubi0_0/upd_marker","0");
         TEXT(UBI "ubi0_1/upd_marker","0");
-    }
-}
-
-static void chain(void)
-{
-    char sha[65];
-    CHECK(regions[0].sha && regions[49].sha && regions[40].sha && regions[41].sha);
-    for (unsigned i=0;i<50;i++) {
-        if (i>=27 && i<=29)
-            continue;
-        const char *pin=regions[i].sha;
-        for (int s=0;s<2;s++)
-            for (int j=0;j<16;j++) {
-                const struct ab_region *r=&ab_expected[s][j];
-                if (r->mtd==i && r->length) {
-                    CHECK(r->capacity==r->length && r->capacity==strtoul(regions[i].size,NULL,10)
-                          && r->offset==strtoul(regions[i].offset,NULL,10)
-                          && !strcmp(r->label,regions[i].name) && (!pin || !strcmp(pin,r->sha256)));
-                    pin=r->sha256;
-                }
-            }
-        if (pin)
-            part(i,pin,sha);
     }
 }
 
@@ -401,7 +372,7 @@ static int take_lock(void)
 #ifdef AB_BRIDGE_INIT
 int main(int argc,char **argv)
 {
-    char before[65],after[65],raw[65],key[66];
+    char before[65],after[65],key[66];
     (void)check_boot;
     (void)uuid_ok;
     CHECK(getpid()==1 && !geteuid() && argc==1 && !strcmp(argv[0],"/init"));
@@ -421,11 +392,7 @@ int main(int argc,char **argv)
     geometry(0,1);
     snapshot(before);
     CHECK(transition(image,FROM_A,0));
-    chain();
-    /* boot_a now contains this signed ramdisk. It cannot pin itself. */
-    part(28,regions[28].sha,raw);
-    raw_root(29,24,ROOT_DIGEST,raw);
-    raw_root(42,123,B_DIGEST,raw);
+    check_pmt();
     geometry(0,1);
     snapshot(after);
     CHECK(!strcmp(before,after) && transition(image,FROM_A,0));
@@ -437,13 +404,14 @@ int main(int argc,char **argv)
 #else
 /* Supplied by the authenticated bootstrap builder. No path, key or
  * destination supplied by an upload is used as a trust anchor. */
-_Static_assert(sizeof(AB_BRIDGE_BOOT_SHA256)==65 && sizeof(AB_ROLLBACK_BOOT_SHA256)==65 &&
+_Static_assert(sizeof(AB_ROLLBACK_BOOT_SHA256)==65 &&
                sizeof(AB_NORMAL_BOOT_SHA256)==65 && sizeof(AB_NORMAL_SIG_SHA256)==65 &&
                sizeof(AB_NORMAL_ROOT_SHA256)==65 && AB_NORMAL_LEBS>=24 && AB_NORMAL_LEBS<=32,
                "bootstrap image pins required");
 #define PREFIX "/tmp/rg-abbridge."
 #define ISOLATED PREFIX "isolated"
 #define RETURNED PREFIX "returned"
+#define RETRY PREFIX "retry"
 #define WRITTEN PREFIX "written"
 #define BUSY PREFIX "isolating"
 
@@ -463,7 +431,6 @@ static void busy(void)
     absent("/tmp/rg500l-returnb-started");
     absent("/tmp/rg500l-download-started");
     absent("/tmp/rg500l-visit-started");
-    absent("/tmp/rg500l-abhealth-started");
     absent("/tmp/rg500l-confirm-failed");
     absent("/tmp/sysupgrade");
     absent("/tmp/sysupgrade.tgz");
@@ -541,7 +508,6 @@ static void running(int b,const char *id)
         }
     } else {
         check_boot(id);
-        expect(CHOSEN "root-sha256",ROOT_DIGEST,sizeof(ROOT_DIGEST));
         expect(CHOSEN "root-lebs","24",3);
         expect(CHOSEN "data-lebs","916",4);
         expect(NAND "resident","",0);
@@ -553,14 +519,6 @@ static void running(int b,const char *id)
         expect("/tmp/rg500l/management-ready","",0);
         absent("/etc/rg500l-restore.failed");
     }
-}
-
-static void verify_file(const char *path,const char *pin,unsigned size)
-{
-    char sha[65],extra;
-    int fd=open(path,O_RDONLY|SAFE);
-    CHECK(fd>=0 && !ab_sha256_fd(fd,size,sha) && !strcmp(sha,pin) &&
-          pread(fd,&extra,1,size)==0 && !close(fd));
 }
 
 static void save(const char *path,const char *line)
@@ -595,32 +553,42 @@ static void returned_boot(const char *id,const char *misc)
     CHECK(!strcmp(expected,line));
 }
 
-static void isolated(const char *id,const char *misc,int returned,int check)
+static void retry_boot(const char *id,const char *misc)
 {
-    char boot[65],sig[65],root[65],line[1024],after[65];
+    char line[1024],expected[256];
+    absent(RETURNED);
+    receipt(RETRY,line);
+    snprintf(expected,sizeof(expected),"%s %s %s rollback\n",id,AB_RELEASE_PIN,misc);
+    CHECK(!strcmp(line,expected));
+}
+
+static void isolated(const char *id,const char *misc,int already,int check)
+{
+    char line[1024],after[65];
     absent(BUSY);
     absent(ISOLATED);
     absent(WRITTEN);
-    if (returned)
+    int returned=already && !access(RETURNED,F_OK);
+    if (returned) {
+        absent(RETRY);
         returned_boot(id,misc);
-    else
+    } else if (already)
+        retry_boot(id,misc);
+    else {
+        absent(RETRY);
         absent(RETURNED);
-    part(27,NULL,boot);
-    CHECK(returned ? !strcmp(boot,AB_ROLLBACK_BOOT_SHA256) :
-          (!strcmp(boot,regions[27].sha) || !strcmp(boot,AB_BRIDGE_BOOT_SHA256)));
-    part(28,returned?AB_NORMAL_SIG_SHA256:regions[28].sha,sig);
-    raw_root(29,returned?AB_NORMAL_LEBS:24,returned?AB_NORMAL_ROOT_SHA256:ROOT_DIGEST,root);
+    }
     running(1,id);
     snapshot(after);
-    CHECK(!strcmp(after,misc) && transition(image,ISOLATE,returned));
+    CHECK(!strcmp(after,misc) && transition(image,ISOLATE,already));
     if (check)
         return;
     save(BUSY,id);
-    if (!returned)
+    if (!already)
         commit();
     digest(image,sizeof(image),after);
-    snprintf(line,sizeof(line),"%s %s %s %s %s %s %s %s\n",id,AB_RELEASE_PIN,
-             returned?"bootstrap":"rollback",misc,after,boot,sig,root);
+    snprintf(line,sizeof(line),"%s %s %s %s %s\n",id,AB_RELEASE_PIN,
+             returned?"bootstrap":"rollback",misc,after);
     save(ISOLATED,line);
 }
 
@@ -628,25 +596,25 @@ static void isolated(const char *id,const char *misc,int returned,int check)
  * not readback. Bind it to the exact isolation and upload plan. The host
  * must verify the signed artifacts, seed and sync before publishing it. */
 static void verify_isolation(const char *id,const char *misc,const char *line,
-                             char hash[65],char root[65],char phase[10])
+                             char hash[65],char phase[10])
 {
-    char expected[1024],before[65],boot[65],sig[65];
+    char expected[1024],before[65];
     digest(line,strlen(line),hash);
-    CHECK(sscanf(line,"%*s %*s %9s %64[0-9a-f] %*s %64[0-9a-f] %64[0-9a-f] %64[0-9a-f]",
-                 phase,before,boot,sig,root)==5 && strlen(before)==64 && strlen(root)==64);
+    CHECK(sscanf(line,"%*s %*s %9s %64[0-9a-f]",phase,before)==2 && strlen(before)==64);
     int returned=!strcmp(phase,"bootstrap");
     CHECK(returned || !strcmp(phase,"rollback"));
-    snprintf(expected,sizeof(expected),"%s %s %s %s %s %s %s %s\n",id,AB_RELEASE_PIN,
-             phase,before,misc,boot,sig,root);
-    CHECK(!strcmp(line,expected) && transition(image,TRY_A,returned));
+    snprintf(expected,sizeof(expected),"%s %s %s %s %s\n",id,AB_RELEASE_PIN,phase,before,misc);
+    int already=!strcmp(misc,before);
+    CHECK(!strcmp(line,expected) && transition(image,TRY_A,already));
     if (returned) {
-        CHECK(!strcmp(misc,before) && !strcmp(boot,AB_ROLLBACK_BOOT_SHA256) &&
-              !strcmp(sig,AB_NORMAL_SIG_SHA256));
+        CHECK(already);
+        absent(RETRY);
         returned_boot(id,misc);
-    } else {
+    } else if (already)
+        retry_boot(id,misc);
+    else {
+        absent(RETRY);
         absent(RETURNED);
-        CHECK((!strcmp(boot,regions[27].sha) || !strcmp(boot,AB_BRIDGE_BOOT_SHA256)) &&
-              !strcmp(sig,regions[28].sha));
         /* Recreate the pre-isolation digest, never write it back. Only
          * these two fields could have changed since isolate-a. */
         char previous[65];
@@ -663,12 +631,12 @@ static void verify_isolation(const char *id,const char *misc,const char *line,
     }
 }
 
-static void verify_written(const char *id,const char *hash,const char *root,
+static void verify_written(const char *id,const char *hash,
                            const char *phase,const char *line)
 {
     char media[65],expected[1024];
     int returned=!strcmp(phase,"bootstrap");
-    CHECK(sscanf(line,"%64[0-9a-f]",media)==1 && strlen(media)==64 && strcmp(media,root));
+    CHECK(sscanf(line,"%64[0-9a-f]",media)==1 && strlen(media)==64);
     snprintf(expected,sizeof(expected),"%s %s %s %s %s %s %s %s synced\n",media,hash,id,
              AB_RELEASE_PIN,phase,returned?"29,27":"29,28,27",AB_NORMAL_SIG_SHA256,
              returned?AB_NORMAL_BOOT_SHA256:AB_ROLLBACK_BOOT_SHA256);
@@ -712,16 +680,16 @@ static void padded_upload(const char *path,unsigned limit,const char *pin)
 
 static void written(const char *id,const char *misc)
 {
-    char line[1024],hash[65],root[65],phase[10];
+    char line[1024],hash[65],phase[10];
     expect(BUSY,id,36);
     receipt(ISOLATED,line);
-    verify_isolation(id,misc,line,hash,root,phase);
+    verify_isolation(id,misc,line,hash,phase);
     receipt(WRITTEN,line);
-    verify_written(id,hash,root,phase,line);
+    verify_written(id,hash,phase,line);
     unsigned size;
     int fd=upload(PREFIX "rootfs.ubi",SLOT_SIZE,&size);
     CHECK(!(size%BLOCK));
-    scan_root(fd,29,AB_NORMAL_LEBS,AB_NORMAL_ROOT_SHA256,hash,size/BLOCK);
+    scan_root(fd,AB_NORMAL_LEBS,AB_NORMAL_ROOT_SHA256,hash,size/BLOCK);
     CHECK(!close(fd) && !memcmp(hash,line,64));
     padded_upload(PREFIX "boot.img",32u<<20,!strcmp(phase,"rollback") ?
                   AB_ROLLBACK_BOOT_SHA256:AB_NORMAL_BOOT_SHA256);
@@ -752,20 +720,19 @@ int main(int argc,char **argv)
     running(b,id);
     unit();
     snapshot(sha);
-    int returned=op==ISOLATE && image[0][HEADER+9]==6;
-    CHECK(!strcmp(sha,misc) && transition(image,op,returned));
-    chain();
-    if (b)
-        verify_file("/dev/ubi0_0",B_DIGEST,123*LEB);
-    else {
-        verify_file(PREINIT,PREINIT_DIGEST,PREINIT_SIZE);
-        verify_file("/dev/ubiblock0_0",ROOT_DIGEST,ROOT_BYTES);
-        part(27,regions[27].sha,sha);
-        part(28,regions[28].sha,sha);
-        raw_root(42,123,B_DIGEST,sha);
-    }
+    /* A successful legacy counter reset leaves its empty marker in RAM.
+     * The slot lock excludes a live reset, and transition checks all copies. */
+    const char *health="/tmp/rg500l-abhealth-started";
+    struct stat st;
+    if (!b && image[0][HEADER+9]==0 && !lstat(health,&st))
+        CHECK(st.st_mode==(S_IFREG|0600) && !st.st_uid && st.st_nlink==1 && !st.st_size);
+    else
+        absent(health);
+    int already=op==ISOLATE && image[0][HEADER+9]==6;
+    CHECK(!strcmp(sha,misc) && transition(image,op,already));
+    check_pmt();
     if (op==ISOLATE)
-        isolated(id,misc,returned,check);
+        isolated(id,misc,already,check);
     else {
         running(b,id);
         snapshot(sha);

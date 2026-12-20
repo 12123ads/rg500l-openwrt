@@ -1,24 +1,12 @@
 'use strict';
 'require view';
-'require rpc';
+'require rg500l.link as link';
+'require rg500l.metrics as metrics';
 'require poll';
 'require ui';
 
-const readModem = rpc.declare({ object: 'rg500l', method: 'status', expect: { '': {} } });
-const readWAN = rpc.declare({ object: 'network.interface.wan', method: 'status', expect: { '': {} } });
-const labels = {
-	starting: '正在启动', mounting: '加载基带运行环境', nvram: '读取校准参数',
-	handshake: '等待基带握手', unavailable: '此版本未安装基带组件',
-	services: '正在启动拨号服务', stopped: '基带服务停止', ready: '就绪',
-	offline: '已断开', online: '已连接', connecting: '正在拨号',
-	RG_NO_APN: '无法自动选择 APN，请在 WAN 接口中手动设置', RG_ROAMING: '已禁止数据漫游',
-	RG_SIM_LOCKED: 'SIM 已锁定', RG_SIM_MISSING: '等待 SIM 就绪', RG_REGISTERING: '等待网络注册',
-	RG_STARTING: '基带准备中', RG_BAD_APN: 'APN 格式错误', RG_BAD_FAMILY: 'IP 类型错误',
-	RG_BAD_LINK: '未获得可用的蜂窝地址', RG_ACTIVATION: '拨号失败，请检查 APN',
-	RG_LINK_LOST: '连接中断，正在重试'
-};
-const actions = ['up','down','redial'].map(method =>
-	rpc.declare({ object: 'rg500l', method: method, expect: { accepted: false } }));
+const labels = link.labels;
+const methods = ['up', 'down', 'redial'];
 
 function usage(value) {
 	let bytes = Number(value) || 0;
@@ -28,36 +16,45 @@ function usage(value) {
 	return bytes.toFixed(i > 0 ? 1 : 0) + ' ' + units[i];
 }
 
-function read() {
-	return Promise.all([readModem(), L.resolveDefault(readWAN(), {})]);
-}
-
 return view.extend({
-	load: read,
+	load: link.read,
 	render: function(data) {
 		const summary = E('h3');
 		const table = E('div', { 'class':'table' });
 		const actionsBox = E('div', { 'class':'cbi-page-actions' });
 		const hint = E('p');
-		let pending = false;
+		let current = data, generation = 0;
+		const controller = link.createController(refresh);
+		function refresh() {
+			const id = ++generation;
+			return link.read().then(result => {
+				if (id === generation) update(result);
+			});
+		}
+		function syncButtons() {
+			buttons.forEach((b, i) => {
+				b.disabled = link.disabled(methods[i], ...current, controller.busy());
+			});
+		}
 		const buttons = ['连接','断开','重新拨号'].map((name, i) => E('button', {
 			'class':'cbi-button ' + ['cbi-button-positive','cbi-button-negative','cbi-button-action'][i],
 			'type':'button',
 			'click': ui.createHandlerFn(this, function() {
-				pending = true;
-				buttons.forEach(b => { b.disabled = true; });
-				return actions[i]().then(function(ok) {
-					if (!ok) throw new Error('请检查 WAN 协议与基带状态');
-					return read().then(update);
-				}).catch(function(err) {
+				generation++;
+				const request = controller.run(methods[i], ...current);
+				syncButtons();
+				return request.catch(function(err) {
 					ui.addNotification(null, E('p', {}, [err.message]), 'error');
-				}).finally(function() { pending = false; });
+				}).finally(syncButtons);
 			})
 		}, [name]));
-		function update([m, w]) {
+		function update(result) {
+			current = result;
+			const m = result[0] || {}, w = result[1] || {};
 			const on = !!w.up && !!m.device;
 			const v4 = (w['ipv4-address'] || []).length > 0;
-			const v6 = (w['ipv6-address'] || []).length > 0;
+			const v6 = (w['ipv6-address'] || []).some(a => a.address && !/^fe[89ab][0-9a-f]:/i.test(a.address)) ||
+				(on && w.l3_device === m.device && Array.isArray(m.ipv6) && m.ipv6.length > 0);
 			const pd = (w['ipv6-prefix'] || []).length > 0;
 			const signal = m.csq !== '' && m.csq != null ? Number(m.csq) : null;
 			const radio = { '7':'4G LTE', '11':'5G NR', '13':'5G NSA' }[m.rat] || '—';
@@ -79,19 +76,16 @@ return view.extend({
 				E('div', { 'class':'td left', 'style':'width:40%' }, [pair[0]]),
 				E('div', { 'class':'td left' }, [String(pair[1])])
 			])));
-			buttons.forEach((b,i) => {
-				b.disabled = pending || !L.hasViewPermission() || m.modem !== 'ready' ||
-					(i === 0 && on) || (i === 1 && !on && !w.pending);
-			});
+			syncButtons();
 		}
 		buttons.forEach(b => actionsBox.appendChild(b));
 		update(data);
-		poll.add(() => read().then(update), 5);
+		poll.add(() => controller.busy() ? Promise.resolve() : refresh(), 5);
 		return E('div', {}, [
 			E('h2', {}, ['RG500L-EU · 蜂窝网络']),
 			E('section', { 'class':'cbi-section' }, [summary, table, hint,
 				E('a', { href:L.url('admin/network/network') }, ['编辑 WAN 接口'])]),
-			actionsBox
+			actionsBox, metrics.render()
 		]);
 	},
 	handleSaveApply:null, handleSave:null, handleReset:null

@@ -1371,7 +1371,7 @@ static inline void proxy_dispatch_queue_status(struct port_proxy *proxy_p,
 					port->ops->queue_state_notify(port, dir,
 						qno, state);
 			} else
-				break;
+				continue;
 		}
 	}
 }

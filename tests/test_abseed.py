@@ -90,6 +90,40 @@ class Bootstrap(unittest.TestCase):
             self.make(output=self.run_dir / "other")
         self.assertFalse(self.out.exists())
 
+    def test_factory_cache_materialization(self):
+        package = self.run_dir / "new"
+        files = {"modem-r12.img": b"radio" * 377, "tee-r12.img": b"trusted firmware"}
+        vendor = b"QL_ENDC=ENDC_211028\n"
+        pin = ar.publish(package, self.pub, self.key, 12, "4"*32, self.pair, self.pins, files,
+                         vendor_info=vendor)
+        raw, data, _ = ar.authenticate(package, self.pub, pin)
+        archive = self.run_dir / "update.tar"
+        ar.pack(package, self.pub, pin, archive)
+        seed = self.run_dir / "factory-seed"
+        state = seed / "rg-ab"
+        seed.mkdir(0o700)
+        state.mkdir(0o700)
+        (seed / ".fs_state").symlink_to("2")
+        cache = state / "current"
+        (package / "payload/modem-r12.img").write_bytes(b"bad")
+        with self.assertRaises(ValueError):
+            abseed._cache(package, cache, raw, (data, self.pair))
+        self.assertFalse(cache.exists())
+        a = self.pair[0]
+        with patch.object(inputs, "_read", return_value=self.pub.read_bytes()), \
+                patch.object(abmedia, "validate", return_value=a.volume), \
+                patch.object(abmedia, "_verify", side_effect=lambda media, volume, sig:
+                             abmedia.expanded._source(media, volume)):
+            abseed._cache(archive, cache, raw, (data, self.pair))
+            self.assertEqual((cache / "vendor_info").read_bytes(), vendor)
+            self.assertEqual(ar.materialize((data, self.pair), "a", seed, self.out),
+                             fullimage.sha(self.out.read_bytes()))
+            for name, blob in files.items():
+                self.assertEqual((cache / "payload" / name).read_bytes(), blob)
+            (cache / "payload/modem-r12.img").write_bytes(b"damaged")
+            with self.assertRaises(ValueError):
+                ar.materialize((data, self.pair), "b", seed, self.run_dir / "bad.ubi")
+
     def test_cache_signature(self):
         (self.run_dir / "release/manifest.sig").write_bytes(upgrade.sign(b"other", self.key))
         with patch.object(inputs, "_read", return_value=self.pub.read_bytes()), \

@@ -76,15 +76,40 @@ def _env(name):
     return Path(value)
 
 
-def bind(run):
-    """Revalidate every input before exposing a field operation."""
+@dataclass(frozen=True)
+class History:
+    run: Path
+    pin: str
+    release: tuple
+    port: str = "1-1.4"
+
+    @property
+    def journal(self):
+        return self.run / "field"
+
+
+def bind(run, *, records_only=False):
+    """Read historical receipts independently of the current build recipe."""
     from .sim import abcycle
 
     run = mtdpolicy.private_dir(run.absolute())
     require(run.resolve() == run, "linked working directory")
     pin = abcycle.read_pin(_file(run / "release.pin"))
+    public = _env("AB_PUBLIC")
+    if records_only:
+        _, data, bundles = abrelease.authenticate(run / "release", public, pin)
+        report = abcycle.read_json(run / "lab/acceptance.json")
+        require(data["serial"] == 8 and report["batch"] == data["batch"] and
+                report["release"] == pin and report["format"] == abcycle.FORMAT and
+                set(report["cases"]) == set(abcycle.CASES) and
+                all(abcycle.digest(run / "lab" / case / "result.json") == digest
+                    for case, digest in report["cases"].items()), "wrong field batch")
+        bootstrap = run / "bootstrap"
+        upgrade.check_signature(abrelease._read(bootstrap / "manifest.json", 4096),
+                                abrelease._read(bootstrap / "manifest.sig", 256), public)
+        return History(run, pin, (data, bundles))
     report = abcycle.verify_receipt(run / "lab", pin)
-    public, backup = _env("AB_PUBLIC"), _env("AB_BACKUP")
+    backup = _env("AB_BACKUP")
     package, accepted = _env("CELLULAR_PACKAGE"), _env("RESIDENT_BOOT")
     refs = abhealth.references(package, accepted, backup)
     require(refs[2] == abhealth.KERNEL and refs[1] == abupdate.A_VOLUME,
@@ -152,7 +177,7 @@ def _dispatch(ctx, phase, source, result):
     targets = [29, 28, 27] if phase == "rollback" else [29, 27]
     require(result["writes"] == targets and result["boot_id"] == source["boot_id"] and
             result["active"] == "b" and result["phase"] == phase and result["pin"] == ctx.pin and
-            result["control"] == trial.TRY_A and result["previous"] == source["previous"] and
+            result["control"] == trial.TRY_A and result.get("previous") == source.get("previous") and
             result["started"] > 0, "wrong A installation receipt")
 
 
@@ -216,18 +241,29 @@ def _exchange_chain(ctx, records):
                 "unexpected legacy exchange")
 
 
-def _check_chain(ctx, records):
+def _check_chain(ctx, records, *, bootstrap=True):
     from . import abentry
 
-    _exchange_chain(ctx, records)
     source = records["rollback-start"]
     returned = records["rollback-verified"]
+    if "replacement" in records:
+        origin = records["replacement"]
+        require(origin["boot_id"] == source["boot_id"] and origin["pin"] != ctx.pin and
+                re.fullmatch(abentry.SHA, origin["pin"]) and
+                source["misc_sha256"] == origin["misc_sha256"], "wrong replacement source")
+        controls = (abentry.FAILED,)
+    else:
+        _exchange_chain(ctx, records)
+        controls = ("0e0001000f000100", "0e0001000f010100")
     require(source["active"] == returned["active"] == "b" and
-            source["control"] in ("0e0001000f000100", "0e0001000f010100") and
-            returned["control"] == "0e0600000f010100" and
-            records["bootstrap-start"] == dict(boot_id=returned["boot_id"]),
-            "wrong recovery source")
-    for phase, previous in (("rollback", source), ("bootstrap", returned)):
+            source["control"] in controls and
+            returned["control"] == "0e0600000f010100", "wrong recovery source")
+    phases = [("rollback", source)]
+    if bootstrap:
+        require(records["bootstrap-start"] == dict(boot_id=returned["boot_id"]),
+                "wrong recovery source")
+        phases.append(("bootstrap", returned))
+    for phase, previous in phases:
         result = records[phase + "-dispatched"]
         _dispatch(ctx, phase, previous, result)
         require(records["entry-" + phase + "-writing"] ==
@@ -235,8 +271,9 @@ def _check_chain(ctx, records):
                 records["entry-" + phase + "-complete"] == result and
                 _read(ctx.run / ("entry-" + phase) / "receipt.json") == result,
                 "inconsistent installation evidence")
-    require(returned["previous"]["27"] == records["rollback-dispatched"]["boot_sha256"],
-            "wrong rollback image")
+    if "previous" in returned:
+        require(returned["previous"]["27"] == records["rollback-dispatched"]["boot_sha256"],
+                "wrong rollback image")
     sample = records["trial-observed"]
     trial_id = _trial_evidence(ctx, sample["sample"], source["boot_id"], sample["elapsed"])
     ids = (source["boot_id"], trial_id, returned["boot_id"])
@@ -324,14 +361,47 @@ def _status(ctx, pending=None):
         require("accepted" not in records, "duplicate acceptance")
         records["accepted"] = pending
     if "accepted" not in records:
-        return dict(state="incomplete-do-not-replay", release=ctx.pin, stages=sorted(records))
+        result = dict(state="incomplete-do-not-replay", release=ctx.pin, stages=sorted(records))
+        if "rollback-verified" in records:
+            dispatched = "bootstrap-dispatched" in records
+            ids = _check_chain(ctx, records, bootstrap=dispatched)
+            baseline = records["logs-" + ids[0]]["sample"]
+            for boot in ids:
+                _check_logs(records["logs-" + boot]["sample"], boot, baseline)
+            result["rollback"] = dict(verified=True, source_boot_id=ids[0], trial_boot_id=ids[1],
+                                      returned_boot_id=ids[2], control=records["rollback-verified"]["control"],
+                                      writes=records["rollback-dispatched"]["writes"])
+            if dispatched:
+                result["bootstrap"] = dict(state="dispatched-unverified",
+                                           writes=records["bootstrap-dispatched"]["writes"])
+        if "a-accepted" in records:
+            require("replacement" in records and "bootstrap-dispatched" in records
+                    and "mirror-request" not in records, "unexpected A-only receipt")
+            a = _new(ctx, records["a-confirmed"], "a", "await-return", 0)
+            normal = _new(ctx, records["a-restarted"], "a", "await-return", 1, a)
+            final = _new(ctx, records["download-returned"], "a", "await-return", 2, normal)
+            require(final == records["a-accepted"] and
+                    len(set(ids).union(r["boot_id"] for r in (a, normal, final))) == 6,
+                    "invalid A-only boot sequence")
+            for row in (a, normal, final):
+                boot = row["boot_id"]
+                _check_logs(records["logs-" + boot]["sample"], boot, baseline)
+            before, after = ctx.run / "before.json", ctx.run / "after.json"
+            _sample(ctx, normal, before)
+            _sample(ctx, final, after)
+            receipt = downloadreturn.verify_ab(ctx.run / "download", before, after)
+            require(_return(ctx, normal, final, receipt) == records["download-verified"],
+                    "unverified A download")
+            result.update(state="a-accepted", bootstrap=dict(state="confirmed"),
+                          boot_id=final["boot_id"], active="a")
+        return result
     require(all(stage in records for stage in _REQUIRED), "missing acceptance records")
     ids = _check_chain(ctx, records)
     a = _new(ctx, records["a-confirmed"], "a", "await-return", 0)
     normal = _new(ctx, records["a-restarted"], "a", "await-return", 1, a)
     returned = _new(ctx, records["download-returned"], "a", "await-return", 2, normal)
     b = _new(ctx, records["b-confirmed"], "b", "complete", 0, returned)
-    final = _new(ctx, records["b-restarted"], "b", "complete", 1, b)
+    final = _new(ctx, records["b-restarted"], "b", "complete", 0, b)
     boots = (a, normal, returned, b, final)
     require(final == records["accepted"] and len(set(ids).union(row["boot_id"] for row in boots)) == 8,
             "mismatched acceptance")
@@ -354,8 +424,9 @@ def _status(ctx, pending=None):
     require(_sample(ctx, returned, last) == returned["uptime"], "wrong return uptime")
     receipt = _return(ctx, normal, returned, downloadreturn.verify_ab(ctx.run / "download", first, last))
     require(receipt == records["download-verified"], "inconsistent download receipt")
-    return dict(state="complete", release=ctx.pin, active="b", matched_pairs=16,
-                boot_id=final["boot_id"], batch=final["batch"], handshake=receipt["handshake"])
+    return dict(state="complete", release=ctx.pin, active="b", matched_pairs=final["matched_pairs"],
+                evidence=final.get("evidence", "readback"), boot_id=final["boot_id"],
+                batch=final["batch"], handshake=receipt["handshake"])
 
 def _new(ctx, data, active, phase, count, previous=None):
     """Only a fresh boot of the pinned pair counts towards acceptance."""
@@ -365,16 +436,16 @@ def _new(ctx, data, active, phase, count, previous=None):
     require(data["active"] == active and data["batch"] == ctx.release[0]["batch"]
             and type(data["serial"]) is int and data["serial"] == 8
             and data["phase"] == phase and data["control"] == control
-            and type(data["matched_pairs"]) is int and re.fullmatch(downloadreturn.HEX, data["key"])
+            and downloadreturn.valid_pair_evidence(data) and re.fullmatch(downloadreturn.HEX, data["key"])
             and type(data["uptime"]) is int and data["uptime"] > 0
             and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", data["boot_id"])
             and re.fullmatch("[a-f0-9]{64}", data["config_sha256"])
             and re.fullmatch("[a-f0-9]{64}", data["identity_sha256"])
             and data["public_https"] is True, "wrong release, control, identity or network")
     if active == "b":
-        require(phase == "complete" and data["matched_pairs"] == 16, "incomplete mirror")
+        require(phase == "complete", "incomplete mirror")
     else:
-        require(13 <= data["matched_pairs"] < 16, "wrong bootstrap pair count")
+        require(phase == "await-return", "wrong bootstrap phase")
     if previous is not None:
         require(previous["boot_id"] != data["boot_id"] and previous["key"] == data["key"] and
                 previous["config_sha256"] == data["config_sha256"] and
@@ -477,10 +548,10 @@ def _reboot(ctx, previous):
     ctx.event(slot + "-reboot", boot_id=previous["boot_id"])
     abaccept.request(ctx, previous, "reboot")
     _wait_after(ctx, "1d6b:0104", 240)
-    return _ready(ctx, slot, previous["phase"], 1, previous)
+    return _ready(ctx, slot, previous["phase"], 1 if slot == "a" else 0, previous)
 
 
-def _accept(ctx, rollback):
+def _accept(ctx, rollback, *, a_only=False):
     from . import abaccept
     first = _ready(ctx, "a", "await-return", 0, stress=True)
     require(first["boot_id"] != rollback["boot_id"], "stale first boot")
@@ -489,6 +560,9 @@ def _accept(ctx, rollback):
     ctx.event("a-restarted", **normal)
     returned = _download(ctx, normal)
     require(returned["boot_id"] != first["boot_id"], "reused first boot after download")
+    if a_only:
+        ctx.event("a-accepted", **returned)
+        return _status(ctx)
     ctx.event("mirror-request", boot_id=returned["boot_id"], batch=returned["batch"])
     abaccept.request(ctx, returned, "finish-bootstrap")
     _wait_after(ctx, "1d6b:0104", 240)
@@ -553,7 +627,8 @@ cat /rom/etc/rg500l/release
 cat /proc/sys/kernel/random/boot_id
 tr -d '\000' </proc/device-tree/chosen/rg500l,kernel-sha256
 echo
-sha256sum /dev/ubiblock0_0 | cut -d' ' -f1
+tr -d '\000' </proc/device-tree/chosen/rg500l,root-sha256
+echo
 for off in 2048 264192 526336 788480; do
     hexdump -v -s "$off" -n 32 -e '32/1 "%02x" "\n"' /dev/mtd3ro
 done
@@ -614,7 +689,7 @@ def _settle_old_b(ctx):
         time.sleep(301 - up)
 
 
-def _install(ctx, source, *, prepared=None):
+def _install(ctx, source, *, prepared=None, isolated_boot=None):
     from . import abentry
     require(source["active"] == "b", "missing verified B")
     if prepared is None:
@@ -622,7 +697,7 @@ def _install(ctx, source, *, prepared=None):
         _logs(ctx, source["boot_id"], legacy=True)
     else:
         require(source == prepared, "legacy B or inactive A changed before installation")
-    trial_boot = abentry.stage_a(ctx)
+    trial_boot = abentry.stage_a(ctx, isolated_boot=isolated_boot)
     _dispatch(ctx, "rollback", source, trial_boot)
     ctx.event("rollback-dispatched", **trial_boot)
     trial_id = _observe_trial(ctx, trial_boot)
@@ -640,10 +715,50 @@ def _install(ctx, source, *, prepared=None):
     installed = abentry.stage_a(ctx, returned=trial_boot)
     _dispatch(ctx, "bootstrap", returned, installed)
     ctx.event("bootstrap-dispatched", **installed)
+    if isolated_boot is not None:
+        return _accept(ctx, returned, a_only=True)
     final = _accept(ctx, returned)
     _status(ctx, pending=final)
     ctx.event("accepted", **final)
     return final
+
+
+def _replacement_origin(ctx, old, source):
+    from . import abentry, install
+
+    report = _status(old)
+    records = _records(old)
+    require(ctx.pin != old.pin and ctx.release[0]["batch"] != old.release[0]["batch"] and
+            report["state"] == "incomplete-do-not-replay" and
+            report.get("bootstrap", {}).get("state") == "dispatched-unverified" and
+            not {"replacement", "a-confirmed", "a-reboot", "mirror-request", "accepted"} & records.keys(),
+            "not a failed first A installation")
+    dispatched = records["bootstrap-dispatched"]
+    prior = records["rollback-verified"]
+    require(dispatched["boot_sha256"] == install.padded_digest(old.release[1][0].boot, 32 << 20)
+            and source["active"] == "b" and source["control"] == abentry.FAILED
+            and source["misc_sha256"] == prior["misc_sha256"] and not source["writes"]
+            and source["boot_id"] not in {row.get("boot_id") for row in records.values()},
+            "wrong return from unconfirmed A")
+    return dict(pin=old.pin, boot_id=source["boot_id"], misc_sha256=source["misc_sha256"])
+
+
+def _replace_a(ctx, old_run, boot):
+    from . import abentry, abservice, abtransport
+
+    require(not os.path.lexists(ctx.journal) and re.fullmatch(abentry.ID, boot),
+            "fresh run and returned B boot ID required")
+    old = bind(old_run, records_only=True)
+    trial.check_host()
+    abtransport.verify_tools(ctx)
+    recovery = abservice.inspect(ctx)
+    require(recovery["boot_a_restore"] and not recovery["blocked"] and not recovery["service"]
+            and _usb(ctx) == "2c7c:7003", "recovery or original B unavailable")
+    source = abentry.inspect_b(ctx, isolated_boot=boot)
+    origin = _replacement_origin(ctx, old, source)
+    ctx.journal.mkdir(mode=0o700)
+    ctx.event("replacement", **origin)
+    return _install(ctx, source, isolated_boot=boot)
 
 
 def _migrate(ctx):
@@ -721,9 +836,11 @@ def _after_read(ctx, boot_id=None):
     return _install(ctx, abentry.inspect_b(ctx))
 
 
-def execute(action, run, *, after_read=None):
+def execute(action, run, *, after_read=None, previous_run=None, boot_id=None):
     require(after_read is None or action == "migrate", "only migrate can continue a DA read")
-    if action == "migrate":
+    require((previous_run is not None) == (boot_id is not None) == (action == "replace-a"),
+            "replace-a requires --previous-run and --boot-id")
+    if action in ("migrate", "replace-a"):
         from . import identity
         require("RG500L_TRIAL_SECRET" in os.environ, "private login required")
         secret = identity.trial_secret()
@@ -731,14 +848,16 @@ def execute(action, run, *, after_read=None):
                 "invalid field login")
     else:
         os.environ.pop("RG500L_TRIAL_SECRET", None)
-    ctx = bind(run)
     if action == "status":
-        return _status(ctx)
+        return _status(bind(run, records_only=True))
+    ctx = bind(run)
     with resident.exclusive():
         if action == "preflight":
             return _preflight(ctx)
         if action == "service-plan":
             return _plan(ctx)
+        if action == "replace-a":
+            return _replace_a(ctx, previous_run, boot_id)
         require(action == "migrate", "unknown field operation")
         return _migrate(ctx) if after_read is None else _after_read(ctx, after_read)
 
@@ -746,13 +865,16 @@ def execute(action, run, *, after_read=None):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=("preflight", "service-plan", "migrate", "status"))
+    parser.add_argument("action", choices=("preflight", "service-plan", "migrate", "replace-a", "status"))
+    parser.add_argument("--previous-run", type=Path, help="previous failed first A installation")
+    parser.add_argument("--boot-id", help="current original B boot ID after failed first A")
     parser.add_argument("run", type=Path)
     parser.add_argument("--after-read", metavar="RETURNED_BOOT_ID",
                         help="continue from an observed legacy A or B boot before firmware installation")
     args = parser.parse_args()
     try:
-        result = execute(args.action, args.run, after_read=args.after_read)
+        result = execute(args.action, args.run, after_read=args.after_read,
+                         previous_run=args.previous_run, boot_id=args.boot_id)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         # Subprocess and SSH errors can carry a full command or a private path.
         cause = str(error) if type(error) is ValueError else type(error).__name__

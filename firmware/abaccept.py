@@ -52,10 +52,11 @@ def _run(args, timeout=15):
     return result.stdout.decode("ascii").replace("\r\n", "\n")
 
 
-def _secret():
+def _secret(*, reject=False):
     value = identity.trial_secret()
-    require(value != identity.DEFAULT_LOGIN and "{{" not in value and "$$SEC" not in value,
-            "protected field login required")
+    if reject:
+        wrong = "rg-ab-invalid-login"
+        return wrong + "-2" if value == wrong else wrong
     return value
 
 
@@ -142,6 +143,11 @@ tr '\000' '\n' <"/proc/$pid/cmdline" | grep -Fxq /sbin/adbd_usb
 """
 READY = r"""set -eu
 test -f /tmp/rg500l/management-ready
+exec 9</tmp/rg500l-slot.lock
+flock -s -n 9
+if [ "$(tail -1 /rom/etc/rg500l/release)" = b ]; then
+    [ "$(hexdump -v -s 2061 -n 1 -e '1/1 "%02x"' /dev/mtd3ro)" = 00 ]
+fi
 cat /tmp/rg500l-resident-state /rom/etc/rg500l/release /proc/sys/kernel/random/boot_id
 cut -d ' ' -f 1 /proc/uptime
 """
@@ -193,8 +199,8 @@ def _parse(ctx, slot, raw):
             status["trust"] == "verified" and status["state"] == "confirmed" and
             status["online_upgrade"] is False and status["pair"] is None and
             status["active"] == slot and status["serial"] == serial and status["batch"] == batch and
-            type(pairs) is int and ((phase == "complete" and pairs == 16) or
-            (phase == "await-return" and slot == "a" and serial == 8 and 13 <= pairs < 16)),
+            dr.valid_pair_evidence(status) and (phase == "complete" or
+            (phase == "await-return" and slot == "a" and serial == 8)),
             "unconfirmed or incomplete release")
     header = lines[4]
     control = header[16:32]
@@ -222,6 +228,8 @@ def _parse(ctx, slot, raw):
     record = dict(active=slot, serial=serial, batch=batch, control=control, phase=phase,
                   matched_pairs=pairs, boot_id=row[1], uptime=int(row[2]), config_sha256=row[4],
                   identity_sha256=ident[:64], key=hashlib.sha256(key.encode()).hexdigest())
+    if pairs is None:
+        record["evidence"] = "receipt"
     return record, key, tls[:64], lines[8], lines[3]
 
 
@@ -243,7 +251,7 @@ def _ssh(ctx, host, dev, command, *, reject=False, timeout=30):
     args = soak.ssh_command(host, ctx.run / "hosts", dev, model=True)
     args[1:1] = ["-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "HostKeyAlias=" + dr.HOST]
     args[-1] = command
-    with _prompt(ctx, identity.DEFAULT_LOGIN if reject else _secret()):
+    with _prompt(ctx, _secret(reject=reject)):
         proc = subprocess.run(args, capture_output=True, timeout=timeout)
     if reject:
         require(proc.returncode == 255 and
@@ -276,7 +284,7 @@ def _luci(host, dev, pin, reject):
     client = BoundHTTPS(host, timeout=10, context=context)
     try:
         body = urllib.parse.urlencode(dict(luci_username="root",
-                                          luci_password=identity.DEFAULT_LOGIN if reject else _secret()))
+                                          luci_password=_secret(reject=reject)))
         client.request("POST", "/cgi-bin/luci/", body, {"Content-Type": "application/x-www-form-urlencoded"})
         response = client.getresponse()
         response.read()

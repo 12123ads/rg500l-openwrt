@@ -1,0 +1,69 @@
+#!/bin/sh
+set -eu
+exec >/dev/console 2>&1
+[ "$(tr -d '\000' </proc/device-tree/model)" = linux,dummy-virt ]
+grep -qw rgtest=native /proc/cmdline
+trap 'echo RG-NATIVE-STOP; /etc/rg-led-status; logread | grep -E "rg-controls|gpio|leds" | tail -12; poweroff -f' EXIT
+set -- /sys/devices/platform/simtest/gpiochip*
+test "$#" = 1
+bank=$1
+test -L /sys/bus/platform/devices/testlights/driver
+base=/sys/class/leds/5g_evb
+/etc/rg-led-status >/tmp/lights
+cat /tmp/lights
+test "$(grep -c ' brightness=0 trigger=none$' /tmp/lights)" = 7
+check_light() {
+    led=${base}_$1
+    test "$(cat "$bank/sim_gpio$2/value")" = 0
+    echo 1 >"$led/brightness"
+    test "$(cat "$bank/sim_gpio$2/value")" = 1
+    echo 0 >"$led/brightness"
+    test "$(cat "$bank/sim_gpio$2/value")" = 0
+}
+check_light sim 12
+check_light voice 5
+check_light wifi_mesh 13
+check_light net_mode 4
+check_light air_plane 14
+check_light net_status 15
+check_light system 16
+
+network_event() (
+    ACTION=$1
+    INTERFACE=$2
+    . /etc/hotplug.d/iface/90-rg-controls
+)
+network_event ifup lan
+test "$(cat "$bank/sim_gpio15/value")" = 0
+network_event ifup wan
+test "$(cat "$bank/sim_gpio15/value")" = 1
+network_event ifdown wan
+test "$(cat "$bank/sim_gpio15/value")" = 0
+echo default-on >"${base}_net_status/trigger"
+network_event ifdown wan
+grep -q '\[default-on\]' "${base}_net_status/trigger"
+test "$(cat "$bank/sim_gpio15/value")" = 1
+echo none >"${base}_net_status/trigger"
+
+supply() (
+    SUBSYSTEM=power_supply
+    POWER_SUPPLY_NAME=fixture
+    POWER_SUPPLY_ONLINE=$2
+    ACTION=$1
+    . /etc/hotplug.d/power_supply/90-rg-controls
+)
+supply add 1
+supply change 1
+supply change 0
+supply change 0
+supply remove 0
+supply remove 0
+test "$(cat /tmp/rg500l/supply.fixture)" = removed
+logread | awk '/rg-controls.*supply fixture / { print $NF }' >/tmp/supply-events
+printf 'online\noffline\nremoved\n' >/tmp/supply-want
+cmp /tmp/supply-events /tmp/supply-want
+test -f /tmp/rg500l/management-ready
+echo RG-LED-AND-SUPPLY
+echo RG-NATIVE-PASS
+trap - EXIT
+poweroff -f

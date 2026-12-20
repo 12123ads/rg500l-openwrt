@@ -1,0 +1,217 @@
+#!/bin/sh
+# PID 1 in the diskless QEMU fixture only. The factory binaries, scripts and
+# comparison images arrive in the same authenticated, temporary initramfs.
+set -e
+export PATH=/bin:/sbin:/usr/sbin
+test "$$" = 1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+grep -qw 'rgtest=013424-preloader' /proc/cmdline
+grep -q 'linux,dummy-virt' /proc/device-tree/compatible
+mount -t devtmpfs devtmpfs /dev
+trap 'echo "RG-PL STOP"; poweroff -f' EXIT
+set -o pipefail
+writer=window
+if grep -qw 'rgwriter=vendor' /proc/cmdline; then writer=vendor
+else grep -qw 'rgwriter=window' /proc/cmdline; fi
+fail_erase=0
+if grep -qw 'nandsim.weakblocks=17:1' /proc/cmdline; then fail_erase=1; fi
+
+for n in 0 1 2 3; do
+    dir="/sys/class/mtd/mtd$n"
+    test "$(cat "$dir/name")" = "NAND simulator partition $n"
+    test "$(cat "$dir/type")" = nand
+    test "$(cat "$dir/writesize")" = 4096
+    test "$(cat "$dir/erasesize")" = 262144
+    if [ "$(cat "$dir/bad_blocks")" != 0 ]; then
+        echo "RG-PL REJECT bad block mtd$n"
+        trap - EXIT
+        poweroff -f
+        exit 1
+    fi
+    test "$(cat "$dir/ecc_failures")" = 0
+done
+test "$(cat /sys/class/mtd/mtd4/name)" = "NAND simulator partition 4"
+test ! -e /sys/class/mtd/mtd5
+test "$(cat /sys/class/mtd/mtd0/size)" = 4194304
+test "$(cat /sys/class/mtd/mtd1/size)" = 2097152
+test "$(cat /sys/class/mtd/mtd2/size)" = 1048576
+test "$(cat /sys/class/mtd/mtd3/size)" = 1048576
+mkdir -p /dev/mtd
+ln -s /dev/mtd3 /dev/mtd/misc
+
+# Scope the original script's partition lists to the optional component.
+# Both lists still pass through the original clone_image_adapter skip.
+include() {
+    test "$1" = /lib/upgrade
+    . /lib/upgrade/bootctrl.sh
+    . /lib/upgrade/platform.sh
+    PARTITION_LIST_A=$PARTITION_PRELOADER_A
+    PARTITION_LIST_B=$PARTITION_PRELOADER_B
+}
+v() { echo "$*"; }
+
+# Translate only the two factory labels to the simulator's character devices.
+# Verify the actual stream fed to mtd and its exact phase, before permitting
+# the guest write. Do not let a bad block redirect it outside the window.
+mtd() {
+    local target expected
+    test "$#" = 5 && test "$1 $2 $3 $4" = '-p 262144 write -' || return 1
+    test "$option" = with || return 1
+    case "$stage/$5" in
+        upgrade/preloader)
+            test "$(get_bootctrl "$source_up" 1)" = 04 || return 1
+            target=/dev/mtd0
+            expected=/data/program
+            ;;
+        s99/preloader_backup)
+            test "$(get_bootctrl "$peer_up" 1)" = 01 || return 1
+            test "$(get_bootctrl "$peer_good" 1)" = 00 || return 1
+            test "$(get_bootctrl "$peer_try" 1)" = 00 || return 1
+            cmp /dev/mtd0ro /tmp/reference0 || return 1
+            target=/dev/mtd1
+            expected=/data/window
+            ;;
+        *) return 1 ;;
+    esac
+    test "$(cat "/sys/class/mtd/${target##*/}/bad_blocks")" = 0 || return 1
+    cat > /tmp/incoming && cmp /tmp/incoming "$expected" || return 1
+    if [ "$writer" = vendor ]; then
+        /sbin/mtd -p 262144 write - "$target" < /tmp/incoming || return 1
+    else
+        /write-window "$stage" < /tmp/incoming || return 1
+    fi
+    echo "$stage" >> /tmp/writes
+}
+
+# In the reverse direction leave markers at the start of every trailing
+# erase block. Erasing an extra otherwise-empty block must be observable.
+prepare_snapshots() {
+    local n block count
+    for n in 0 1; do
+        cp "/data/mtd$n" "/tmp/reference$n"
+        if [ "$source" = b ] || [ "$fail_erase" = 1 ]; then
+            count=$(($(cat "/sys/class/mtd/mtd$n/size") / 262144))
+            block=2
+            while [ "$block" -lt "$count" ]; do
+                printf 'guard' | dd of="/tmp/reference$n" bs=1 seek=$((block * 262144)) \
+                    conv=notrunc 2>/dev/null
+                block=$((block + 1))
+            done
+        fi
+        cp "/tmp/reference$n" "/tmp/stale$n"
+        dd if=/dev/zero of="/tmp/stale$n" bs=262144 seek=1 count=1 conv=notrunc 2>/dev/null
+    done
+}
+name=preloader_evb6890v1_64_cpe.bin
+cp /data/program "/tmp/$name"
+(cd /tmp && tar -czf with.ota "$name")
+# vendor_info is ignored by do_upgrade_ab and does not match a partition.
+echo 'QL_ENDC=fixture' > /tmp/vendor_info
+(cd /tmp && tar -czf without.ota vendor_info)
+
+# Compare all four complete misc blocks to an independent expected image.
+# The NAND fixture supplies synthetic controller input; it never restores
+# a captured misc or loads the program as executable code.
+control_image() {
+    local file="$1" ctrl="$2" block
+    cp /tmp/erased "$file"
+    for block in 0 1 2 3; do
+        printf '%b' "\000AB0\377\377\377\377$ctrl" |
+            dd of="$file" bs=1 seek=$((block * 262144 + 2048)) conv=notrunc 2>/dev/null
+    done
+}
+dd if=/dev/zero bs=262144 count=4 2>/dev/null | tr '\000' '\377' > /tmp/erased
+for source in a b; do
+    prepare_snapshots
+    for option in with without; do
+        case "$source" in
+            a) initial='\017\000\001\000\016\000\001\000'
+               source_up=2059 peer_up=2063 peer_good=2062 peer_try=2061 ;;
+            b) initial='\016\000\001\000\017\000\001\000'
+               source_up=2063 peer_up=2059 peer_good=2058 peer_try=2057 ;;
+        esac
+        for n in 0 1 3; do flash_erase -q "/dev/mtd$n" 0 0; done
+        for n in 0 1; do
+            nandwrite -q "/dev/mtd$n" "/tmp/stale$n"
+            cmp "/dev/mtd${n}ro" "/tmp/stale$n"
+        done
+        control_image /tmp/control "$initial"
+        nandwrite -q /dev/mtd3 /tmp/control
+        cmp /dev/mtd3ro /tmp/control
+        : > /tmp/writes
+        include /lib/upgrade
+        FLASH_TYPE=$(get_flash_type)
+        test "$FLASH_TYPE" = nand
+        stage=upgrade
+        do_upgrade_ab "/tmp/$option.ota"
+        flag='\000'
+        if [ "$option" = with ]; then
+            flag='\001'
+            test "$(cat /tmp/writes)" = upgrade
+            cmp /dev/mtd0ro /tmp/reference0
+        else
+            test ! -s /tmp/writes
+            cmp /dev/mtd0ro /tmp/stale0
+        fi
+        cmp /dev/mtd1ro /tmp/stale1
+        old="\016\000\001$flag"
+        pending="\017\003\000$flag"
+        good="\017\000\001$flag"
+        if [ "$source" = a ]; then trial="$old$pending"; final="$old$good"
+        else trial="$pending$old"; final="$good$old"; fi
+        control_image /tmp/control "$trial"
+        cmp /dev/mtd3ro /tmp/control
+        stage=s99
+        if [ "$fail_erase" = 1 ]; then
+            # An independent S99 shell must return on the actual failed
+            # MEMERASE, before setting the candidate's success bit.
+            ( trap - EXIT; set -e; . /etc/init.d/zmtk_boot_done; check_bootctrl ) >/tmp/s99.log 2>&1 &
+            s99_pid=$!
+            if wait "$s99_pid"; then exit 1; fi
+            grep -q 'fixed Preloader erase:' /tmp/s99.log || { cat /tmp/s99.log; exit 1; }
+            test "$source/$option" = a/with
+            test "$(cat /tmp/writes)" = upgrade
+            control_image /tmp/control "$old\017\000\000$flag"
+            cmp /dev/mtd3ro /tmp/control
+            cmp /dev/mtd0ro /tmp/reference0
+            cmp /dev/mtd2ro /tmp/erased
+            # A failed erase may destroy its own block. All other blocks,
+            # including the guard in the next erase block, must survive.
+            dd if=/dev/mtd1ro of=/tmp/failed bs=262144 skip=1 count=1 2>/dev/null
+            if cmp -s /tmp/failed /data/window; then exit 1; fi
+            cp /tmp/reference1 /tmp/after
+            dd if=/tmp/failed of=/tmp/after bs=262144 seek=1 count=1 conv=notrunc 2>/dev/null
+            cmp /dev/mtd1ro /tmp/after
+            echo "RG-PL REJECT S99 erase"
+            trap - EXIT
+            poweroff -f
+            exit 0
+        fi
+        . /etc/init.d/zmtk_boot_done
+        check_bootctrl
+        control_image /tmp/control "$final"
+        cmp /dev/mtd3ro /tmp/control
+        # Re-enter S99 with an already successful slot. No second copy.
+        . /etc/init.d/zmtk_boot_done
+        check_bootctrl
+        cmp /dev/mtd3ro /tmp/control
+        if [ "$option" = with ]; then
+            test "$(cat /tmp/writes)" = "$(printf 'upgrade\ns99')"
+            cmp /dev/mtd0ro /tmp/reference0
+            cmp /dev/mtd1ro /tmp/reference1
+        else
+            test ! -s /tmp/writes
+            cmp /dev/mtd0ro /tmp/stale0
+            cmp /dev/mtd1ro /tmp/stale1
+        fi
+        cmp /dev/mtd2ro /tmp/erased
+        for n in 0 1 2 3; do
+            test "$(cat "/sys/class/mtd/mtd$n/ecc_failures")" = 0
+            test "$(cat "/sys/class/mtd/mtd$n/corrected_bits")" = 0
+        done
+        echo "RG-PL PASS $source $option"
+    done
+done
+trap - EXIT
+poweroff -f

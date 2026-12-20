@@ -1,0 +1,5 @@
+#!/bin/sh
+# The isolated 500L 6.18.55 trial root must not write firmware from LuCI or a
+# shell on either slot during single-slot acceptance.
+echo "sysupgrade disabled on the 500L 6.18.55 trial root" >&2
+exit 1

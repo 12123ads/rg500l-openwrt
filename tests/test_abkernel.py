@@ -5,8 +5,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from firmware import WORK, disk, mtdpolicy, ubi, ubiprobe
+from firmware import WORK, disk, image, mtdpolicy, ubi, ubiprobe
 from firmware.full import early
 
 
@@ -41,14 +42,20 @@ class BootProfiles(unittest.TestCase):
             def fields(option, *args):
                 return subprocess.check_output(["fdtget", option, dt, *args], text=True).splitlines()
 
-            for action, count in zip(PROFILES, (24, 25, 32, None)):
+            cases = (("ab-a", 24, 8), ("ab-b", 25, 8), ("ab-rollback", 32, 8),
+                     ("ab-bridge", None, 8), ("ab-b", 24, 12), ("ab-a", 24, 13), ("ab-b", 25, 13))
+            for action, count, serial in cases:
                 if count:
                     volume = bytes(count * ubi.LEB)
                     slot = "b" if action == "ab-b" else "a"
+                    binding = dict(BINDING, serial=serial)
                     dt.write_bytes(early.release_tree(KEY, volume, slot,
-                                                      rollback=action == "ab-rollback", **BINDING))
+                                                      rollback=action == "ab-rollback", **binding))
                     self.assertEqual(fields("-ts", "/chosen", "rg500l,release"),
-                                     ["8", BINDING["batch"], slot, ""])
+                                     [str(serial), BINDING["batch"], slot, ""])
+                    self.assertEqual({p for p in fields("-p", "/chosen") if p.startswith("rg500l,")},
+                                     {"rg500l," + p for p in ("action", "kernel-sha256", "release",
+                                      "root-sha256", "preinit-sha256", "root-lebs", "data-lebs")})
                     self.assertEqual(fields("-ts", "/chosen", "rg500l,preinit-sha256"),
                                      [BINDING["preinit"]])
                     for prop, value in (("root-lebs", str(count)), ("data-lebs", str(940-count)),
@@ -57,6 +64,10 @@ class BootProfiles(unittest.TestCase):
                 else:
                     dt.write_bytes(early.bridge_tree(KEY))
                     self.assertNotIn("rg500l,root-lebs", fields("-p", "/chosen"))
+                has_ppe = "rg500l,ppe-forward" in fields("-p", "/ethernet@15100000")
+                self.assertEqual(has_ppe, serial >= 13)
+                if has_ppe:
+                    self.assertEqual(fields("-tx", "/ethernet@15100000", "rg500l,ppe-forward"), [""])
                 self.assertEqual(fields("-ts", "/chosen", "rg500l,action"), [action])
                 self.assertEqual(fields("-ts", "/chosen", "rg500l,kernel-sha256"), [KEY])
                 self.assertNotIn("ubi.", fields("-ts", "/chosen", "bootargs")[0])
@@ -69,8 +80,32 @@ class BootProfiles(unittest.TestCase):
                                  [p[0] for p in parts])
                 self.assertEqual(fields("-tx", *(v for p in paths for v in (p, "reg"))),
                                  [f"{start:x} {size:x}" for _, start, size in parts])
+                allowed = PROFILES[action]
+                if serial >= 10:
+                    peer = "_a" if slot == "b" else "_b"
+                    allowed = [i for i, (name, _, _) in enumerate(parts)
+                               if name in {"misc", "rootfs_" + slot} or name.endswith(peer)]
                 self.assertEqual([i for i, path in enumerate(paths)
-                                  if "read-only" not in fields("-p", path)], PROFILES[action])
+                                  if "read-only" not in fields("-p", path)], allowed)
+
+    def test_release_requires_its_own_ppe_profile(self):
+        rd = b"release initramfs"
+        boot = b"RG-AB policy ab-a\n" + rd
+        ppe = b"mt6890_ppe_xmit\0mt6890_ppe_forget\0rg500l,ppe-forward\0"
+        config = image.USB_FFS | ubiprobe.PPE_CONFIG
+        with patch.object(ubiprobe, "_check_base", return_value=config - {"CONFIG_NF_CONNTRACK=m"}):
+            with self.assertRaises(ValueError):
+                ubiprobe.check_release_kernel(boot + ppe, rd, "a", serial=13)
+        with patch.object(ubiprobe, "_check_base", return_value=config):
+            ubiprobe.check_release_kernel(boot, rd, "a", serial=12)
+            for serial in (13, 14):
+                ubiprobe.check_release_kernel(boot + ppe, rd, "a", serial=serial)
+            for serial, features in ((12, ppe), (13, b""), (13, b"mt6890_ppe_xmit"),
+                                     (13, ppe + b"rg500l,ppe-learn-lab"),
+                                     (13, ppe + b"rg_ppe_probe_store"),
+                                     (13, ppe + image.FORWARD_LAB)):
+                with self.subTest(serial=serial, features=features), self.assertRaises(ValueError):
+                    ubiprobe.check_release_kernel(boot + features, rd, "a", serial=serial)
 
     def test_driver(self):
         # Exercise the exact C predicates after applying the real patch stack.

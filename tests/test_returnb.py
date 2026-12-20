@@ -58,7 +58,13 @@ int main(void)
 # production board, mounted system, chosen properties or uptime.
 GUEST = r"""
 #define main returnb_main
+#ifdef VISIT_GUEST
+#include "abvisit.c"
+#elif defined(HEALTH_GUEST)
+#include "abhealth.c"
+#else
 #include "returnb.c"
+#endif
 #undef main
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -68,9 +74,25 @@ GUEST = r"""
 #include <sys/reboot.h>
 #include <sys/wait.h>
 
-enum scenario { BOARD, INSPECT, SWAP, WRITE_ERROR, SYNC_ERROR, DAMAGED, INTERRUPT };
+enum scenario { BOARD, INSPECT, SWAP, WRITE_ERROR, SYNC_ERROR, DAMAGED, INTERRUPT, ECC_ERROR };
 static image_t original, wanted;
 static int damage;
+#ifdef HEALTH_GUEST
+static int bad_ecc;
+#include <stdarg.h>
+int __real_ioctl(int, int, ...);
+int __wrap_ioctl(int fd, int request, ...)
+{
+    va_list args;
+    va_start(args, request);
+    void *arg = va_arg(args, void *);
+    va_end(args);
+    int result = __real_ioctl(fd, request, arg);
+    if (!result && bad_ecc && (unsigned)request == ECCGETSTATS)
+        ((struct mtd_ecc_stats *)arg)->failed = 1;
+    return result;
+}
+#endif
 
 ssize_t __real_pwrite(int, const void *, size_t, off_t);
 ssize_t __wrap_pwrite(int fd, const void *buf, size_t len, off_t at)
@@ -121,7 +143,13 @@ static void attempt(enum scenario op, int success)
             int fd=open("/proc/sys/kernel/random/boot_id",O_RDONLY|SAFE);
             CHECK(fd>=0 && read(fd,id,sizeof(id))==37 && !close(fd));
             id[36]=0;
+#ifdef VISIT_GUEST
+            execl("/returnb","abvisit",id,"from-a","invalid","--check",(char *)NULL);
+#elif defined(HEALTH_GUEST)
+            execl("/returnb","abhealth",id,"--check",(char *)NULL);
+#else
             execl("/returnb","returnb",id,"--swap-priorities",(char *)NULL);
+#endif
             _exit(99);
         }
         int lock=lock_slot();
@@ -129,7 +157,21 @@ static void attempt(enum scenario op, int success)
         if (op==SYNC_ERROR) inject(SYS_sync,SECCOMP_RET_ERRNO|EIO);
         if (op==INTERRUPT) inject(SYS_sync,SECCOMP_RET_KILL_PROCESS);
         damage=op==DAMAGED;
+#ifdef VISIT_GUEST
+        unsigned char sum[32];
+        char pin[65];
+        CHECK(!mbedtls_sha256((const unsigned char *)original, sizeof(original),sum,0));
+        for(int i=0; i<32; i++) snprintf(pin+2*i,3,"%02x",sum[i]);
+        bad_ecc = op == ECC_ERROR;
+        visit(VISIT_GUEST == 2, op != INSPECT, pin);
+#elif defined(HEALTH_GUEST)
+        static image_t image;
+        bad_ecc = op == ECC_ERROR;
+        snapshot(image);
+        if (op != INSPECT) record_health(image);
+#else
         maintain(op!=INSPECT);
+#endif
         CHECK(!close(lock));
         _exit(0);
     }
@@ -155,7 +197,20 @@ static void seed(int conflict, int missing)
         memset(p,17+i,PAGE);
         memset(p+BLOCK-PAGE,41+i,PAGE);
         memcpy(p+HEADER,"\0AB0\xff\xff\xff\xff\x0f\x01\x01\x00\x0e\x00\x01\x00",16);
-        if (conflict && i==3) p[HEADER+9]=0;
+#ifdef HEALTH_GUEST
+#ifdef VISIT_GUEST
+        p[HEADER+9]=0;
+        if(VISIT_GUEST==2) {
+            p[HEADER+8]=14;
+            p[HEADER+12]=15;
+            p[HEADER+13]=1;
+        }
+#else
+        p[HEADER+9]=3;
+#endif
+        memset(p+HEADER+16,255,16);
+#endif
+        if (conflict && i==3) p[HEADER+9]^=1;
         if (missing) p[HEADER+14]=0;
         CHECK(!ioctl(fd,MEMERASE,&e));
         CHECK(pwrite(fd,p,PAGE,i*BLOCK)==PAGE);
@@ -176,8 +231,16 @@ static void verify_image(void)
 
 static void swapped(int i)
 {
+#ifdef VISIT_GUEST
+    wanted[i][HEADER+8]=VISIT_GUEST==2 ? 15 : 14;
+    wanted[i][HEADER+12]=VISIT_GUEST==2 ? 14 : 15;
+    wanted[i][HEADER+13]=0;
+#elif defined(HEALTH_GUEST)
+    wanted[i][HEADER+9]=0;
+#else
     wanted[i][HEADER+8]=14;
     wanted[i][HEADER+12]=15;
+#endif
 }
 
 int main(void)
@@ -193,6 +256,15 @@ int main(void)
     absent(STARTED);
     verify_image();
     puts("RETURNB production refused virt");
+#ifdef HEALTH_GUEST
+    int held = lock_slot();
+    attempt(SWAP,0);
+    CHECK(!close(held));
+    attempt(ECC_ERROR,0);
+    absent(STARTED);
+    verify_image();
+    puts("ABHEALTH concurrent lock and ECC error refused");
+#endif
     attempt(INSPECT,1);
     absent(STARTED);
     verify_image();
@@ -225,7 +297,11 @@ int main(void)
         CHECK(!umount("/tmp"));
     }
     puts("RETURNB write, sync, readback and interruption stopped before block 2");
+#ifdef HEALTH_GUEST
+    puts("ABHEALTH SIM PASS");
+#else
     puts("RETURNB SIM PASS");
+#endif
     reboot(RB_POWER_OFF);
     return 1;
 }
@@ -242,6 +318,28 @@ class ReturnB(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("RG500L_RETURNB_QEMU") == "1",
                          "requires the local OpenWrt toolchain and QEMU nandsim kernel")
     def test_nandsim(self):
+        self.nandsim()
+
+    @unittest.skipUnless(os.environ.get("RG_ABHEALTH_QEMU") == "1",
+                         "requires authenticated AB256 inputs and QEMU nandsim")
+    def test_health_nandsim(self):
+        from firmware import abhealth
+        refs = abhealth.references(Path(os.environ["RG_CELLULAR_PACKAGE"]).absolute(),
+                                   Path(os.environ["RG_RESIDENT_BOOT"]).absolute(),
+                                   Path(os.environ["RG_AB_BACKUP"]).absolute())
+        self.nandsim(refs)
+
+    @unittest.skipUnless(os.environ.get("RG_ABVISIT_QEMU") == "1",
+                         "requires authenticated AB256 inputs and QEMU nandsim")
+    def test_visit_nandsim(self):
+        from firmware import abhealth
+        refs = abhealth.references(*(Path(os.environ[k]).absolute() for k in
+                                     ("RG_CELLULAR_PACKAGE", "RG_RESIDENT_BOOT", "RG_AB_BACKUP")))
+        for direction in (1, 2):
+            with self.subTest(source=direction):
+                self.nandsim(refs, direction)
+
+    def nandsim(self, refs=None, visit=0):
         self.assertNotEqual(os.geteuid(), 0)
         cc, = STAGING.glob("toolchain-aarch64_*/bin/aarch64-openwrt-linux-gcc")
         with tempfile.TemporaryDirectory(dir=WORK) as folder:
@@ -251,10 +349,24 @@ class ReturnB(unittest.TestCase):
             cmdline = ("console=ttyAMA0 panic=1 loglevel=4 rgtest=returnb-" + secrets.token_hex(12) +
                        " nandsim.id_bytes=0xad,0xa3,0x81,0x16,0x20 nandsim.overridesize=10"
                        " nandsim.bch=12 nandsim.parts=16,8,4,4")
-            subprocess.run([cc, *FLAGS, SOURCE, "-o", d/"returnb"], cwd=d, env=env,
-                           check=True, timeout=20)
+            flags = []
+            if refs:
+                from firmware import abhealth
+                from firmware.full import install
+                usr = STAGING / install.TARGET / "usr"
+                name = "abvisit" if visit else "abhealth"
+                abhealth.compile_helper(d, refs, name=name)
+                (d/name).rename(d/"returnb")
+                flags = ["-DHEALTH_GUEST", "-I", d, "-I", usr/"include",
+                         "-Wl,--wrap=ioctl", "-L", usr/"lib", "-lmbedcrypto"]
+                if visit:
+                    flags.append("-DVISIT_GUEST=" + str(visit))
+            else:
+                name = "returnb"
+                subprocess.run([cc, *FLAGS, SOURCE, "-o", d/"returnb"], cwd=d, env=env,
+                               check=True, timeout=20)
             subprocess.run([cc, *FLAGS, "-I", SOURCE.parent, '-DGUEST_CMD="' + cmdline + '"',
-                            "-Wl,--wrap=pwrite", "-x", "c", "-", "-o", d/"init"],
+                            "-Wl,--wrap=pwrite", "-x", "c", "-", "-x", "none", *flags, "-o", d/"init"],
                            input=GUEST, text=True, cwd=d, env=env, check=True, timeout=20)
             listing = "".join(f"dir /{name} 755 0 0\n" for name in ("dev", "proc", "sys", "tmp"))
             listing += "nod /dev/console 600 0 0 c 5 1\n"
@@ -273,9 +385,9 @@ class ReturnB(unittest.TestCase):
                     "-kernel", SIM/"arch/arm64/boot/Image", "-initrd", d/"initrd", "-append", cmdline]
             log = subprocess.check_output(cmd, cwd=d, env=env, stderr=subprocess.STDOUT,
                                           input=b"", timeout=30)
-            self.assertIn(b"RETURNB SIM PASS", log, log[-2000:])
+            self.assertIn(b"ABHEALTH SIM PASS" if refs else b"RETURNB SIM PASS", log, log[-2000:])
             self.assertNotIn(b"Kernel panic", log)
-            print("returnb SHA256", hashlib.sha256((d/"returnb").read_bytes()).hexdigest())
+            print(name, "SHA256", hashlib.sha256((d/"returnb").read_bytes()).hexdigest())
             for line in log.splitlines():
-                if line.startswith(b"RETURNB "):
+                if line.startswith((b"RETURNB ", b"ABHEALTH ")):
                     print(line.decode("ascii"))

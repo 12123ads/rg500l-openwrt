@@ -56,6 +56,49 @@ def check_factory():
                     f"factory PMT differs at mtd{i}")
 
 
+def release_policy(slot, *, serial=8):
+    require(type(slot) is str and slot in ("a", "b"), "invalid release slot")
+    require(type(serial) is int and serial >= 8, "invalid release serial")
+    parts = geometry()
+    peer = "_b" if slot == "a" else "_a"
+    writable = {"misc", "rootfs_" + slot}
+    if serial >= 10:
+        writable.update(name for name, _, _ in parts if name.endswith(peer))
+    else:
+        writable.update(name + peer for name in ("boot", "rootfs_sig", "rootfs"))
+    return [[*p, p[0] in writable] for p in parts]
+
+
+def release_action(slot, rollback):
+    require(type(rollback) is bool and type(slot) is str and slot in ("a", "b")
+            and (not rollback or slot == "a"), "invalid release boot mode")
+    return "ab-rollback" if rollback else "ab-" + slot
+
+
+def boot_policy(action, *, serial=8):
+    if action in ("ab-a", "ab-b"):
+        return release_policy(action[-1], serial=serial)
+    require(action in ("ab-rollback", "ab-bridge"), "invalid maintenance mode")
+    writable = (3, 29) if action == "ab-rollback" else (3,)
+    return [[*p, i in writable] for i, p in enumerate(geometry())]
+
+
+def peer_policy():
+    """Only the offline, non-confirmable B trial. Both misc and A stay read-only."""
+    return [[*p, i == 42] for i, p in enumerate(geometry())]
+
+
+def build_policy(policy, *, peer=False):
+    if not peer:
+        return validate(policy)
+    fixed = peer_policy()
+    require(type(policy) is list and len(policy) == len(fixed)
+            and all(type(row) is list and len(row) == 4 and type(row[0]) is str
+                    and type(row[1]) is int and type(row[2]) is int and type(row[3]) is bool
+                    for row in policy) and policy == fixed, "invalid offline B trial permissions")
+    return fixed
+
+
 def validate(policy):
     """Reconstruct a checked table, taking only the permission bits from JSON."""
     parts = geometry()
@@ -81,9 +124,21 @@ def mask(policy):
     return f"0x{bits:016x}ULL"
 
 
-def header(policy):
+def header(policy, *, peer=False):
+    return _rows(build_policy(policy, peer=peer))
+
+
+def boot_header(action, *, serial=8):
+    parts = boot_policy(action, serial=serial)
+    slot = "b" if action == "ab-b" else "a"
+    root = 42 if slot == "b" else 29
+    return (f'#define RG_ACTION "{action}"\n#define RG_SLOT "{slot}"\n'
+            f'#define RG_ACTIVE_ROOT {root}\n' + _rows(parts))
+
+
+def _rows(parts):
     return "".join(f'{{ "{name}", 0x{start:08x}ULL, 0x{start+size:08x}ULL, {str(writable).lower()} }},\n'
-                   for name, start, size, writable in validate(policy))
+                   for name, start, size, writable in parts)
 
 
 def private_dir(directory):

@@ -1,0 +1,14 @@
+--- a/01_rg500l_ab
++++ b/01_rg500l_ab
+@@ -50,7 +50,10 @@ rg_ab_begin() {
+ 	read -r boot < /proc/sys/kernel/random/boot_id || return 1
+ 	printf '%s\n' "$state" > /tmp/rg500l-resident-state.$$ &&
+ 		mv /tmp/rg500l-resident-state.$$ /tmp/rg500l-resident-state || return 1
+-	[ "$serial" -ge 10 ] || [ "$state" != pending ] || printf '%s %s\n' "$boot" "$control"
++	case "$state:$control" in
++		pending:0f0[56]00000e000100) printf '%s %s\n' "$boot" "$control" ;;
++		*) return 0 ;;
++	esac
+ }
+ 
+ # /proc/uptime includes suspend time. Recheck after waking and round up.

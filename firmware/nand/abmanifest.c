@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
@@ -91,31 +92,64 @@ static int field(const char **p, char *out, size_t n)
     return 1;
 }
 
-static int region(const char **p, struct ab_region *r)
+static int token_field(const char **p, char *out, size_t capacity)
 {
-    char token[160];
-    int pinned = r->length != 0;
-    snprintf(token, sizeof(token), "{\"capacity\":%u,\"kind\":\"%s\",\"label\":\"%s\",\"length\":",
-             r->capacity, pinned ? "pinned" : "system", r->label);
-    unsigned length;
-    if (!take(p, token) || !number(p, &length) || length > r->capacity ||
-        (!strcmp(r->name, "root_ro.sig") && length != 3680) ||
-        (pinned && (length != r->capacity || length != r->length)))
+    static const char names[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    size_t n = strspn(*p, names);
+    if (!n || n >= capacity)
         return 0;
-    r->length = length;
-    snprintf(token, sizeof(token), ",\"mtd\":%u,\"name\":\"%s\",\"offset\":%u,\"sha256\":\"",
-             r->mtd, r->name, r->offset);
-    return take(p, token) && (pinned ? take(p, r->sha256) : field(p, r->sha256, 64))
-        && take(p, "\"}");
+    memcpy(out, *p, n);
+    out[n] = 0;
+    *p += n;
+    return 1;
+}
+
+static int region(const char **p, struct ab_region *r, unsigned version)
+{
+    char token[128];
+    snprintf(token, sizeof(token), "{\"capacity\":%u,\"kind\":\"", r->capacity);
+    if (!take(p, token))
+        return 0;
+    if (!r->length) {
+        if (!take(p, "system")) return 0;
+        r->kind = AB_SYSTEM;
+    } else if (version == 1) {
+        if (!take(p, "pinned")) return 0;
+        r->kind = AB_PINNED;
+    } else if (take(p, "payload")) {
+        r->kind = AB_PAYLOAD;
+    } else {
+        if (!take(p, "clone")) return 0;
+        r->kind = AB_CLONE;
+    }
+    snprintf(token, sizeof(token), "\",\"label\":\"%s\",\"length\":", r->label);
+    if (!take(p, token) || !number(p, &r->length) || r->length > r->capacity ||
+        (!strcmp(r->name, "root_ro.sig") && r->length != 3680) ||
+        ((r->kind == AB_CLONE || r->kind == AB_PINNED) && r->length != r->capacity))
+        return 0;
+    snprintf(token, sizeof(token), ",\"mtd\":%u,\"name\":\"", r->mtd);
+    if (!take(p, token))
+        return 0;
+    if (r->kind == AB_PAYLOAD) {
+        if (!r->pattern || !token_field(p, r->name, sizeof(r->name)) ||
+            fnmatch(r->pattern, r->name, 0))
+            return 0;
+    } else if (!take(p, r->name))
+        return 0;
+    snprintf(token, sizeof(token), "\",\"offset\":%u,\"sha256\":\"", r->offset);
+    return take(p, token) &&
+        (r->kind == AB_PINNED ? take(p, r->sha256) : field(p, r->sha256, 64)) &&
+        take(p, "\"}");
 }
 
 static int parse(const char *p, struct ab_release *out)
 {
     if (!take(&p, "{\"batch\":\"") || !field(&p, out->batch, 32) ||
-        !take(&p, "\",\"board\":\"cyber,rg500l-eu-aa\",\"format\":\"rg500l-ab256-release-v1\","
-              "\"layout\":\"ae906066bc0a30388f5c4af065c2485829647cb7643a0f29053ce5e949253711\","
+        !take(&p, "\",\"board\":\"cyber,rg500l-eu-aa\",\"format\":\"rg500l-ab256-release-v") ||
+        !number(&p, &out->version) || (out->version != 1 && out->version != 2) ||
+        !take(&p, "\",\"layout\":\"ae906066bc0a30388f5c4af065c2485829647cb7643a0f29053ce5e949253711\","
               "\"serial\":") || !number(&p, &out->serial) || out->serial < 8 ||
-        !take(&p, ",\"slots\":{"))
+        (out->version == 2) != (out->serial >= 10) || !take(&p, ",\"slots\":{"))
         return 0;
     for (int i = 0; i < 2; i++) {
         struct ab_slot *s = &out->slots[i];
@@ -127,10 +161,17 @@ static int parse(const char *p, struct ab_release *out)
             !take(&p, "\",\"regions\":["))
             return 0;
         for (int j = 0; j < 16; j++) {
-            if ((j && !take(&p, ",")) || !region(&p, &s->regions[j]) ||
-                (i && !ab_expected[i][j].length &&
-                 !strcmp(s->regions[j].sha256, out->slots[0].regions[j].sha256)))
+            struct ab_region *r = &s->regions[j];
+            if ((j && !take(&p, ",")) || !region(&p, r, out->version))
                 return 0;
+            if (i) {
+                const struct ab_region *a = &out->slots[0].regions[j];
+                if (r->kind != a->kind ||
+                    (r->kind == AB_SYSTEM ? !strcmp(r->sha256, a->sha256) :
+                     (r->length != a->length || strcmp(r->sha256, a->sha256) ||
+                      strcmp(r->name, a->name))))
+                    return 0;
+            }
         }
         if (!take(&p, "],\"root_lebs\":") || !number(&p, &s->root_lebs) ||
             s->root_lebs < 24 || s->root_lebs > 32 || s->data_lebs != 940 - s->root_lebs ||
@@ -138,9 +179,18 @@ static int parse(const char *p, struct ab_release *out)
             !take(&p, "\"}"))
             return 0;
     }
-    return out->slots[0].root_lebs == out->slots[1].root_lebs &&
-        strcmp(out->slots[0].root_sha256, out->slots[1].root_sha256) &&
-        take(&p, "},\"target\":\"mediatek/mt6890\"}\n") && !*p;
+    if (out->slots[0].root_lebs != out->slots[1].root_lebs ||
+        !strcmp(out->slots[0].root_sha256, out->slots[1].root_sha256) ||
+        !take(&p, "},\"target\":\"mediatek/mt6890\""))
+        return 0;
+    if (out->version == 2 &&
+        (!take(&p, ",\"vendor_info\":{\"ENDC\":\"") ||
+         !token_field(&p, out->endc, sizeof(out->endc)) || strchr("._-", out->endc[0]) ||
+         !take(&p, "\",\"length\":") || !number(&p, &out->vendor_length) ||
+         out->vendor_length > AB_VENDOR_LIMIT || !take(&p, ",\"sha256\":\"") ||
+         !field(&p, out->vendor_sha256, 64) || !take(&p, "\"}")))
+        return 0;
+    return take(&p, "}\n") && !*p;
 }
 
 static int decode(const char *line, unsigned char *raw, size_t n)
@@ -280,10 +330,57 @@ static int count_is(int fd, int expected)
     return ok;
 }
 
-static int verify(const char *dir, const char *key, struct ab_release *out, int full,
+static int vendor_info(const struct entry *e, const struct ab_release *r)
+{
+    char raw[AB_VENDOR_LIMIT+1], digest[65];
+    unsigned char sum[32];
+    unsigned n = r->vendor_length;
+    if (e->before.st_size != n || pread(e->fd, raw, n, 0) != (ssize_t)n ||
+        mbedtls_sha256((const unsigned char *)raw, n, sum, 0))
+        return 0;
+    hex(sum, sizeof(sum), digest);
+    if (strcmp(digest, r->vendor_sha256))
+        return 0;
+    for (unsigned i = 0; i < n; i++) {
+        unsigned char c = raw[i];
+        if (c == '\r' && i+1 < n && raw[i+1] == '\n')
+            continue;
+        if (c != '\t' && c != '\n' && (c < ' ' || c > '~'))
+            return 0;
+    }
+    raw[n] = 0;
+    int found = 0;
+    char *p = raw;
+    while (p) {
+        char *line = strsep(&p, "\n");
+        size_t len = strlen(line);
+        if (len && line[len-1] == '\r')
+            line[len-1] = 0;
+        if (!strstr(line, "ENDC"))
+            continue;
+        const char *value;
+        if (!strncmp(line, "QL_ENDC=", 8))
+            value = line+8;
+        else if (!strncmp(line, "ENDC=", 5))
+            value = line+5;
+        else
+            return 0;
+        if (found || strcmp(value, r->endc))
+            return 0;
+        found = 1;
+    }
+    return found;
+}
+
+enum verification { PREVIOUS, CACHE_MANIFEST, FULL_PACKAGE };
+
+static int verify(const char *dir, const char *key, struct ab_release *out, enum verification mode,
                   struct ab_payloads *payloads)
 {
-    struct entry entries[11], *files[2][16] = {0};
+    int full = mode == FULL_PACKAGE;
+    /* root, manifest/signature, two slots with three files, payload directory
+     * and up to thirteen shared files opened separately for each consumer. */
+    struct entry entries[11 + 1 + 1 + 2*13], *files[2][16] = {0};
     struct ab_release result = {0};
     int n = 0, ok = 0;
     if (!dir || !*dir || dir[strlen(dir)-1] == '/' || !key || !out)
@@ -294,33 +391,56 @@ static int verify(const char *dir, const char *key, struct ab_release *out, int 
     if (!acquire(&entries[n++], AT_FDCWD, dir, 1))
         goto done;
     int root = entries[0].fd;
-    if (!count_is(root, full ? 4 : 2) ||
-        !acquire(&entries[n++], root, "manifest.json", 0) ||
+    if (!acquire(&entries[n++], root, "manifest.json", 0) ||
         !acquire(&entries[n++], root, "manifest.sig", 0))
         goto done;
-    for (int i = 0; full && i < 2; i++) {
+    for (int i = 0; mode != PREVIOUS && i < 2; i++) {
         struct entry *slot = &entries[n++];
-        if (!acquire(slot, root, i ? "b" : "a", 1) || !count_is(slot->fd, 3))
+        if (!acquire(slot, root, i ? "b" : "a", 1))
             goto done;
-        for (int j = 0; j < 16; j++) {
-            if (ab_expected[i][j].length)
-                continue;
-            if (n == 11)
-                goto done;
+        if (!full)
+            continue;
+        if (!count_is(slot->fd, 3))
+            goto done;
+        for (int j = 12; j <= 14; j++) {
             files[i][j] = &entries[n++];
             if (!acquire(files[i][j], slot->fd, ab_expected[i][j].name, 0))
                 goto done;
         }
-        if (n != 3 + 4 * (i + 1))
-            goto done;
     }
     if (!authenticate(entries[1].fd, entries[2].fd, pub, &result))
         goto done;
+    int extras = 0;
+    for (int j = 0; j < 16; j++)
+        extras += result.slots[0].regions[j].kind == AB_PAYLOAD;
+    int vendor = result.version == 2 && mode != PREVIOUS;
+    if (!count_is(root, mode == PREVIOUS ? 2 : 4 + vendor + !!extras))
+        goto done;
+    if (vendor) {
+        struct entry *info = &entries[n++];
+        if (!acquire(info, root, "vendor_info", 0) || !vendor_info(info, &result))
+            goto done;
+    }
+    if (mode != PREVIOUS && extras) {
+        struct entry *dirent = &entries[n++];
+        if (!acquire(dirent, root, "payload", 1) || (full && !count_is(dirent->fd, extras)))
+            goto done;
+        for (int j = 0; full && j < 16; j++) {
+            const struct ab_region *r = &result.slots[0].regions[j];
+            if (r->kind != AB_PAYLOAD)
+                continue;
+            for (int i = 0; i < (payloads ? 2 : 1); i++) {
+                files[i][j] = &entries[n++];
+                if (!acquire(files[i][j], dirent->fd, r->name, 0))
+                    goto done;
+            }
+        }
+    }
     for (int i = 0; full && i < 2; i++) {
         for (int j = 0; j < 16; j++) {
             const struct ab_region *r = &result.slots[i].regions[j];
             struct entry *file = files[i][j];
-            if (!file)
+            if (!file || (i && r->kind == AB_PAYLOAD))
                 continue;
             char digest[65];
             if (file->before.st_size != r->length ||
@@ -352,18 +472,23 @@ done:
 
 int ab_verify(const char *dir, const char *public_key, struct ab_release *out)
 {
-    return verify(dir, public_key, out, 1, NULL);
+    return verify(dir, public_key, out, FULL_PACKAGE, NULL);
 }
 
 int ab_verify_manifest(const char *dir, const char *public_key, struct ab_release *out)
 {
-    return verify(dir, public_key, out, 0, NULL);
+    return verify(dir, public_key, out, PREVIOUS, NULL);
+}
+
+int ab_verify_cached_manifest(const char *dir, const char *public_key, struct ab_release *out)
+{
+    return verify(dir, public_key, out, CACHE_MANIFEST, NULL);
 }
 
 int ab_verify_open(const char *dir, const char *public_key, struct ab_release *out,
                    struct ab_payloads *payloads)
 {
-    return payloads ? verify(dir, public_key, out, 1, payloads) : -1;
+    return payloads ? verify(dir, public_key, out, FULL_PACKAGE, payloads) : -1;
 }
 
 void ab_close_payloads(struct ab_payloads *payloads)

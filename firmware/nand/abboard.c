@@ -4,7 +4,7 @@
 #define _GNU_SOURCE
 #include "abruntime.h"
 #include "abrefs.h"
-#include "abparts.h"
+#include <string.h>
 #include "abunit.h"
 #include <dirent.h>
 #include <errno.h>
@@ -23,9 +23,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PERSIST_HOST_POLICY
-#define ROOT_BYTES 6094848
-#include "persistboot.c"
 
 #define CHECK(x) do { if (!(x)) { dprintf(2,"AB board check failed at %d\n",__LINE__); _exit(1); } } while (0)
 #define SAFE (O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)
@@ -128,71 +125,6 @@ static int mtd(unsigned i)
     return fd;
 }
 
-static void begin_hash(mbedtls_sha256_context *ctx)
-{
-    mbedtls_sha256_init(ctx);
-    CHECK(!mbedtls_sha256_starts(ctx, 0));
-}
-
-static void end_hash(mbedtls_sha256_context *ctx, const char *expected)
-{
-    unsigned char sum[32];
-
-    CHECK(!mbedtls_sha256_finish(ctx, sum));
-    mbedtls_sha256_free(ctx);
-    CHECK(overlay_digest_hex(sum, expected));
-}
-
-static void verify_b(int fd)
-{
-    enum { N = 123 };
-    static unsigned char page[PAGE], data[LEB], table[2][TABLE_IO];
-    static const unsigned char empty[64] = { [0 ... 63] = 255 };
-    unsigned offsets[N] = {0}, copies = 0;
-    mbedtls_sha256_context ctx;
-
-    for (unsigned i = 0; i < TOTAL_PEBS; i++) {
-        unsigned base = i * BLOCK;
-        CHECK(pread(fd, page, PAGE, base) == PAGE);
-        CHECK(!memcmp(page, "UBI#\x01", 5) && be32(page + 16) == PAGE &&
-              be32(page + 20) == 2 * PAGE &&
-              (overlay_crc32(page, 60) ^ 0xffffffffu) == be32(page + 60));
-        CHECK(pread(fd, page, PAGE, base + PAGE) == PAGE);
-        if (!memcmp(page, empty, 64))
-            continue;
-        CHECK(overlay_vid_ok(page));
-        unsigned vol = be32(page + 8), n = be32(page + 12);
-        if (vol == 1) {
-            CHECK(n < 889);
-        } else if (!vol) {
-            CHECK(n < N && !offsets[n]);
-            offsets[n] = base + 2 * PAGE;
-        } else {
-            CHECK(vol == LAYOUT_VOLUME && n < 2 && !(copies & (1u << n)));
-            CHECK(pread(fd, table[n], TABLE_IO, base + 2 * PAGE) == TABLE_IO);
-            CHECK(page[6] == 1 && be64(page + 40) && be32(page + 20) == TABLE_IO &&
-                  (overlay_crc32(table[n], TABLE_IO) ^ 0xffffffffu) == be32(page + 32));
-            copies |= 1u << n;
-        }
-    }
-    CHECK(copies == 3 && !memcmp(table[0], table[1], TABLE_USED));
-    for (unsigned i = 0; i < TABLE_RECORDS; i++) {
-        unsigned char *rec = table[0] + TABLE_RECORD * i;
-        unsigned size;
-        if (i >= 2)
-            CHECK(record_empty(rec));
-        else
-            CHECK(record_named(rec, i ? "rootfs_data" : "rootfs", &size) &&
-                  size == (i ? 889 : N) && !rec[13] && !rec[144]);
-    }
-    begin_hash(&ctx);
-    for (unsigned i = 0; i < N; i++) {
-        CHECK(offsets[i] && pread(fd, data, LEB, offsets[i]) == LEB);
-        CHECK(!mbedtls_sha256_update(&ctx, data, LEB));
-    }
-    end_hash(&ctx, B_DIGEST);
-}
-
 static void check_mounts(void)
 {
     int fd = open("/proc/self/mounts", O_RDONLY | SAFE);
@@ -230,37 +162,37 @@ static void check_mounts(void)
     }
     CHECK(feof(file) && !ferror(file) && !fclose(file));
     CHECK(root == 1 && upper == 1 && rom == 1 && bound == 1);
-    fd = open(PREINIT, O_RDONLY | SAFE);
-    CHECK(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 32768);
-    CHECK(!fstatvfs(fd,&fs) && (fs.f_flag & ST_RDONLY) && !close(fd));
+    CHECK(!lstat(PREINIT,&st) && S_ISREG(st.st_mode) && st.st_size>0 && st.st_size<=32768);
+    CHECK(!statvfs(PREINIT,&fs) && (fs.f_flag & ST_RDONLY));
     CHECK(readlink("/overlay/.fs_state",state,sizeof(state))==1 && state[0]=='2');
 }
 
-static int record_ok(const unsigned char h[4][32])
+static int record_ok(const unsigned char h[4][32], unsigned serial, unsigned active)
 {
     if (memcmp(h[0],"\0AB0\xff\xff\xff\xff",8)) return 0;
     for (unsigned i=1;i<4;i++)
         if (memcmp(h[i],h[0],32)) return 0;
     const unsigned char *p=h[0]+8;
-    return ((p[0]==15 && p[4]==14) || (p[0]==14 && p[4]==15)) &&
-           p[1]<=6 && p[5]<=6 && p[2]<=1 && p[6]<=1 && !p[3] && !p[7];
-}
-
-static int writable(unsigned i,unsigned b,int rollback)
-{
-    return i==3 || i==(b?42:29) ||
-           (!rollback && (b ? i>=27 && i<=29 : i>=40 && i<=42));
+    if (!((p[0]==15 && p[4]==14) || (p[0]==14 && p[4]==15)) ||
+        p[1]>6 || p[5]>6 || p[2]>1 || p[6]>1)
+        return 0;
+    if (!p[3] && !p[7])
+        return 1;
+    const unsigned char *source=p+4*active, *peer=p+4*(1-active);
+    return serial>=10 && source[0]==15 && source[2]==1 && source[3]==2 &&
+           !peer[2] && !peer[3];
 }
 
 static void layout(unsigned i,const struct ab_live *l)
 {
     char dev[32];
+    int writable=ab_partition_writable(i,regions[i].name,l->active,l->serial,l->rollback);
     snprintf(dev,sizeof(dev),"90:%u",2*i);
     property(i,"dev",dev);
     property(i,"name",regions[i].name);
     property(i,"offset",regions[i].offset);
     property(i,"size",regions[i].size);
-    property(i,"flags",writable(i,l->active,l->rollback)?"0x400":"0x0");
+    property(i,"flags",writable?"0x400":"0x0");
     property(i,"writesize","4096");
     property(i,"erasesize","262144");
     if (i!=3) return;
@@ -279,7 +211,7 @@ static void control(struct ab_live *l)
         CHECK(!ioctl(fd,MEMGETBADBLOCK,&pos) && pread(fd,h[i],32,pos+2048)==32);
     }
     check_ecc(fd);
-    CHECK(!close(fd) && record_ok(h));
+    CHECK(!close(fd) && record_ok(h,l->serial,l->active));
     for (int i=0;i<8;i++) snprintf(l->control+2*i,3,"%02x",h[0][8+i]);
 }
 
@@ -380,23 +312,21 @@ static void absent(const char *path)
     CHECK(lstat(path,&st)<0 && errno==ENOENT);
 }
 
-static void geometry(const struct ab_live *l,int peer)
+static void geometry(const struct ab_live *l)
 {
     check_mounts();
     for (unsigned i=0;i<50;i++) layout(i,l);
     absent(MTD "mtd50");
-    if (peer) {
-        DIR *d=opendir(UBI);
-        CHECK(d);
-        for (;;) {
-            errno=0;
-            struct dirent *e=readdir(d);
-            if (!e) { CHECK(!errno); break; }
-            CHECK(strncmp(e->d_name,"ubi",3) || !strcmp(e->d_name,"ubi0") ||
-                  !strcmp(e->d_name,"ubi0_0") || !strcmp(e->d_name,"ubi0_1"));
-        }
-        CHECK(!closedir(d));
+    DIR *d=opendir(UBI);
+    CHECK(d);
+    for (;;) {
+        errno=0;
+        struct dirent *e=readdir(d);
+        if (!e) { CHECK(!errno); break; }
+        CHECK(strncmp(e->d_name,"ubi",3) || !strcmp(e->d_name,"ubi0") ||
+              !strcmp(e->d_name,"ubi0_0") || !strcmp(e->d_name,"ubi0_1"));
     }
+    CHECK(!closedir(d));
     TEXT(UBI "ubi0/ro_mode","0");
     TEXT(UBI "ubi0_0/name","rootfs");
     TEXT(UBI "ubi0_1/name","rootfs_data");
@@ -408,42 +338,15 @@ static void geometry(const struct ab_live *l,int peer)
     TEXT(UBI "ubi0_1/upd_marker","0");
 }
 
-static void hash_fd(int fd,unsigned n,const char *want)
-{
-    char sha[65];
-    CHECK(want && !ab_sha256_fd(fd,n,sha) && !strcmp(sha,want));
-}
+enum probe { LIVE, SEED, SERVICES, DOWNLOAD };
 
-static void partition(int i,unsigned length,const char *sha)
+static void verify_seed(const struct ab_live *l,const struct ab_release *r)
 {
-    unsigned capacity=strtoul(regions[i].size,NULL,10);
-    int fd=mtd(i);
-    CHECK(length && length<=capacity);
-    hash_fd(fd,length,sha);
-    unsigned char buf[16384];
-    static const unsigned char empty[16384]={[0 ... 16383]=255};
-    while (length<capacity) {
-        unsigned n=capacity-length;
-        if (n>sizeof(buf)) n=sizeof(buf);
-        CHECK(pread(fd,buf,n,length)==(ssize_t)n && !memcmp(buf,empty,n));
-        length+=n;
-    }
-    check_ecc(fd);
-    CHECK(!close(fd));
-}
-
-static void pinned(unsigned i)
-{
-    partition(i,strtoul(regions[i].size,NULL,10),regions[i].sha);
-}
-
-static void current(const struct ab_slot *s)
-{
-    char buf[32];
-    struct stat st;
-    char identity[64];
-    size_t n=read_small("/rom/etc/rg500l/release",identity,sizeof(identity));
-    CHECK(n==strlen(identity));
+    CHECK(l->active<2 && !l->rollback && l->serial==r->serial && !strcmp(l->batch,r->batch));
+    geometry(l);
+    const struct ab_slot *s=&r->slots[l->active];
+    char buf[32],identity[64];
+    snprintf(identity,sizeof(identity),"%u\n%s\n%c\n",l->serial,l->batch,l->active?'b':'a');
     PROP(CHOSEN "rg500l,release",identity);
     PROP(CHOSEN "rg500l,preinit-sha256",s->preinit);
     PROP(CHOSEN "rg500l,kernel-sha256",s->kernel);
@@ -456,103 +359,8 @@ static void current(const struct ab_slot *s)
     expect(UBI "ubi0_0/reserved_ebs",buf,strlen(buf));
     snprintf(buf,sizeof(buf),"%u\n",s->data_lebs);
     expect(UBI "ubi0_1/reserved_ebs",buf,strlen(buf));
-    snprintf(buf,sizeof(buf),"%u\n",s->root_lebs*LEB);
+    snprintf(buf,sizeof(buf),"%u\n",s->root_lebs*(BLOCK-2*PAGE));
     expect(UBI "ubi0_0/data_bytes",buf,strlen(buf));
-    int fd=open(PREINIT,O_RDONLY|SAFE);
-    CHECK(fd>=0 && !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size>0 && st.st_size<=32768);
-    hash_fd(fd,st.st_size,s->preinit);
-    CHECK(!close(fd));
-    fd=open("/dev/ubiblock0_0",O_RDONLY|SAFE);
-    CHECK(fd>=0 && !fstat(fd,&st) && S_ISBLK(st.st_mode));
-    hash_fd(fd,s->root_lebs*LEB,s->root_sha256);
-    CHECK(!close(fd));
-}
-
-/* A failed trial can lose one of the two immutable layout PEBs before
- * attach. This is ownership evidence only, never a successful health check.
- * The signed template fixes both PEBs and every root byte. Admit only a
- * single erased copy or a localized byte error, and a freshly seeded data
- * volume in the same image sequence, with no alien or remapped volumes. */
-static int damaged_table(const unsigned char *got,const unsigned char *want)
-{
-    unsigned changes=0,erased=1;
-    for (unsigned i=0;i<BLOCK;i++) {
-        changes+=got[i]!=want[i];
-        erased&=got[i]==255;
-    }
-    return changes==1 || erased;
-}
-
-static void failed_root(int fd,int template,const struct ab_slot *s)
-{
-    static unsigned char got[BLOCK],want[BLOCK];
-    static const unsigned char empty[BLOCK]={[0 ... BLOCK-1]=255};
-    unsigned damaged=0,mapped=0,seq=0,tail=0;
-    CHECK(!ab_check_template(s,template));
-    for (unsigned i=0;i<TOTAL_PEBS;i++) {
-        off_t pos=(off_t)i*BLOCK;
-        CHECK(pread(fd,got,BLOCK,pos)==BLOCK);
-        if (i<2+s->root_lebs) {
-            CHECK(pread(template,want,BLOCK,pos)==BLOCK);
-            if (!i) seq=be32(want+24);
-            if (memcmp(got,want,BLOCK))
-                CHECK(i<2 && !damaged++ && damaged_table(got,want));
-            continue;
-        }
-        if (!memcmp(got,empty,BLOCK)) {
-            tail=1;
-            continue;
-        }
-        const unsigned char *v=got+PAGE;
-        CHECK(!tail && !memcmp(got,"UBI#\1",5) && !be64(got+8) &&
-              be32(got+16)==PAGE && be32(got+20)==2*PAGE && be32(got+24)==seq &&
-              (overlay_crc32(got,60)^0xffffffffu)==be32(got+60) &&
-              overlay_vid_ok(v) && !v[6] && !v[7] && be32(v+8)==1 &&
-              be32(v+12)==mapped && mapped<s->data_lebs && !be32(v+20) &&
-              !be32(v+24) && !be32(v+28) && !be32(v+32) && !be64(v+40));
-        mapped++;
-    }
-    CHECK(damaged==1 && mapped);
-}
-
-enum probe { LIVE, SEED, ACTIVE, PEER, OLD_B, SERVICES, DOWNLOAD };
-
-static void verify_slot(enum probe op,const struct ab_live *l,const struct ab_release *r,int template)
-{
-    int local=op==ACTIVE || op==SEED;
-    unsigned b=l->active^!local;
-    int old=op==OLD_B;
-    CHECK(!l->rollback && (!old || b));
-    geometry(l,!local);
-    pinned(0);
-    pinned(49);
-    const struct ab_slot *s=old?NULL:&r->slots[b];
-    if (local) {
-        CHECK(l->serial==r->serial && !strcmp(l->batch,r->batch));
-        current(s);
-    }
-    /* Preinit checked both layout copies before attach. For seed import
-     * current() hashes the mounted root, leaving boot and rootfs_sig. */
-    for (unsigned j=op==SEED?12:0;j<(op==SEED?14:16);j++) {
-        const struct ab_region *fixed=&ab_expected[b][j];
-        if (fixed->length) {
-            CHECK(fixed->length==fixed->capacity);
-            partition(fixed->mtd,fixed->length,fixed->sha256);
-        } else if (j==12 || j==13) {
-            if (old) pinned(fixed->mtd);
-            else partition(fixed->mtd,s->regions[j].length,s->regions[j].sha256);
-        } else {
-            CHECK(j==14 && fixed->mtd==(b?42u:29u));
-            int fd=mtd(fixed->mtd);
-            if (old) verify_b(fd);
-            else if (ab_check_installed(s,fd)) {
-                CHECK(op==PEER && template>=0);
-                failed_root(fd,template,s);
-            }
-            check_ecc(fd);
-            CHECK(!close(fd));
-        }
-    }
 }
 
 static int download_ok(const struct ab_live *l)
@@ -675,7 +483,7 @@ static void services(const struct ab_live *l)
 }
 
 static int probe(enum probe op,const struct ab_live *l,const struct ab_release *r,
-                 struct ab_live *out,int template)
+                 struct ab_live *out)
 {
     int p[2];
     if (op==LIVE && pipe2(p,O_CLOEXEC)) return -1;
@@ -688,7 +496,7 @@ static int probe(enum probe op,const struct ab_live *l,const struct ab_release *
             CHECK(write(p[1],&live,sizeof(live))==sizeof(live));
         } else if (op==SERVICES) services(l);
         else if (op==DOWNLOAD) download(l);
-        else verify_slot(op,l,r,template);
+        else verify_seed(l,r);
         _exit(0);
     }
     int ok=1,status;
@@ -707,40 +515,20 @@ static int probe(enum probe op,const struct ab_live *l,const struct ab_release *
 
 int ab_live_read(struct ab_live *l)
 {
-    return probe(LIVE,NULL,NULL,l,-1);
+    return probe(LIVE,NULL,NULL,l);
 }
 
 int ab_check_seed(const struct ab_live *l,const struct ab_release *r)
 {
-    return probe(SEED,l,r,NULL,-1);
-}
-
-int ab_check_active(const struct ab_live *l,const struct ab_release *r)
-{
-    return probe(ACTIVE,l,r,NULL,-1);
-}
-
-int ab_check_peer(const struct ab_live *l,const struct ab_release *r)
-{
-    return probe(PEER,l,r,NULL,-1);
-}
-
-int ab_check_failed_peer(const struct ab_live *l,const struct ab_package *bad)
-{
-    return probe(PEER,l,&bad->r,NULL,bad->f.fd[1-l->active][14]);
-}
-
-int ab_check_old_b(const struct ab_live *l)
-{
-    return probe(OLD_B,l,NULL,NULL,-1);
+    return probe(SEED,l,r,NULL);
 }
 
 int ab_services(const struct ab_live *l)
 {
-    return probe(SERVICES,l,NULL,NULL,-1);
+    return probe(SERVICES,l,NULL,NULL);
 }
 
 int ab_download_ready(const struct ab_live *l)
 {
-    return probe(DOWNLOAD,l,NULL,NULL,-1);
+    return probe(DOWNLOAD,l,NULL,NULL);
 }

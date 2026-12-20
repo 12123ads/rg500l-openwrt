@@ -1,0 +1,43 @@
+#!/bin/sh
+exec >/dev/console 2>&1
+set -eu
+trap 'echo RG-NATIVE-STOP; logread | grep -E "rg-controls|gpio-keys|button" | tail -14; poweroff -f' EXIT
+test -d /sys/module/gpio_button_hotplug
+test -L /sys/bus/platform/devices/testkeys/driver
+set -- /sys/devices/platform/simtest/gpiochip*
+test "$#" = 1
+reset=$1/sim_gpio6/pull
+wps=$1/sim_gpio7/pull
+test "$(cat "$reset")" = pull-up
+test "$(cat "$wps")" = pull-up
+logger -t rg-control-start begin
+sleep 1
+echo pull-down >"$reset"
+sleep 1
+echo pull-up >"$reset"
+sleep 1
+echo pull-down >"$wps"
+sleep 1
+echo pull-up >"$wps"
+sleep 1
+echo pull-down >"$reset"
+sleep 6
+echo pull-up >"$reset"
+sleep 1
+logread | awk '/rg-control-start.*begin/ {started=1;next}
+    started && /rg-controls/ {sub(/.*rg-controls[^:]*: /,""); print}' >/tmp/key-report
+cat /tmp/key-report
+cat >/tmp/expected <<'EXPECTED'
+reset pressed
+reset short
+wps pressed
+wps released
+reset pressed
+reset long-recovery-simulated
+EXPECTED
+cmp /tmp/key-report /tmp/expected
+test -f /tmp/rg500l/management-ready
+pidof procd >/dev/null
+echo RG-NATIVE-PASS
+trap - EXIT
+poweroff -f

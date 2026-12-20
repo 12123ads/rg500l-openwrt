@@ -1,0 +1,41 @@
+#!/bin/sh
+# Simulator only, after uci-defaults but before management services.
+set -eu
+exec >/dev/console 2>&1
+echo "CYCLE migrating configuration"
+trap 'echo CYCLE-MIGRATION-FAILED' EXIT
+[ "$(tr -d '\000' </proc/device-tree/model)" = linux,dummy-virt ]
+[ "$(cat /tmp/rg500l-resident-state)" = pending ]
+[ "$(cat /sys/class/ubi/ubi0/mtd_num)" = 11 ]
+[ -f /rom/etc/rg500l/peer ]
+[ -z "$(uci changes)" ]
+cd /etc/rg-trial
+[ "$(wc -l <manifest)" = 5 ]
+for name in system network dhcp firewall macs; do
+    [ -f "$name" ] && [ ! -L "$name" ]
+    grep -qx "[0-9a-f]\\{64\\}  $name" manifest
+done
+if ! sha256sum -c manifest >/dev/null; then
+    grep -qw rgfault=config /proc/cmdline || exit 1
+    grep -qw "rgtest=$(cat /mnt/token)" /proc/cmdline || exit 1
+    # Keep rcS blocked before identity/USB/network. Only the signed
+    # preinit timer can reboot this guest; the host has a separate deadline.
+    test ! -e /tmp/rg500l/management-ready
+    touch /tmp/rg-cycle-rejected
+    echo "CYCLE damaged configuration rejected"
+    sleep 390
+    exit 1
+fi
+. /rom/lib/rg500l/config.sh
+rg_macs_ok macs
+for name in system network dhcp firewall; do
+    uci -c "$PWD" -q export "$name" >/dev/null
+done
+[ "$(uci -c "$PWD" -q get network.usb.ipaddr)" = 192.168.77.1 ]
+[ "$(uci -c "$PWD" -q get network.usb.device)" = usb0 ]
+[ "$(uci -c "$PWD" -q get firewall.usb.input)" = ACCEPT ]
+for name in system network dhcp firewall; do mv "$name" "/etc/config/$name"; done
+mv macs /etc/rg500l/macs
+touch /tmp/rg-cycle-restored
+trap - EXIT
+echo "CYCLE restored selected configuration"

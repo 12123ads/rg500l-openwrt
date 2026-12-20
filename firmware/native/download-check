@@ -1,0 +1,25 @@
+#!/bin/sh
+# Only PID 1 invokes this checker. The public key is in the read-only
+# root, the per-boot-image verifier and its detached signature are private.
+set -eu
+umask 077
+[ "$PPID" = 1 ]
+[ "$(awk '$5=="/tmp"{print $(NF-2)}' /proc/self/mountinfo)" = tmpfs ]
+changes=$(uci changes)
+[ -z "$changes" ]
+case "$#:$*" in
+    0:) action=--reserve-download ;;
+    1:--after-boot) action=--after-boot ;;
+    *) exit 1 ;;
+esac
+read -r boot </proc/sys/kernel/random/boot_id
+tmp=$(mktemp -d /tmp/rg-authorize.XXXXXXXX)
+trap 'rm -f "$tmp/check" "$tmp/sig"; rmdir "$tmp"' EXIT
+for f in /usr/sbin/rg-abhealth /etc/rg500l/abhealth.sig; do
+    [ -f "$f" ] && [ ! -L "$f" ]
+done
+cp /usr/sbin/rg-abhealth "$tmp/check"
+cp /etc/rg500l/abhealth.sig "$tmp/sig"
+/rom/usr/bin/usign -V -q -p /rom/etc/rg500l/maintenance.pub -m "$tmp/check" -x "$tmp/sig"
+chmod 700 "$tmp/check"
+"$tmp/check" "$boot" "$action"

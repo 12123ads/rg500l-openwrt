@@ -1,0 +1,300 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+'use strict';
+import * as fs from 'fs';
+
+const methods = {
+	detail: {}, capabilities: {}, diagnostics: {}, query: { name: '' }, sms: {},
+	send: { number: '', text: '', confirm: false },
+	lock: { rat: '', band: 0, arfcn: 0, pci: 0, confirm: false }
+};
+const dir = '/tmp/rg500l/';
+const cli = 'timeout -s KILL 4 chroot /modemroot /usr/bin/mipc_wan_cli ';
+const ril = 'timeout -s KILL 19 chroot /modemroot /usr/bin/rg-ril ';
+const invalid = { ok: false, error: 'invalid' };
+const unavailable = { ok: false, error: 'unavailable' };
+const unsupported = { ok: false, error: 'unsupported' };
+const uncertain = { ok: false, error: 'unconfirmed' };
+
+function read_command(cmd) {
+	let stream = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!stream) return null;
+	let data = stream.read(32768);
+	if (stream.close() != 0 || length(data) >= 32768) return null;
+	return data ?? '';
+}
+
+function submit(method, data) {
+	// No user data in command lines or persistent files. Never retry a write.
+	let stream = fs.popen(ril + method + ' >/dev/null 2>&1', 'w');
+	if (!stream) return unavailable;
+	let n = stream.write(data);
+	let status = stream.close();
+	return n == length(data) && status === 0 ? { ok: true } : uncertain;
+}
+
+function phone(number) {
+	return type(number) == 'string' && !!match(number, /^\+?[0-9]{3,15}$/);
+}
+
+function swap(s) {
+	let out = '';
+	for (let i = 0; i < length(s); i += 2)
+		out += substr(s, i+1, 1) + substr(s, i, 1);
+	return out;
+}
+
+// Single TPDU, UCS-2, SMSC supplied by SIM. Reject malformed UTF-8 and
+// supplementary characters rather than billing extra parts or truncating.
+function encode(number, text) {
+	if (!phone(number) || type(text) != 'string' || !length(text) || length(text) > 210)
+		return null;
+	let intl = substr(number, 0, 1) == '+';
+	let digits = intl ? substr(number, 1) : number;
+	let body = '';
+	for (let i = 0; i < length(text);) {
+		let a = ord(text, i++);
+		let n = a < 128 ? 0 : a >= 194 && a <= 223 ? 1 : a >= 224 && a <= 239 ? 2 : -1;
+		if (n < 0 || i+n > length(text)) return null;
+		let c = a & (127 >> (n ? n+1 : 0));
+		for (let j = 0; j < n; j++) {
+			let b = ord(text, i++);
+			if ((b & 192) != 128) return null;
+			c = (c << 6) | (b & 63);
+		}
+		if (!c || (n == 2 && c < 2048) || (c >= 55296 && c <= 57343)) return null;
+		body += sprintf('%04x', c);
+	}
+	if (length(body) > 280) return null;
+	return hexdec(sprintf('001100%02x%s%s0008aa%02x%s', length(digits), intl ? '91' : '81',
+		swap(digits + (length(digits)%2 ? 'f' : '')), length(body)/2, body));
+}
+
+function gsm7(data, count) {
+	let special = ['@','£','$','¥','è','é','ù','ì','ò','Ç',"\n",'Ø','ø',"\r",'Å','å',
+		'Δ','_','Φ','Γ','Λ','Ω','Π','Ψ','Σ','Θ','Ξ',null,'Æ','æ','ß','É'];
+	let map = { '36':'¤','64':'¡','91':'Ä','92':'Ö','93':'Ñ','94':'Ü','95':'§',
+		'96':'¿','123':'ä','124':'ö','125':'ñ','126':'ü','127':'à' };
+	let ext = { '10':"\f",'20':'^','40':'{','41':'}','47':"\\",'60':'[','61':'~',
+		'62':']','64':'|','101':'€' };
+	let out = '', escape = false, bits = 0, value = 0, pos = 0;
+	for (let i = 0; i < count; i++) {
+		if (bits < 7) {
+			if (pos >= length(data)) return null;
+			value |= ord(data, pos++) << bits;
+			bits += 8;
+		}
+		let c = value & 127;
+		value >>= 7;
+		bits -= 7;
+		if (escape) {
+			if (!ext[c]) return null;
+			out += ext[c];
+			escape = false;
+		} else if (c == 27) escape = true;
+		else out += c < 32 ? special[c] : (map[c] ?? chr(c));
+	}
+	return escape ? null : out;
+}
+
+function decode(pdu) {
+	let raw = hexdec(pdu);
+	if (!raw || length(raw) < 15) return null;
+	let off = 1 + ord(raw, 0);
+	// Only complete SMS-DELIVER records. Never forward an outgoing record,
+	// binary data or a fragment of a concatenated message.
+	if (off+3 >= length(raw) || (ord(raw, off) & 67)) return null;
+	let n = ord(raw, off+1), toa = ord(raw, off+2);
+	if (!n || n > 15 || (toa & 112) == 80) return null;
+	let bytes = (n+1) >> 1;
+	let number = substr(swap(hexenc(substr(raw, off+3, bytes))), 0, n);
+	if (!match(number, /^[0-9]+$/)) return null;
+	if ((toa & 112) == 16) number = '+' + number;
+	off += 3 + bytes;
+	if (off+10 > length(raw) || ord(raw,off) != 0) return null;
+	let dcs = ord(raw, off+1), size = ord(raw,off+9);
+	let data = substr(raw, off+10), text = '';
+	if (length(data) > 140 || !size) return null;
+	if (dcs == 8 && size == length(data) && !(size%2)) {
+		for (let i = 0; i < size; i += 2) {
+			let c = (ord(data,i) << 8) | ord(data,i+1);
+			if (!c || (c >= 55296 && c <= 57343)) return null;
+			text += uchr(c);
+		}
+	} else if (!dcs && length(data) == ((size*7+7) >> 3)) text = gsm7(data, size);
+	else return null;
+	return text ? { number, text } : null;
+}
+
+function inbox() {
+	let raw = read_command(ril + 'sms');
+	if (raw == null) return null;
+	let messages = [], skipped = 0;
+	for (let line in split(trim(raw), "\n")) {
+		if (!line) continue;
+		let m = match(line, /^([0-9]{1,5}) ([0-9a-f]+)$/);
+		if (!m || length(m[2])%2 || length(m[2]) > 510) return null;
+		let item = decode(m[2]);
+		if (!item) { skipped++; continue; }
+		item.id = int(m[1]);
+		item.key = line;
+		push(messages, item);
+	}
+	return { ok: true, messages, skipped };
+}
+
+function query(name) {
+	let cmd, pattern;
+	switch (name) {
+	case 'csq': cmd = 'AT+CSQ'; pattern = /^\+CSQ: *([0-9]+),[0-9]+$/; break;
+	case 'rat': cmd = 'AT+COPS?'; pattern = /^\+COPS: *[0-9]+,[0-9]+,"[^"]*",(7|11|13)$/; break;
+	case 'sim': cmd = 'AT+CPIN?'; pattern = /^\+CPIN: *(READY|SIM PIN|SIM PUK)$/; break;
+	default: return invalid;
+	}
+	let data = read_command(cli + "--at_cmd '" + cmd + "'");
+	if (!data || index(data, 'ERROR') >= 0) return unavailable;
+	for (let line in split(data, "\n")) {
+		let m = match(trim(line), pattern);
+		if (m && (name != 'csq' || int(m[1]) <= 31)) return { ok: true, value: m[1] };
+	}
+	return unavailable;
+}
+
+function config() {
+	let path = '/etc/rg500l-mobile.json';
+	let info = fs.lstat(path);
+	if (!info || info.type != 'file' || info.uid != 0 || (info.mode & 0022) || info.size > 1024)
+		return {};
+	let raw = fs.readfile(path, 1024);
+	if (!raw) return {};
+	try {
+		let cfg = json(raw);
+		if (type(cfg) == 'object') return cfg;
+	} catch (e) {}
+	return {};
+}
+
+function forwarding(cfg) {
+	return cfg.send === true && cfg.forward === true && phone(cfg.from) && phone(cfg.to) &&
+		substr(cfg.from, 0, 1) == '+' && substr(cfg.to, 0, 1) == '+' && cfg.from != cfg.to;
+}
+
+function capabilities(cfg) {
+	return { ok: true, log: fs.access('/proc/ccci_log', 'r') == true,
+		gps: fs.stat('/dev/ttyC2')?.type == 'char',
+		audio: fs.stat('/dev/ccci_raw_audio')?.type == 'char',
+		forwarding: forwarding(cfg), ril: !!fs.access('/modemroot/usr/bin/rg-ril', 'x'),
+		rf: cfg.rf === true, send: cfg.send === true };
+}
+
+function execute(method, args) {
+	if (type(args) != 'object' || !exists(methods, method)) return invalid;
+	for (let k in keys(args))
+		if (k != 'ubus_rpc_session' && !exists(methods[method], k)) return invalid;
+	for (let k, v in methods[method])
+		if (type(args[k]) != type(v)) return invalid;
+	let cfg = config();
+	if (method == 'capabilities') return capabilities(cfg);
+	if (method == 'diagnostics') {
+		// One short read of the kernel CCCI log. Never expose raw records.
+		if (!fs.access('/proc/ccci_log', 'r')) return unsupported;
+		let log = read_command('timeout -s KILL 2 dd if=/proc/ccci_log bs=8192 count=1');
+		if (!log) return unavailable;
+		let errors = 0, timeouts = 0, records = 0;
+		for (let line in split(log, "\n")) {
+			if (!line) continue;
+			records++;
+			if (match(line, /error|fail|exception/i)) errors++;
+			if (match(line, /timeout|timed out/i)) timeouts++;
+		}
+		return { ok: true, records, errors, timeouts };
+	}
+	let data;
+	if (method == 'lock') {
+		let nr = args.rat == 'NR';
+		let band = args.band, a = args.arfcn, p = args.pci;
+		if (!args.confirm || (!nr && args.rat != 'LTE') || band < 0 || band > (nr ? 1024 : 256) ||
+		    !((a == -1 && p == -1) || (!band && !a && !p) ||
+		      (band && a > 0 && a <= (nr ? 3279165 : 262143) && p >= 0 && p <= (nr ? 1007 : 503))))
+			return invalid;
+		if (cfg.rf !== true) return { ok: false, error: 'disabled' };
+		data = sprintf('%d %d %d %d', nr ? 1 : 0, band, a, p);
+	}
+	if (method == 'send') {
+		data = args.confirm && encode(args.number, args.text);
+		if (!data) return invalid;
+		if (cfg.send !== true) return { ok: false, error: 'disabled' };
+	}
+	if (trim(fs.readfile(dir+'modem') ?? '') != 'ready') return unavailable;
+	let guard = fs.open(dir+'at.lock', 'a', 0600);
+	if (!guard || !guard.lock('xn')) return { ok: false, error: 'busy' };
+	if (method == 'query') return query(args.name);
+	if (method == 'detail') {
+		if (fs.access('/modemroot/usr/bin/rg-ril', 'x')) {
+			let raw = read_command(ril + 'detail');
+			if (raw) {
+				let cells = json(raw);
+				if (type(cells) == 'array' && length(cells)) return { ok: true, cells };
+			}
+		}
+		let raw = read_command(cli + '--nw_get_signal');
+		let m = raw && match(raw, /RAT ([45])G, RSRP=(-?[0-9]+)/);
+		if (!m || int(m[2]) < -156 || int(m[2]) > -30) return unavailable;
+		return { ok: true, cells: [{ rat: m[1] == '5' ? 'NR' : 'LTE', rsrp: int(m[2]) }] };
+	}
+	if (!fs.access('/modemroot/usr/bin/rg-ril', 'x')) return unsupported;
+	if (method == 'sms') {
+		let result = inbox();
+		if (!result) return unavailable;
+		for (let item in result.messages) delete item.key;
+		return result;
+	}
+	if (method == 'send') return submit('send', data);
+	if (method == 'lock') return submit('lock', data);
+	return invalid;
+}
+
+// Baseline on startup and config changes. Mark seen before attempting delivery.
+// Never replay uncertain sends or forward messages already stored on the SIM.
+let seen = null, prior = null, queue = [];
+function tick() {
+	let cfg = config();
+	if (!forwarding(cfg) || trim(fs.readfile(dir+'modem') ?? '') != 'ready') {
+		seen = null;
+		queue = [];
+		return;
+	}
+	let guard = fs.open(dir+'at.lock', 'a', 0600);
+	if (!guard || !guard.lock('xn')) return;
+	let result = inbox();
+	if (!result) return;
+	let route = cfg.from + ':' + cfg.to;
+	if (prior != route) queue = [];
+	let next = {};
+	for (let item in result.messages) {
+		next[item.key] = item.text;
+		if (seen && prior == route && !seen[item.key] && item.number == cfg.from)
+			push(queue, item.key);
+	}
+	seen = next;
+	prior = route;
+	queue = filter(queue, key => exists(next, key));
+	while (length(queue)) {
+		let data = encode(cfg.to, next[shift(queue)]);
+		if (data) {
+			submit('send', data);
+			break;
+		}
+	}
+}
+
+try {
+	if (ARGV[0] == 'list') print(sprintf('%J\n', methods));
+	else if (ARGV[0] == 'call') print(sprintf('%J\n', execute(ARGV[1], json(fs.stdin.read('line')))));
+	else if (ARGV[0] == 'watch') {
+		while (true) { sleep(30000); tick(); }
+	} else exit(2);
+} catch (e) {
+	if (ARGV[0] == 'call') print('{"ok":false,"error":"invalid"}\n');
+	else exit(1);
+}

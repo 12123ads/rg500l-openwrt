@@ -21,6 +21,7 @@
 #include <linux/ip.h>
 #include <linux/inetdevice.h>
 #include <net/addrconf.h>
+#include <net/ndisc.h>
 #include <net/ip.h>
 #include <linux/random.h>
 #include <linux/platform_device.h>
@@ -113,21 +114,19 @@ static inline struct device *ccci_md_get_dev_by_id(int md_id)
 #endif
 
 #if defined(_DPMAIF_MED_SUPPORT_) && defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-#include "medmcu_ipi_pin.h"
+#include <linux/rg500l_med_mbox.h>
+#include <linux/rg500l_med_stop.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #endif
 
 #ifdef _DPMAIF_MED_SUPPORT_
-int dummyDrbBase0 = 10; //dummy drb base for MED's tx queue 0
-int dummyDrbBase1 = 11; //dummy drb base for MED's tx queue 1
-static int disable_rx_pitnat_log = 1;
-module_param(disable_rx_pitnat_log, uint, 0644);
-MODULE_PARM_DESC (disable_rx_pitnat_log, "disable rx_pitnat_log debugging");
 #if defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-uint32_t msg_med_ccci[2]; //dummy msg for ipi usage
-static DEFINE_MUTEX(scp_A_notify_mutex);
-atomic_t med_mcu_ack_flag;
+static struct rg_med_link med_link;
+static BLOCKING_NOTIFIER_HEAD(med_faults);
+static struct rg_med_stop med_stop;
+static DEFINE_MUTEX(med_lifecycle);
+static int med_error;
 struct wakeup_source *push_wakelock;
 #endif
 #endif
@@ -196,6 +195,37 @@ static void dpmaif_dump_register(struct hif_dpmaif_ctrl *hif_ctrl, int buf_type)
 			"DPMAIF not power on, skip dump\n");
 		return;
 	}
+
+#if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
+	/* One bounded line: compact-PIT outcomes and the cursors at dump time. */
+	{
+		struct dpmaif_rx_queue *rxq = &hif_ctrl->rxq[0];
+
+		pr_notice("rg-dpmaif: compact=%u skip badidx=%u idrd=%u bt0=%u skb0=%u; "
+			"last pit %08x %08x %08x %08x id=%u rd=%u; "
+			"sw pit w/r/rel=%u/%u/%u hw=%u; "
+			"sw bat w/r/rel=%u/%u/%u hw=%u\n",
+			rxq->compact_diag.compact_cnt,
+			rxq->compact_diag.bad_index_cnt,
+			rxq->compact_diag.id_eq_rd_cnt,
+			rxq->compact_diag.btable0_cnt,
+			rxq->compact_diag.skb_null_cnt,
+			rxq->compact_diag.last_pit[0],
+			rxq->compact_diag.last_pit[1],
+			rxq->compact_diag.last_pit[2],
+			rxq->compact_diag.last_pit[3],
+			rxq->compact_diag.last_id,
+			rxq->compact_diag.last_rd,
+			(unsigned int)rxq->pit_wr_idx,
+			(unsigned int)rxq->pit_rd_idx,
+			(unsigned int)rxq->pit_rel_rd_idx,
+			drv_dpmaif_dl_get_wridx(rxq->index),
+			(unsigned int)rxq->bat_req.bat_wr_idx,
+			(unsigned int)rxq->bat_req.bat_rd_idx,
+			(unsigned int)rxq->bat_req.bat_rel_rd_idx,
+			(unsigned int)drv_dpmaif_dl_get_bat_ridx(rxq->index));
+	}
+#endif
 
 	CCCI_BUF_LOG_TAG(hif_ctrl->md_id, buf_type, TAG,
 		"dump AP DPMAIF Tx pdn register\n");
@@ -624,16 +654,48 @@ static int dpmaif_queue_broadcast_state(struct hif_dpmaif_ctrl *hif_ctrl,
 	return 0;
 }
 
+#ifdef _DPMAIF_MED_SUPPORT_
+static void dpmaif_ipi_rx_request(void);
+#endif
 static int dpmaif_give_more(unsigned char hif_id, unsigned char qno)
 {
+#ifdef _DPMAIF_MED_SUPPORT_
+	unsigned long flags;
+	int rc = -EBUSY;
+
+	if (!smp_load_acquire(&med_link.owner) || hif_id != DPMAIF_HIF_ID || qno)
+		return -EINVAL;
+	spin_lock_irqsave(&med_link.lock, flags);
+	if (med_link.state == RG_MED_UP) {
+		dpmaif_ipi_rx_request();
+		rc = 0;
+	}
+	spin_unlock_irqrestore(&med_link.lock, flags);
+	return rc;
+#else
 	tasklet_hi_schedule(&dpmaif_ctrl->rxq[0].dpmaif_rxq0_task);
 	return 0;
+#endif
 }
+
+#ifdef _DPMAIF_MED_SUPPORT_
+/* Match the existing QDONE mask. Do not expose a budget for a queue
+ * that has no AP skb ring or while the handover is incomplete. */
+static bool med_ap_tx_ready(int qno)
+{
+	static_assert(DPMAIF_UL_INT_QDONE_MSK == (0xc << UL_INT_DONE_OFFSET));
+	return qno >= 2 && qno < DPMAIF_TXQ_NUM && READ_ONCE(med_link.state) == RG_MED_UP;
+}
+#endif
 
 static int dpmaif_write_room(unsigned char hif_id, unsigned char qno)
 {
 	struct hif_dpmaif_ctrl *hif_ctrl = dpmaif_ctrl;
 
+#ifdef _DPMAIF_MED_SUPPORT_
+	if (!med_ap_tx_ready(qno))
+		return 0;
+#endif
 	if (qno >= DPMAIF_TXQ_NUM)
 		return -CCCI_ERR_INVALID_QUEUE_INDEX;
 	return atomic_read(&hif_ctrl->txq[qno].tx_budget);
@@ -696,11 +758,60 @@ static unsigned int ringbuf_releasable(unsigned int  total_cnt,
 
 #if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
 /*
- * RG500L, direct AP path: a unicast completion can contain just the
- * PIT sequence. The hardware still advances BAT_STA2 and writes one
- * complete IP packet at the start of the next BAT buffer. In contrast,
- * router advertisements use the normal channel + payload descriptors.
- * Never reuse the preceding packet's channel for a compact completion.
+ * Report RA candidates before CCMNI delivery. The
+ * compact path has no channel metadata when destination lookup fails.
+ */
+static bool trace_rx_ra;
+module_param_named(trace_rx_ra, trace_rx_ra, bool, 0600);
+MODULE_PARM_DESC(trace_rx_ra, "Log direct-path IPv6 RA candidates at DPMAIF RX");
+
+static void rg500l_trace_ra(const struct sk_buff *skb, const u8 *data,
+			    unsigned int linear, unsigned int n, bool compact,
+			    const struct dpmaif_rx_queue *q)
+{
+	struct ipv6hdr header;
+	struct ra_msg message;
+	const struct ipv6hdr *ip6;
+	const struct ra_msg *ra;
+	unsigned int offset = sizeof(header), end;
+	u8 next;
+
+	ip6 = __skb_header_pointer(skb, 0, sizeof(header), data, linear, &header);
+	if (!ip6 || ip6->version != 6 || ip6->hop_limit != 255)
+		return;
+	end = offset + ntohs(ip6->payload_len);
+	if (end > n)
+		return;
+	next = ip6->nexthdr;
+	while (next == IPPROTO_HOPOPTS || next == IPPROTO_DSTOPTS || next == IPPROTO_ROUTING) {
+		struct ipv6_opt_hdr opt;
+		const struct ipv6_opt_hdr *ext;
+		unsigned int size;
+
+		if (end - offset < sizeof(opt))
+			return;
+		ext = __skb_header_pointer(skb, offset, sizeof(opt), data, linear, &opt);
+		if (!ext)
+			return;
+		size = (ext->hdrlen + 1) * 8;
+		if (size > end - offset)
+			return;
+		offset += size;
+		next = ext->nexthdr;
+	}
+	if (next != IPPROTO_ICMPV6 || end - offset < sizeof(message))
+		return;
+	ra = __skb_header_pointer(skb, offset, sizeof(message), data, linear, &message);
+	if (!ra || ra->icmph.icmp6_type != NDISC_ROUTER_ADVERTISEMENT || ra->icmph.icmp6_code)
+		return;
+
+	pr_info_ratelimited("rg-dpmaif: RA candidate compact=%u multicast=%u drop=%u channel=%d\n",
+			    compact, !!ipv6_addr_is_multicast(&ip6->daddr),
+			    !!q->pit_dp, compact && q->pit_dp ? -1 : (int)q->cur_chn_idx);
+}
+
+/* A compact completion supplies just the PIT sequence. Use the finished BAT
+ * buffer and never reuse the preceding packet's channel.
  */
 static unsigned int rg500l_ip_len(struct dpmaif_rx_queue *q,
 				  const struct dpmaif_bat_skb_t *b)
@@ -738,6 +849,8 @@ static unsigned int rg500l_ip_len(struct dpmaif_rx_queue *q,
 	}
 out:
 	rcu_read_unlock();
+	if (unlikely(READ_ONCE(trace_rx_ra)))
+		rg500l_trace_ra(NULL, data, n, n, true, q);
 	return q->pit_dp ? 0 : len;
 }
 #endif
@@ -777,7 +890,8 @@ static int dpmaif_rx_set_data_to_skb(struct dpmaif_rx_queue *rxq,
 	#endif
 	data_len = pkt_inf_t->data_len; /* cur pkt data len */
 #if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
-	if (!data_len && !pkt_inf_t->p_data_addr && cur_skb_info->skb)
+	rxq->compact_rx = !data_len && !pkt_inf_t->p_data_addr;
+	if (rxq->compact_rx && cur_skb_info->skb)
 		data_len = rg500l_ip_len(rxq, cur_skb_info);
 #endif
 
@@ -1468,7 +1582,6 @@ fast_retry:
 			CCCI_ERROR_LOG(dpmaif_ctrl->md_id, TAG,
 				"error dma mapping\n");
 			ret = DMA_MAPPING_ERR;
-			ccci_free_skb(new_skb);
 			break;
 		}
 
@@ -1600,6 +1713,11 @@ static int dpmaif_send_skb_to_net(struct dpmaif_rx_queue *rxq,
 	struct lhif_header *lhif_h; /* for uplayer: port/ccmni */
 	struct ccci_header ccci_h; /* for collect debug info. */
 	// @mt6297 {
+#if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
+	if (unlikely(READ_ONCE(trace_rx_ra)) && !rxq->compact_rx)
+		rg500l_trace_ra(new_skb, new_skb->data, skb_headlen(new_skb),
+				new_skb->len, false, rxq);
+#endif
 	if (rxq->pit_dp) {
 		dev_kfree_skb_any(new_skb);
 		goto END;
@@ -1851,11 +1969,33 @@ static int dpmaif_rx_start(struct dpmaif_rx_queue *rxq, unsigned short pit_cnt,
 			struct dpmaif_bat_skb_t *list = bat->bat_skb_ptr;
 			unsigned int id = bat->bat_rel_rd_idx;
 			unsigned int rd = drv_dpmaif_dl_get_bat_ridx(rxq->index);
+			u32 *w = (u32 *)pkt_inf_t;
+
+			rxq->compact_diag.compact_cnt++;
+			rxq->compact_diag.last_pit[0] = w[0];
+			rxq->compact_diag.last_pit[1] = w[1];
+			rxq->compact_diag.last_pit[2] = w[2];
+			rxq->compact_diag.last_pit[3] = w[3];
+			rxq->compact_diag.last_id = id;
+			rxq->compact_diag.last_rd = rd;
 
 			/* No completed buffer: release just the PIT, never slot 0. */
-			if (id >= bat->bat_size_cnt || rd >= bat->bat_size_cnt ||
-			    id == rd || !bat->bid_btable[id] || !list[id].skb)
+			if (id >= bat->bat_size_cnt || rd >= bat->bat_size_cnt) {
+				rxq->compact_diag.bad_index_cnt++;
 				goto release_pit;
+			}
+			if (id == rd) {
+				rxq->compact_diag.id_eq_rd_cnt++;
+				goto release_pit;
+			}
+			if (!bat->bid_btable[id]) {
+				rxq->compact_diag.btable0_cnt++;
+				goto release_pit;
+			}
+			if (!list[id].skb) {
+				rxq->compact_diag.skb_null_cnt++;
+				goto release_pit;
+			}
 			pkt_inf_t->buffer_id = id;
 			pr_info_once("rg-dpmaif: compact RX, first BAT=%u rd=%u\n", id, rd);
 		}
@@ -2149,9 +2289,6 @@ static unsigned int dpmaifq_poll_med_rx_pit(struct dpmaif_rx_queue *rxq)
 	pit_cnt = ringbuf_readable(rxq->pit_size_cnt, sw_rd_idx, hw_wr_idx);
 
 	rxq->pit_wr_idx = hw_wr_idx;
-	if (disable_rx_pitnat_log != 1) {
-		CCCI_NORMAL_LOG(-1, TAG, "poll_med_rx_pit: pit_cnt:%u, sw_rd_idx:%u, hw_wr_idx:%u\n", pit_cnt, sw_rd_idx, hw_wr_idx);
-        }
 	return pit_cnt;
 }
 
@@ -2206,7 +2343,6 @@ fast_retry:
 			CCCI_ERROR_LOG(dpmaif_ctrl->md_id, TAG,
 				"error dma mapping\n");
 			ret = DMA_MAPPING_ERR;
-			ccci_free_skb(new_skb);
 			break;
 		}
 
@@ -2839,113 +2975,182 @@ static int dpmaif_rx_med_data_collect(struct hif_dpmaif_ctrl *hif_ctrl,
 
 /*Communication functions with MEDMCU part*/
 #if defined(_DPMAIF_MED_SUPPORT_) && defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-static void dpmaif_ipi_rx_request(int id, void *data, unsigned int len)
+/* The mailbox IRQ already holds med_link.lock. Pair the busy/pending
+ * decision with both completion paths so an IRQ cannot be lost between
+ * the final pending check and clearing ipi_processing. */
+static void dpmaif_ipi_rx_request(void)
 {
-	/*to-do*//*check this ipi is for ccci or not*/
+	struct dpmaif_rx_queue *rxq = &dpmaif_ctrl->rxq[0];
 
-	/*if (dpmaif_ctrl->dpmaif_state != HIFDPMAIF_STATE_PWRON) {
-		CCCI_ERROR_LOG(-1, TAG, "ipi received when dpmaif not pwron\n");
+	if (READ_ONCE(dpmaif_ctrl->dpmaif_state) != HIFDPMAIF_STATE_PWRON ||
+	    !READ_ONCE(rxq->que_started))
 		return;
-	}*/
-	if (disable_rx_pitnat_log != 1) {
-		CCCI_NORMAL_LOG(-1, TAG, "ipi received\n");
-	}
-	if (dpmaif_ctrl->dpmaif_state != HIFDPMAIF_STATE_PWRON) {
-		CCCI_ERROR_LOG(-1, TAG, "ipi received when dpmaif not pwron\n");
-		return;
-	}
-
-	/* debug information colloect */
 	dpmaif_ctrl->traffic_info.latest_q_rx_isr_time[0] = local_clock();
-
-	if (atomic_read(&dpmaif_ctrl->rxq[0].ipi_processing) != 0) {
-		atomic_set(&dpmaif_ctrl->rxq[0].should_ipi_re_process, 1);
-		smp_mb(); /* for cpu exec. */
-#ifdef DPMAIF_DEBUG_LOG
-		CCCI_HISTORY_TAG_LOG(-1, TAG,
-			"ipi_rx return, busy");
-#endif
+	if (atomic_read(&rxq->ipi_processing)) {
+		atomic_set(&rxq->should_ipi_re_process, 1);
 		return;
 	}
-
-	atomic_set(&dpmaif_ctrl->rxq[0].ipi_processing, 1);
-	smp_mb(); /* for cpu exec. */
-
-	/*to-do, hold wake lock*/
+	atomic_set(&rxq->ipi_processing, 1);
 	__pm_stay_awake(dpmaif_ctrl->rx_wakelock);
-
-	// this is copy from dpmaif_irq_rx_done, no need for MED case
-	/*always start work due to no napi*/
-	/*for (i = 0; i < DPMAIF_HW_MAX_DLQ_NUM; i++)*/
-	tasklet_hi_schedule(&dpmaif_ctrl->rxq[0].dpmaif_rxq0_task);
-
-#ifdef DPMAIF_DEBUG_LOG
-	dpmaif_ctrl->traffic_info.rx_done_isr_cnt[0]++;
-#endif
+	tasklet_hi_schedule(&rxq->dpmaif_rxq0_task);
 }
-EXPORT_SYMBOL_GPL(dpmaif_ipi_rx_request);
 
-static BLOCKING_NOTIFIER_HEAD(scp_A_notifier_list);
-
-void ccci_dpmaif_notify(int flag)
+static void med_rx_complete(struct dpmaif_rx_queue *rxq)
 {
-	mutex_lock(&scp_A_notify_mutex);
-	if (flag == CCCI_DPMAIF_EVENT_READY) {
-		CCCI_NORMAL_LOG(-1, TAG, "[Notify]ccci_dpmaif_notify:%d", flag);
-		CCCI_HISTORY_TAG_LOG(-1, TAG, "[Notify]ccci_dpmaif_notify:%d", flag);
-		blocking_notifier_call_chain(&scp_A_notifier_list
-			, CCCI_DPMAIF_EVENT_READY, NULL);
-	} else if (flag == CCCI_DPMAIF_EVENT_STOP) {
-		CCCI_NORMAL_LOG(-1, TAG, "[Notify]ccci_dpmaif_notify:%d", flag);
-		CCCI_HISTORY_TAG_LOG(-1, TAG, "[Notify]ccci_dpmaif_notify:%d", flag);
-		blocking_notifier_call_chain(&scp_A_notifier_list
-			, CCCI_DPMAIF_EVENT_STOP, NULL);
+	unsigned long flags;
+
+	spin_lock_irqsave(&med_link.lock, flags);
+	if (atomic_xchg(&rxq->should_ipi_re_process, 0) &&
+	    med_link.state == RG_MED_UP && READ_ONCE(rxq->que_started)) {
+		tasklet_hi_schedule(&rxq->dpmaif_rxq0_task);
+	} else if (atomic_xchg(&rxq->ipi_processing, 0)) {
+		__pm_relax(dpmaif_ctrl->rx_wakelock);
 	}
-	mutex_unlock(&scp_A_notify_mutex);
+	spin_unlock_irqrestore(&med_link.lock, flags);
 }
 
-void ccci_dpmaif_register_notify(struct notifier_block *nb)
+static void med_stop_ack(void)
 {
-	CCCI_NORMAL_LOG(-1, TAG, "[Register]ccci_dpmaif_register_notify start");
-	mutex_lock(&scp_A_notify_mutex);
-	blocking_notifier_chain_register(&scp_A_notifier_list, nb);
+	rg_med_signal(&med_stop, true, 0);
+}
 
-	CCCI_HISTORY_LOG(-1, TAG, "[Register]ccci_dpmaif_register_notify");
+static struct rg_med_mailbox *med_mailbox(void)
+{
+	return container_of(med_link.owner, struct rg_med_mailbox, owner);
+}
 
-	if (dpmaif_ctrl != NULL &&
-		dpmaif_ctrl->dpmaif_state == HIFDPMAIF_STATE_PWRON) {
-		nb->notifier_call(nb, CCCI_DPMAIF_EVENT_READY, NULL);
+static int med_prepare_dma(void)
+{
+	struct rg_med_mailbox *box = med_mailbox();
+	int rc;
+
+	if (box->pool.dev || READ_ONCE(box->failed))
+		return -EBUSY;
+	rc = box->claim_idle();
+	if (rc)
+		return rc;
+	return rg_med_pool_stage(&box->pool, box->dma_dev, &med_link.resources);
+}
+
+static void med_retire_dma(void)
+{
+	rg_med_pool_clear(&med_mailbox()->pool);
+}
+
+static int med_post(const struct rg_med_pin *pin, const u32 *data)
+{
+	struct rg_med_mailbox *box = med_mailbox();
+	int rc;
+
+	/* Activate only after the local queues, clocks and IRQ are ready.
+	 * Even a failed activation may have exposed buffers to the device.
+	 * rg_med_send latches the fault, leaving all mappings intact. */
+	if (pin == &rg_med_ready_pin) {
+		if (READ_ONCE(med_link.state) != RG_MED_STARTING ||
+		    READ_ONCE(box->failed) || box->pool.mapped != RG_MED_RX_COUNT)
+			return -EIO;
+		rc = box->grant_fe();
+		if (!rc)
+			rc = rg_med_fe_start(box);
+		if (rc)
+			return rc;
+		if (READ_ONCE(med_link.state) != RG_MED_STARTING)
+			return -EIO;
 	}
-	mutex_unlock(&scp_A_notify_mutex);
+	return rg_med_post(box, pin, data);
 }
-EXPORT_SYMBOL_GPL(ccci_dpmaif_register_notify);
 
-void ccci_dpmaif_unregister_notify(struct notifier_block *nb)
+/* A successful claim lasts for this boot. The platform must supply a
+ * running remote and exclusively owned, stable mappings before calling.
+ * No auto-probe, IRQ enable or firmware launch on the resident kernel. */
+int rg_med_register_mbox(struct platform_device *pdev, struct rg_med_mailbox *box)
 {
-	mutex_lock(&scp_A_notify_mutex);
-	blocking_notifier_chain_unregister(&scp_A_notifier_list, nb);
-	mutex_unlock(&scp_A_notify_mutex);
-}
-EXPORT_SYMBOL_GPL(ccci_dpmaif_unregister_notify);
+	int rc;
 
-extern void scp_A_register_notify(struct notifier_block *nb);
+	if (!pdev || !box || box->owner.tx || box->owner.prepare || box->owner.retire ||
+	    !box->claim_idle || !box->grant_fe || !box->fe_lock ||
+	    !box->dma_dev || box->pool.dev ||
+	    IS_ERR_OR_NULL(box->base) ||
+	    IS_ERR_OR_NULL(box->set) || IS_ERR_OR_NULL(box->clr) || IS_ERR_OR_NULL(box->fe) ||
+	    !rg_med_box_resources(pdev, box->irq))
+		return -EINVAL;
 
-static int apsync_event( struct notifier_block *this,
-	unsigned long event, void *ptr)
-{
-	switch (event) {
-		case SCP_EVENT_STOP_ACK/*to-do, change to medmcu stop ack event*/:
-			CCCI_HISTORY_TAG_LOG(-1, TAG, "medmcu notified\n");
-			CCCI_NORMAL_LOG(-1, TAG, "medmcu notified\n"); 
-			atomic_set(&med_mcu_ack_flag, 1);
-			break;
+	mutex_lock(&med_lifecycle);
+	if (med_link.owner) {
+		rc = -EBUSY;
+		goto out;
 	}
-	return NOTIFY_DONE;
+	spin_lock_init(&box->lock);
+	INIT_WORK(&box->fault, rg_med_box_failure);
+	box->failed = false;
+	box->stop_posted = false;
+	rc = request_irq(box->irq, rg_med_box_interrupt, IRQF_NO_AUTOEN | IRQF_NO_THREAD,
+			 "rg-med-mbox2", box);
+	if (rc)
+		goto out;
+	if (readl(box->set) || readl(box->clr)) {
+		rc = -EBUSY;
+		goto release;
+	}
+	box->owner.tx = med_post;
+	box->owner.prepare = med_prepare_dma;
+	box->owner.retire = med_retire_dma;
+	rc = rg_med_bind(&med_link, &box->owner, dpmaif_ipi_rx_request, med_stop_ack);
+	if (rc) {
+		box->owner.tx = NULL;
+		box->owner.prepare = NULL;
+		box->owner.retire = NULL;
+		goto release;
+	}
+	enable_irq(box->irq);
+	goto out;
+release:
+	free_irq(box->irq, box);
+out:
+	mutex_unlock(&med_lifecycle);
+	return rc;
 }
 
-static struct notifier_block apsync_notifier = {
-	.notifier_call = apsync_event,
-};
+int rg_med_register_owner(const struct rg_med_owner *owner)
+{
+	int rc;
+
+	mutex_lock(&med_lifecycle);
+	rc = rg_med_bind(&med_link, owner, dpmaif_ipi_rx_request, med_stop_ack);
+	mutex_unlock(&med_lifecycle);
+	return rc;
+}
+
+int rg_med_firmware_ready(const struct rg_med_owner *owner, unsigned int box, unsigned int id,
+			  const u32 *data, unsigned int words)
+{
+	return rg_med_announce(&med_link, owner, box, id, data, words);
+}
+
+int rg_med_irq(const struct rg_med_owner *owner, unsigned int box, unsigned int bit,
+	       const u32 *data, unsigned int words)
+{
+	return rg_med_receive(&med_link, owner, box, bit, data, words);
+}
+
+void scp_A_register_notify(struct notifier_block *nb)
+{
+	blocking_notifier_chain_register(&med_faults, nb);
+}
+
+/* Process context only. Never turn a firmware reset into a stop ACK. */
+int rg_med_watchdog(const struct rg_med_owner *owner)
+{
+	unsigned long flags;
+
+	if (!owner || smp_load_acquire(&med_link.owner) != owner)
+		return -ENODEV;
+	spin_lock_irqsave(&med_link.lock, flags);
+	med_link.state = RG_MED_FAULT;
+	spin_unlock_irqrestore(&med_link.lock, flags);
+	blocking_notifier_call_chain(&med_faults, SCP_EVENT_STOP_BY_WDT, NULL);
+	return 0;
+}
 
 #endif
 #endif
@@ -2988,20 +3193,7 @@ static void dpmaif_rxq0_work(struct work_struct *work)
 		drv_dpmaif_clear_ip_busy();
 		drv_dpmaif_unmask_dl_interrupt(rxq->index);
 #else
-		if (atomic_read(&rxq->should_ipi_re_process) != 0) {
-			atomic_set(&rxq->should_ipi_re_process, 0);
-			smp_mb(); /* for cpu exec. */
-			tasklet_hi_schedule(&rxq->dpmaif_rxq0_task);
-#ifdef DPMAIF_DEBUG_LOG
-			CCCI_HISTORY_TAG_LOG(-1, TAG, "ipi_re_process\n");
-#endif
-		} else {
-			atomic_set(&rxq->ipi_processing, 0);
-			smp_mb(); /* for cpu exec. */
-		}
-
-		/*to-do release wake lock*/
-		__pm_relax(dpmaif_ctrl->rx_wakelock);
+		med_rx_complete(rxq);
 #endif
 	}
 	atomic_set(&rxq->rx_processing, 0);
@@ -3046,24 +3238,7 @@ static void dpmaif_rxq0_tasklet(unsigned long data)
 		drv_dpmaif_clear_ip_busy();
 		drv_dpmaif_unmask_dl_interrupt(rxq->index);
 #else
-		if (atomic_read(&rxq->should_ipi_re_process) != 0 &&
-				dpmaif_ctrl->dpmaif_state == HIFDPMAIF_STATE_PWRON) {
-			atomic_set(&rxq->should_ipi_re_process, 0);
-			smp_mb(); /* for cpu exec. */
-			tasklet_hi_schedule(&rxq->dpmaif_rxq0_task);
-#ifdef DPMAIF_DEBUG_LOG
-			CCCI_HISTORY_TAG_LOG(-1, TAG, "ipi_re_process\n");
-#endif
-		} else {
-			atomic_set(&rxq->ipi_processing, 0);
-			smp_mb(); /* for cpu exec. */
-		}
-
-#ifdef DPMAIF_DEBUG_LOG
-		CCCI_HISTORY_TAG_LOG(-1, TAG, "relax wakelock\n");
-#endif
-		/*to-do release wake lock*/
-		__pm_relax(dpmaif_ctrl->rx_wakelock);
+		med_rx_complete(rxq);
 #endif
 	}
 	atomic_set(&rxq->rx_processing, 0);
@@ -3209,7 +3384,13 @@ static unsigned short dpmaif_relase_tx_buffer(unsigned char q_num,
 
 int hif_empty_query(int qno)
 {
-	struct dpmaif_tx_queue *txq = &dpmaif_ctrl->txq[qno];
+	struct dpmaif_tx_queue *txq;
+
+#ifdef _DPMAIF_MED_SUPPORT_
+	if (!med_ap_tx_ready(qno))
+		return 0;
+#endif
+	txq = &dpmaif_ctrl->txq[qno];
 
 	if (txq == NULL) {
 		CCCI_ERROR_LOG(dpmaif_ctrl->md_id, TAG,
@@ -3383,6 +3564,9 @@ static void record_drb_skb(unsigned char q_num, unsigned short cur_idx,
 #if defined(CONFIG_HW_NAT) && defined(_DPMAIF_MED_SUPPORT_)
 extern int (*ppe_hook_tx_modem)(struct sk_buff *skb, u32 net_type, u32 channel_id);
 #endif
+static atomic_t dpmaif_tx_lock_full_cnt = ATOMIC_INIT(0);
+static atomic_t dpmaif_tx_dma_fail_cnt = ATOMIC_INIT(0);
+
 static int dpmaif_tx_send_skb(unsigned char hif_id, int qno,
 	struct sk_buff *skb, int skb_from_pool, int blocking)
 {
@@ -3392,21 +3576,21 @@ static int dpmaif_tx_send_skb(unsigned char hif_id, int qno,
 	void *data_addr;
 	unsigned int data_len;
 	int ret = 0;
-	unsigned short cur_idx, is_frag, is_last_one;
+	unsigned short cur_idx, wr_idx, start_idx, is_frag, is_last_one;
 	struct ccci_header ccci_h;
 	/* struct iphdr *iph = NULL;  add at port net layer? */
 	unsigned int remain_cnt, wt_cnt = 0, send_cnt = 0, payload_cnt = 0;
+	int stat_cnt;
 	dma_addr_t phy_addr;
+	dma_addr_t mapped_addr[MAX_SKB_FRAGS + 1];
+	unsigned int mapped_len[MAX_SKB_FRAGS + 1];
+	unsigned int mapped_cnt;
 	unsigned long flags;
 	unsigned short prio_count = 0;
 
 #if defined(_DPMAIF_MED_SUPPORT_)
-	if (qno == 0 || qno == 1) {
-		CCCI_ERROR_LOG(dpmaif_ctrl->md_id, TAG,
-			"txq(%d) > %d / should not appear txSendSkb\n",
-			qno, DPMAIF_TXQ_NUM);
-		return 0;
-	}
+	if (!med_ap_tx_ready(qno))
+		return -CCCI_ERR_INVALID_QUEUE_INDEX;
 #endif
 
 	/* 1. parameters check*/
@@ -3492,6 +3676,22 @@ retry:
 		}
 
 	}
+	spin_lock_irqsave(&txq->tx_lock, flags);
+	/* recheck under lock, another tx may have taken the space */
+	remain_cnt = ringbuf_writeable(txq->drb_size_cnt,
+			txq->drb_rel_rd_idx, txq->drb_wr_idx);
+	if (remain_cnt < send_cnt) {
+		spin_unlock_irqrestore(&txq->tx_lock, flags);
+		stat_cnt = atomic_inc_return(&dpmaif_tx_lock_full_cnt);
+		pr_warn_ratelimited("rg-dpmaif: txq%d locked space shortage, count=%d\n",
+				txq->index, stat_cnt);
+		goto retry;
+	}
+
+	/*
+	 * The pre-lock check can lose the race to another tx, so reserve
+	 * here before stripping: a retry must see the original skb.
+	 */
 	ccci_h = *(struct ccci_header *)skb->data;
 	skb_pull(skb, sizeof(struct ccci_header));
 #if defined(CONFIG_HW_NAT) && defined(_DPMAIF_MED_SUPPORT_)
@@ -3500,18 +3700,11 @@ retry:
 	}
 #endif
 
-	spin_lock_irqsave(&txq->tx_lock, flags);
-	remain_cnt = ringbuf_writeable(txq->drb_size_cnt,
-			txq->drb_rel_rd_idx, txq->drb_wr_idx);
-	cur_idx = txq->drb_wr_idx;
-	if (remain_cnt >= send_cnt) {
-		txq->drb_wr_idx += send_cnt;
-		if (txq->drb_wr_idx >= txq->drb_size_cnt)
-			txq->drb_wr_idx -= txq->drb_size_cnt;
-	} else {
-		spin_unlock_irqrestore(&txq->tx_lock, flags);
-		goto retry;
-	}
+	start_idx = txq->drb_wr_idx;
+	cur_idx = start_idx;
+	wr_idx = ringbuf_get_next_idx(txq->drb_size_cnt, start_idx,
+			send_cnt);
+	mapped_cnt = 0;
 	/* 3 send data. */
 	/* 3.1 a msg drb first, then payload drb. */
 	set_drb_msg(txq->index, cur_idx, skb->len, prio_count,
@@ -3554,12 +3747,16 @@ retry:
 				data_addr, data_len, DMA_TO_DEVICE);
 		if (dma_mapping_error(
 			ccci_md_get_dev_by_id(dpmaif_ctrl->md_id), phy_addr)) {
-			CCCI_ERROR_LOG(dpmaif_ctrl->md_id, TAG,
-				"error dma mapping\n");
+			stat_cnt = atomic_inc_return(&dpmaif_tx_dma_fail_cnt);
+			pr_err_ratelimited("rg-dpmaif: txq%d dma map failed %u/%u, count=%d\n",
+					txq->index, wt_cnt, payload_cnt,
+					stat_cnt);
 			ret = -1;
-			spin_unlock_irqrestore(&txq->tx_lock, flags);
-			goto __EXIT_FUN;
+			goto __UNDO_TX;
 		}
+		mapped_addr[mapped_cnt] = phy_addr;
+		mapped_len[mapped_cnt] = data_len;
+		mapped_cnt++;
 
 		set_drb_payload(txq->index, cur_idx, phy_addr, data_len,
 			is_last_one);
@@ -3575,10 +3772,29 @@ retry:
 	dpmaif_ctrl->tx_pre_traffic_monitor[txq->index]++;
 #endif
 	atomic_sub(send_cnt, &txq->tx_budget);
-	/* 3.3 submit drb descriptor*/
+	/* 3.3 publish and submit drb descriptor */
+	txq->drb_wr_idx = wr_idx;
 	wmb();
 	ret = drv_dpmaif_ul_add_wcnt(txq->index,
 		send_cnt * DPMAIF_UL_DRB_ENTRY_WORD);
+	spin_unlock_irqrestore(&txq->tx_lock, flags);
+	goto __EXIT_FUN;
+
+__UNDO_TX:
+	/* undo this packet only, it was never published to hardware */
+	for (wt_cnt = 0; wt_cnt < mapped_cnt; wt_cnt++)
+		dma_unmap_single(ccci_md_get_dev_by_id(dpmaif_ctrl->md_id),
+			mapped_addr[wt_cnt], mapped_len[wt_cnt],
+			DMA_TO_DEVICE);
+	cur_idx = start_idx;
+	for (wt_cnt = 0; wt_cnt < send_cnt; wt_cnt++) {
+		memset((struct dpmaif_drb_pd *)txq->drb_base + cur_idx, 0,
+			sizeof(struct dpmaif_drb_pd));
+		memset((struct dpmaif_drb_skb *)txq->drb_skb_base + cur_idx,
+			0, sizeof(struct dpmaif_drb_skb));
+		cur_idx = ringbuf_get_next_idx(txq->drb_size_cnt, cur_idx, 1);
+	}
+	skb_push(skb, sizeof(struct ccci_header));
 	spin_unlock_irqrestore(&txq->tx_lock, flags);
 __EXIT_FUN:
 #ifdef DPMAIF_DEBUG_LOG
@@ -3932,9 +4148,12 @@ static int dpmaif_bat_init(struct dpmaif_bat_request *bat_req,
 }
 
 #if defined(_DPMAIF_MED_SUPPORT_)
-extern phys_addr_t gMedmcuPitNatPhyBase;
-extern unsigned long long gMedmcuPitNatSize;
-extern void __iomem *medmcu_pit_nat_base_virt;
+static void *med_queue_base(unsigned int index)
+{
+	const struct rg_med_owner *owner = &med_link.resources;
+
+	return owner->mapping + (owner->layout.block[index].base - owner->layout.block[0].base);
+}
 #endif
 static int dpmaif_rx_buf_init(struct dpmaif_rx_queue *rxq)
 {
@@ -3944,12 +4163,12 @@ static int dpmaif_rx_buf_init(struct dpmaif_rx_queue *rxq)
 #ifndef _DPMAIF_MED_SUPPORT_
 	rxq->pit_size_cnt = DPMAIF_DL_PIT_ENTRY_SIZE;
 #else
-	rxq->pit_size_cnt = (gMedmcuPitNatSize /sizeof(struct dpmaifq_normal_pit));
+	rxq->pit_size_cnt = (med_link.resources.layout.block[6].size / sizeof(struct dpmaifq_normal_pit));
 #ifdef DPMAIF_DEBUG_LOG
-	CCCI_HISTORY_LOG(-1, TAG, "pit(nat)_size_cnt:%d, PitNatSize:%lld, entrySize:%d\n",
-		rxq->pit_size_cnt, gMedmcuPitNatSize, (int)sizeof(struct dpmaifq_normal_pit));
-	CCCI_NORMAL_LOG(-1, TAG, "pit(nat)_size_cnt:%d, PitNatSize:%lld, entrySize:%d\n",
-		rxq->pit_size_cnt, gMedmcuPitNatSize, (int)sizeof(struct dpmaifq_normal_pit));
+	CCCI_HISTORY_LOG(-1, TAG, "pit(nat)_size_cnt:%d, PitNatSize:%u, entrySize:%d\n",
+		rxq->pit_size_cnt, med_link.resources.layout.block[6].size, (int)sizeof(struct dpmaifq_normal_pit));
+	CCCI_NORMAL_LOG(-1, TAG, "pit(nat)_size_cnt:%d, PitNatSize:%u, entrySize:%d\n",
+		rxq->pit_size_cnt, med_link.resources.layout.block[6].size, (int)sizeof(struct dpmaifq_normal_pit));
 #endif
 #endif
 
@@ -3983,12 +4202,12 @@ static int dpmaif_rx_buf_init(struct dpmaif_rx_queue *rxq)
 #endif
 #else
 	/*MED enabled case*/
-	rxq->pit_base = medmcu_pit_nat_base_virt;	/*PIT_NAT base address*/
+	rxq->pit_base = med_queue_base(6);	/*PIT_NAT base address*/
 	if (!rxq->pit_base) {
 		CCCI_ERROR_LOG(-1, TAG, "assign PIT_NAT memory fail\r\n");
 		return -1;
 	}
-	rxq->pit_phy_addr = gMedmcuPitNatPhyBase;
+	rxq->pit_phy_addr = med_link.resources.layout.block[6].base;
 #endif
 	if (rxq->pit_base == NULL) {
 		CCCI_ERROR_LOG(-1, TAG, "pit request fail\n");
@@ -3998,11 +4217,11 @@ static int dpmaif_rx_buf_init(struct dpmaif_rx_queue *rxq)
 	memset(rxq->pit_base, 0, DPMAIF_DL_PIT_SIZE);
 #else
 	CCCI_NORMAL_LOG(-1, TAG, "dpmaif_rx_buf_init: PitNat: phy:0x%llx virt:0x%llx size:0x%x, virt(long):0x%llx\n",
-		(uint64_t) gMedmcuPitNatPhyBase, (uint64_t) (phys_addr_t) rxq->pit_base,
-		(uint32_t) gMedmcuPitNatSize, (unsigned long long)rxq->pit_base);
+		(uint64_t) med_link.resources.layout.block[6].base, (uint64_t) (phys_addr_t) rxq->pit_base,
+		(uint32_t) med_link.resources.layout.block[6].size, (unsigned long long)rxq->pit_base);
 	CCCI_HISTORY_TAG_LOG(-1, TAG, "dpmaif_rx_buf_init: PitNat: phy:0x%llx virt:0x%llx size:0x%x, virt(long):0x%llx\n",
-		(uint64_t) gMedmcuPitNatPhyBase, (uint64_t) (phys_addr_t) rxq->pit_base,
-		(uint32_t) gMedmcuPitNatSize, (unsigned long long)rxq->pit_base);
+		(uint64_t) med_link.resources.layout.block[6].base, (uint64_t) (phys_addr_t) rxq->pit_base,
+		(uint32_t) med_link.resources.layout.block[6].size, (unsigned long long)rxq->pit_base);
 	memset(rxq->pit_base, 0, (rxq->pit_size_cnt * sizeof(struct dpmaifq_normal_pit)));
 #endif
 	/* dpmaif_pit_init(rxq->pit_base, rxq->pit_size_cnt); */
@@ -4030,10 +4249,6 @@ static int dpmaif_rx_buf_init(struct dpmaif_rx_queue *rxq)
  * ========================================================
  */
 
-#ifdef _DPMAIF_MED_SUPPORT_
-extern phys_addr_t gMedmcuPitPhyBase;
-extern unsigned long long gMedmcuPitSize;
-#endif
 static void dpmaif_rx_hw_init(struct dpmaif_rx_queue *rxq)
 {
 	unsigned int pkt_alignment;
@@ -4093,7 +4308,7 @@ static void dpmaif_rx_hw_init(struct dpmaif_rx_queue *rxq)
 				rxq->pit_phy_addr);
 #else
 		drv_dpmaif_dl_set_pit_base_addr(rxq->index,
-				gMedmcuPitPhyBase);
+				med_link.resources.layout.block[7].base);
 #endif
 
 		drv_dpmaif_dl_set_bat_size(rxq->index,
@@ -4101,7 +4316,7 @@ static void dpmaif_rx_hw_init(struct dpmaif_rx_queue *rxq)
 #if !defined(_DPMAIF_MED_SUPPORT_)
 		drv_dpmaif_dl_set_pit_size(rxq->index, rxq->pit_size_cnt);
 #else
-		drv_dpmaif_dl_set_pit_size(rxq->index, (gMedmcuPitSize / sizeof(struct dpmaifq_normal_pit)));
+		drv_dpmaif_dl_set_pit_size(rxq->index, (med_link.resources.layout.block[7].size / sizeof(struct dpmaifq_normal_pit)));
 #endif
 
 		/*Enable PIT*/
@@ -4167,6 +4382,10 @@ static int dpmaif_rxq_init(struct dpmaif_rx_queue *queue)
 	INIT_WORK(&queue->dpmaif_rxq0_work, dpmaif_rxq0_work);
 	queue->worker = alloc_workqueue("ccci_dpmaif_rx0_worker",
 				WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
+#ifdef _DPMAIF_MED_SUPPORT_
+	if (!queue->worker)
+		return -ENOMEM;
+#endif
 
 	/* rx push */
 	init_waitqueue_head(&queue->rx_wq);
@@ -4175,6 +4394,13 @@ static int dpmaif_rxq_init(struct dpmaif_rx_queue *queue)
 
 	queue->rx_thread = kthread_run(dpmaif_net_rx_push_thread,
 				queue, "dpmaif_rx_push");
+#ifdef _DPMAIF_MED_SUPPORT_
+	if (IS_ERR(queue->rx_thread)) {
+		destroy_workqueue(queue->worker);
+		queue->worker = NULL;
+		return PTR_ERR(queue->rx_thread);
+	}
+#endif
 	spin_lock_init(&queue->rx_lock);
 
 	return 0;
@@ -4187,12 +4413,6 @@ static int dpmaif_rxq_init(struct dpmaif_rx_queue *queue)
  * ========================================================
  */
 
-#ifdef _DPMAIF_MED_SUPPORT_
-extern phys_addr_t gMedmcuDrb0PhyBase;
-extern phys_addr_t gMedmcuDrb1PhyBase;
-extern unsigned long long gMedmcuDrb0Size;
-extern unsigned long long gMedmcuDrb1Size;
-#endif
 static int dpmaif_tx_buf_init(struct dpmaif_tx_queue *txq)
 {
 	int ret = 0;
@@ -4201,10 +4421,10 @@ static int dpmaif_tx_buf_init(struct dpmaif_tx_queue *txq)
 	txq->drb_size_cnt = DPMAIF_UL_DRB_ENTRY_SIZE;
 #ifdef _DPMAIF_MED_SUPPORT_
 	if (txq->index == 0) {//MED Q0
-		txq->drb_size_cnt = (gMedmcuDrb0Size /sizeof(struct dpmaif_drb_pd));
+		txq->drb_size_cnt = (med_link.resources.layout.block[8].size / sizeof(struct dpmaif_drb_pd));
 		CCCI_HISTORY_LOG(-1, TAG, "MED drb0 size cnt:%d\n", txq->drb_size_cnt);
 	} else if (txq->index == 1){//MED Q1
-		txq->drb_size_cnt = (gMedmcuDrb1Size /sizeof(struct dpmaif_drb_pd));
+		txq->drb_size_cnt = (med_link.resources.layout.block[9].size / sizeof(struct dpmaif_drb_pd));
 		CCCI_HISTORY_LOG(-1, TAG, "MED drb1 size cnt:%d\n", txq->drb_size_cnt);
 	}
 #endif
@@ -4230,11 +4450,11 @@ if (txq->index != 0 && txq->index != 1) {
 #ifdef _DPMAIF_MED_SUPPORT_
 } else {
 	if (txq->index == 0) {//MED Q0
-		txq->drb_base = &dummyDrbBase0; //to-do: review dummy virt_base is ok
-		txq->drb_phy_addr = gMedmcuDrb0PhyBase;
+		txq->drb_base = med_queue_base(8);
+		txq->drb_phy_addr = med_link.resources.layout.block[8].base;
 	} else if (txq->index == 1){//MED Q1
-		txq->drb_base = &dummyDrbBase1; //to-do: review dummy virt_base is ok
-		txq->drb_phy_addr = gMedmcuDrb1PhyBase;
+		txq->drb_base = med_queue_base(9);
+		txq->drb_phy_addr = med_link.resources.layout.block[9].base;
 	}
 }
 #endif
@@ -4329,6 +4549,10 @@ static int dpmaif_txq_init(struct dpmaif_tx_queue *txq)
 		WQ_UNBOUND | WQ_MEM_RECLAIM |
 		(txq->index == 0 ? WQ_HIGHPRI : 0),
 		1, dpmaif_ctrl->md_id + 1, txq->index);
+#ifdef _DPMAIF_MED_SUPPORT_
+	if (!txq->worker)
+		return -ENOMEM;
+#endif
 	INIT_DELAYED_WORK(&txq->dpmaif_tx_work, dpmaif_tx_done);
 	spin_lock_init(&txq->tx_lock);
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
@@ -4401,7 +4625,13 @@ int dpmaif_late_init(unsigned char hif_id)
 	for (i = 0; i < DPMAIF_RXQ_NUM; i++) {
 		rx_q = &dpmaif_ctrl->rxq[i];
 		rx_q->index = i;
+#ifdef _DPMAIF_MED_SUPPORT_
+		ret = dpmaif_rxq_init(rx_q);
+		if (ret)
+			return ret;
+#else
 		dpmaif_rxq_init(rx_q);
+#endif
 		rx_q->skb_idx = -1;
 	}
 #if defined(_DPMAIF_MED_SUPPORT_) && defined(ENABLE_CPU_AFFINITY_WITH_MED)
@@ -4421,7 +4651,13 @@ int dpmaif_late_init(unsigned char hif_id)
 	for (i = 0; i < DPMAIF_TXQ_NUM; i++) {
 		tx_q = &dpmaif_ctrl->txq[i];
 		tx_q->index = i;
+#ifdef _DPMAIF_MED_SUPPORT_
+		ret = dpmaif_txq_init(tx_q);
+		if (ret)
+			return ret;
+#else
 		dpmaif_txq_init(tx_q);
+#endif
 	}
 
 	/* wakeup source init */
@@ -4468,25 +4704,64 @@ void ccci_hif_dpmaif_set_clk(unsigned int on)
 	}
 }
 
+#ifdef _DPMAIF_MED_SUPPORT_
+static int med_enable_clocks(void)
+{
+	int ret;
+
+	if (!dpmaif_ctrl->clk_ref0 || !dpmaif_ctrl->clk_ref1)
+		return -ENODEV;
+	ret = clk_prepare_enable(dpmaif_ctrl->clk_ref0);
+	if (ret)
+		return ret;
+	ret = clk_prepare_enable(dpmaif_ctrl->clk_ref1);
+	if (ret)
+		clk_disable_unprepare(dpmaif_ctrl->clk_ref0);
+	return ret;
+}
+
+static int med_send_stop(void)
+{
+	return rg_med_send(&med_link, true);
+}
+
+static int med_start_locked(unsigned char hif_id)
+#else
 int dpmaif_start(unsigned char hif_id)
+#endif
 {
 	struct dpmaif_rx_queue *rxq;
 	struct dpmaif_tx_queue *txq;
 	int i, ret = 0;
-#if defined(_DPMAIF_MED_SUPPORT_) && defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-	int ipi_ret = 0;
-#endif
 	unsigned int reg_value;
 
 	if (dpmaif_ctrl->dpmaif_state == HIFDPMAIF_STATE_PWRON)
 		return 0;
-	else if (dpmaif_ctrl->dpmaif_state == HIFDPMAIF_STATE_MIN)
+#ifdef _DPMAIF_MED_SUPPORT_
+	ret = rg_med_arm(&med_link);
+	if (ret)
+		return ret;
+#endif
+	if (dpmaif_ctrl->dpmaif_state == HIFDPMAIF_STATE_MIN) {
+#ifdef _DPMAIF_MED_SUPPORT_
+		ret = dpmaif_late_init(hif_id);
+		if (ret)
+			return ret;
+#else
 		dpmaif_late_init(hif_id);
+#endif
+	}
 #ifdef DPMAIF_DEBUG_LOG
 	CCCI_HISTORY_TAG_LOG(-1, TAG, "dpmaif:start\n");
 #endif
 	/* cg set */
+#ifdef _DPMAIF_MED_SUPPORT_
+	ret = med_enable_clocks();
+	if (ret)
+		return ret;
+#else
 	ccci_hif_dpmaif_set_clk(1);
+#endif
 
 	#if defined(MT6297) || defined(_DPMAIF_GEN98_CODA_)
 	reg_value = ccci_read32(infra_ao_mem_base, 0);
@@ -4508,6 +4783,9 @@ int dpmaif_start(unsigned char hif_id)
 	/* rx rx */
 	for (i = 0; i < DPMAIF_RXQ_NUM; i++) {
 		rxq = &dpmaif_ctrl->rxq[i];
+#if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
+		memset(&rxq->compact_diag, 0, sizeof(rxq->compact_diag));
+#endif
 		rxq->que_started = true;
 		rxq->index = i;
 		dpmaif_rx_hw_init(rxq);
@@ -4617,12 +4895,7 @@ int dpmaif_start(unsigned char hif_id)
 	dpmaif_ctrl->dpmaif_state = HIFDPMAIF_STATE_PWRON;
 
 #if defined(_DPMAIF_MED_SUPPORT_) && defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-	ipi_ret = mtk_ipi_register(&scp_ipidev, IPI_IN_MED_CCCI,
-		(void *)dpmaif_ipi_rx_request, NULL, msg_med_ccci);
-	CCCI_HISTORY_TAG_LOG(-1, TAG, "dpmaif:start, register ipi:%d\n", ipi_ret);
-
-	/*Blocking call notify for dpmaif start*/
-	ccci_dpmaif_notify(CCCI_DPMAIF_EVENT_READY);
+	return rg_med_send(&med_link, false);
 #endif
 
 
@@ -4667,6 +4940,9 @@ void dpmaif_stop_hw(void)
 		do {
 			if (++count >= 1600000) {
 				CCCI_ERROR_LOG(0, TAG, "pool stop Tx failed\n");
+#ifdef _DPMAIF_MED_SUPPORT_
+				med_error = -ETIMEDOUT;
+#endif
 				break;
 			}
 		} while (atomic_read(&txq->tx_processing) != 0);
@@ -4687,6 +4963,9 @@ void dpmaif_stop_hw(void)
 				CCCI_ERROR_LOG(0, TAG, "stop Tx failed, 0x%x\n",
 					DPMA_READ_PD_UL(
 						DPMAIF_PD_UL_DBG_STA2));
+#ifdef _DPMAIF_MED_SUPPORT_
+				med_error = -ETIMEDOUT;
+#endif
 				break;
 			}
 		}
@@ -4695,10 +4974,22 @@ void dpmaif_stop_hw(void)
 	/* ===Disable DL/RX SW active=== */
 	for (que_cnt = 0; que_cnt < DPMAIF_RXQ_NUM; que_cnt++) {
 		rxq = &dpmaif_ctrl->rxq[que_cnt];
+#ifdef _DPMAIF_MED_SUPPORT_
+		/* Block fresh IPIs before draining both possible RX consumers. */
+		unsigned long flags;
+
+		spin_lock_irqsave(&med_link.lock, flags);
+		WRITE_ONCE(rxq->que_started, false);
+		spin_unlock_irqrestore(&med_link.lock, flags);
+		tasklet_kill(&rxq->dpmaif_rxq0_task);
+		cancel_work_sync(&rxq->dpmaif_rxq0_work);
+		tasklet_kill(&rxq->dpmaif_rxq0_task);
+		med_rx_complete(rxq);
+#else
 		rxq->que_started = false;
 		smp_mb(); /* for cpu exec. */
-		/* flush work */
-		flush_work(&rxq->dpmaif_rxq0_work);/* tasklet no need */
+		flush_work(&rxq->dpmaif_rxq0_work);
+#endif
 		/* for BAT add_cnt register */
 		count = 0;
 		do {
@@ -4710,6 +5001,9 @@ void dpmaif_stop_hw(void)
 					"dpmaif_stop_rxq: 0x%x, 0x%x, 0x%x\n",
 					rxq->pit_rd_idx, rxq->pit_wr_idx,
 					rxq->pit_rel_rd_idx);
+#ifdef _DPMAIF_MED_SUPPORT_
+				med_error = -ETIMEDOUT;
+#endif
 				break;
 			}
 		} while (atomic_read(&rxq->rx_processing) != 0);
@@ -4723,6 +5017,9 @@ void dpmaif_stop_hw(void)
 		/*Disable HW arb and check idle*/
 		ret = drv_dpmaif_dl_all_queue_en(false);
 		if (ret < 0) {
+#ifdef _DPMAIF_MED_SUPPORT_
+			med_error = ret;
+#endif
 #if defined(CONFIG_MTK_AEE_FEATURE)
 			aee_kernel_warning("ccci",
 				"dpmaif stop failed to enable dl queue\n");
@@ -4735,6 +5032,9 @@ void dpmaif_stop_hw(void)
 			CCCI_ERROR_LOG(0, TAG, "stop Rx failed, 0x%x\n",
 				DPMA_READ_PD_DL(
 				DPMAIF_PD_DL_DBG_STA1));
+#ifdef _DPMAIF_MED_SUPPORT_
+			med_error = -ETIMEDOUT;
+#endif
 			break;
 		}
 	} while (ret != 0);
@@ -4996,7 +5296,11 @@ void dpmaif_hw_reset(unsigned char md_id)
 #endif
 }
 
+#ifdef _DPMAIF_MED_SUPPORT_
+static int med_stop_locked(unsigned char hif_id)
+#else
 int dpmaif_stop(unsigned char hif_id)
+#endif
 {
 	if (dpmaif_ctrl->dpmaif_state == HIFDPMAIF_STATE_PWROFF
 		|| dpmaif_ctrl->dpmaif_state == HIFDPMAIF_STATE_MIN)
@@ -5008,11 +5312,40 @@ int dpmaif_stop(unsigned char hif_id)
 	CCCI_DEBUG_LOG(-1, TAG, "dpmaif:stop\n");
 	CCCI_HISTORY_TAG_LOG(-1, TAG, "dpmaif:stop\n");
 #endif
+#ifdef _DPMAIF_MED_SUPPORT_
+	bool stopped = READ_ONCE(med_link.state) == RG_MED_FROZEN;
+
+	med_error = rg_med_freeze(&med_link);
+	if (med_error)
+		return med_error;
+	if (!stopped)
+		dpmaif_disable_irq(dpmaif_ctrl);
+#else
 	dpmaif_disable_irq(dpmaif_ctrl);
+#endif
 
 	dpmaif_ctrl->dpmaif_state = HIFDPMAIF_STATE_PWROFF;
 	/* 1. stop HW */
+#ifdef _DPMAIF_MED_SUPPORT_
+	if (!stopped)
+		dpmaif_stop_hw();
+#else
 	dpmaif_stop_hw();
+#endif
+#ifdef _DPMAIF_MED_SUPPORT_
+#if DPMAIF_TRAFFIC_MONITOR_INTERVAL
+	timer_delete_sync(&dpmaif_ctrl->traffic_monitor);
+#endif
+	/* No DMA unmap, buffer release, clock gating or reset on timeout. */
+	if (!med_error)
+		med_error = rg_med_quiesce(&med_stop, msecs_to_jiffies(1000));
+	med_error = rg_med_finish(&med_link, med_error);
+	if (med_error) {
+		CCCI_ERROR_LOG(-1, TAG, "MED stop unconfirmed (%d), queues retained\n",
+			       med_error);
+		return med_error;
+	}
+#endif
 	/* 2. stop sw */
 	/* tx tx clear */
 	dpmaif_stop_tx_sw(hif_id);
@@ -5020,29 +5353,8 @@ int dpmaif_stop(unsigned char hif_id)
 	/* rx rx clear */
 	dpmaif_stop_rx_sw(hif_id);
 	/* stop debug mechnism */
-#if DPMAIF_TRAFFIC_MONITOR_INTERVAL
+#if DPMAIF_TRAFFIC_MONITOR_INTERVAL && !defined(_DPMAIF_MED_SUPPORT_)
 	timer_delete(&dpmaif_ctrl->traffic_monitor);
-#endif
-
-	/* Need to Wait Medmcu ack before reset hw*/
-#ifdef _DPMAIF_MED_SUPPORT_
-	//to-do
-	/*a. send notification to Medmcu for stoping accessing hw*/
-	atomic_set(&med_mcu_ack_flag, 0);
-	ccci_dpmaif_notify(CCCI_DPMAIF_EVENT_STOP);
-	CCCI_NORMAL_LOG(-1, TAG, "dpmaif:waiting medmcu ack\n");
-
-	/*b. try to receive ack. Before receiving ack, use a while loop to block here*/
-	while (1) {
-		if (atomic_read(&med_mcu_ack_flag) == 1) {
-			break;
-		}
-	}
-	atomic_set(&med_mcu_ack_flag, 0);
-	CCCI_NORMAL_LOG(-1, TAG, "dpmaif:medmcu acked\n");
-	CCCI_HISTORY_TAG_LOG(-1, TAG, "dpmaif:medmcu acked\n");
-
-	/*c. after receive ack, continue the following reset hw logic*/
 #endif
 
 	/* 3. todo: reset IP */
@@ -5181,13 +5493,74 @@ static int dpmaif_debug(unsigned char hif_id,
 	return ret;
 }
 
+#ifdef _DPMAIF_MED_SUPPORT_
+static int med_transition(unsigned char hif_id, int (*operation)(unsigned char))
+{
+	int ret;
+
+	if (hif_id != DPMAIF_HIF_ID)
+		return -EINVAL;
+	if (!mutex_trylock(&med_lifecycle))
+		return -EBUSY;
+	if (!med_error && READ_ONCE(med_link.state) == RG_MED_FAULT)
+		med_error = -EIO;
+	if (med_error)
+		ret = med_error;
+	else if (operation == med_start_locked && READ_ONCE(med_link.state) == RG_MED_FROZEN)
+		ret = -EBUSY;
+	else {
+		ret = operation(hif_id);
+		if (ret && operation == med_start_locked && READ_ONCE(med_link.state) != RG_MED_IDLE)
+			med_error = rg_med_finish(&med_link, ret);
+	}
+	mutex_unlock(&med_lifecycle);
+	return ret;
+}
+
+int dpmaif_start(unsigned char hif_id)
+{
+	return med_transition(hif_id, med_start_locked);
+}
+
+int dpmaif_stop(unsigned char hif_id)
+{
+	return med_transition(hif_id, med_stop_locked);
+}
+#endif
+
+#ifdef _DPMAIF_MED_SUPPORT_
+static int med_pre_stop_locked(unsigned char hif_id)
+#else
 static int dpmaif_pre_stop(unsigned char hif_id)
+#endif
 {
 	if (hif_id != DPMAIF_HIF_ID)
 		return -1;
+#ifdef _DPMAIF_MED_SUPPORT_
+	if (dpmaif_ctrl->dpmaif_state != HIFDPMAIF_STATE_PWRON ||
+	    READ_ONCE(med_link.state) == RG_MED_FROZEN)
+		return 0;
+	med_error = rg_med_freeze(&med_link);
+	if (med_error)
+		return med_error;
+	dpmaif_disable_irq(dpmaif_ctrl);
+#endif
 	dpmaif_stop_hw();
+#ifdef _DPMAIF_MED_SUPPORT_
+	if (med_error)
+		rg_med_finish(&med_link, med_error);
+	return med_error;
+#else
 	return 0;
+#endif
 }
+
+#ifdef _DPMAIF_MED_SUPPORT_
+static int dpmaif_pre_stop(unsigned char hif_id)
+{
+	return med_transition(hif_id, med_pre_stop_locked);
+}
+#endif
 
 static struct ccci_hif_ops ccci_hif_dpmaif_ops = {
 	.send_skb = &dpmaif_tx_send_skb,
@@ -5411,17 +5784,7 @@ int ccci_dpmaif_hif_init(struct device *dev)
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
 	timer_setup(&hif_ctrl->traffic_monitor, dpmaif_traffic_monitor_func, 0);
 #endif
-	//mtk_ccci_speed_monitor_init();
-	ccci_hif_register(DPMAIF_HIF_ID, (void *)dpmaif_ctrl,
-		&ccci_hif_dpmaif_ops);
-	static struct syscore sc = { .ops = &dpmaif_sysops };
-	register_syscore(&sc);
-
 #if defined(_DPMAIF_MED_SUPPORT_) && defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-	/*register MEDMCU notify*/
-	CCCI_NORMAL_LOG(-1, TAG, "dpmaif: scp_A_register_notify\n");
-	scp_A_register_notify(&apsync_notifier);
-
 	dpmaif_ctrl->rx_wakelock = wakeup_source_register(NULL, "ccci_data");
 	if (!dpmaif_ctrl->rx_wakelock) {
 		CCCI_ERROR_LOG(md_id, TAG,
@@ -5432,13 +5795,21 @@ int ccci_dpmaif_hif_init(struct device *dev)
 	}
 	push_wakelock = wakeup_source_register(NULL, "ccci_data_push");
 	if (!push_wakelock) {
+		wakeup_source_unregister(dpmaif_ctrl->rx_wakelock);
 		CCCI_ERROR_LOG(md_id, TAG,
 			"%s %d: init wakeup source fail",
 			__func__, __LINE__);
 		ret = -1;
 		goto DPMAIF_INIT_FAIL;
 	}
+	rg_med_stop_init(&med_stop, med_send_stop);
 #endif
+	//mtk_ccci_speed_monitor_init();
+	ccci_hif_register(DPMAIF_HIF_ID, (void *)dpmaif_ctrl,
+		&ccci_hif_dpmaif_ops);
+	static struct syscore sc = { .ops = &dpmaif_sysops };
+	register_syscore(&sc);
+
 	return 0;
 
 DPMAIF_INIT_FAIL:
@@ -5453,6 +5824,11 @@ int ccci_hif_dpmaif_probe(struct platform_device *pdev)
 #ifdef DATA_PLANE_DPMAIF
 	int ret;
 
+#ifdef _DPMAIF_MED_SUPPORT_
+	/* No detach protocol exists for the global mailbox callbacks. */
+	if (dpmaif_ctrl)
+		return -EBUSY;
+#endif
 	ret = ccci_dpmaif_hif_init(&pdev->dev);
 	if (ret < 0) {
 		CCCI_ERROR_LOG(-1, TAG, "ccci dpmaif init fail");

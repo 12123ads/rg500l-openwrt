@@ -1,0 +1,3 @@
+#!/bin/sh
+echo 'AB256 online installation disabled' >&2
+exit 1

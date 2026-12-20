@@ -113,18 +113,24 @@ static const u32 mt6890_dvfsrc_init[][2] = {
 };
 
 static void __iomem *dvfsrc_base;
-static u32 dvfsrc_vcore_level;
 static bool dvfsrc_inited;
 
 static int mt6890_dvfsrc_probe(struct platform_device *pdev)
 {
 	struct arm_smccc_res r;
 	unsigned int i;
+	u32 level;
+
+	if (dvfsrc_inited)
+		return -EBUSY;
+	if (of_property_count_u32_elems(pdev->dev.of_node, "mediatek,vcore-level") != 1 ||
+	    of_property_read_u32(pdev->dev.of_node, "mediatek,vcore-level", &level) ||
+	    level != 2)
+		return dev_err_probe(&pdev->dev, -EINVAL, "unsupported board Vcore request\n");
 
 	dvfsrc_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dvfsrc_base))
 		return PTR_ERR(dvfsrc_base);
-	of_property_read_u32(pdev->dev.of_node, "mediatek,vcore-level", &dvfsrc_vcore_level);
 
 	arm_smccc_smc(MTK_SIP_VCOREFS_CONTROL, VCOREFS_CMD_INIT, 0, 0, 0, 0, 0, 0, &r);
 	if (r.a0) {
@@ -145,10 +151,18 @@ static int __init mt6890_dvfsrc_start(void)
 	if (!dvfsrc_inited)
 		return 0;
 	arm_smccc_smc(MTK_SIP_VCOREFS_CONTROL, VCOREFS_CMD_START, 0, 0, 0, 0, 0, 0, &r);
-	writel((readl(dvfsrc_base + DVFSRC_SW_REQ) & ~(0x7 << 4)) | ((dvfsrc_vcore_level & 0x7) << 4),
+	if (r.a0) {
+		pr_err("mt6890-dvfsrc: ATF START failed (%lx), SW_REQ unchanged\n", r.a0);
+		return -EIO;
+	}
+	writel((readl(dvfsrc_base + DVFSRC_SW_REQ) & ~(0x7 << 4)) | (2U << 4),
 	       dvfsrc_base + DVFSRC_SW_REQ);
-	pr_info("mt6890-dvfsrc: Vcore DVFS started (%lx), Vcore level request %u, DVFSRC level %08x\n",
-		r.a0, dvfsrc_vcore_level, readl(dvfsrc_base + DVFSRC_LEVEL));
+	if (((readl(dvfsrc_base + DVFSRC_SW_REQ) >> 4) & 7) != 2) {
+		pr_err("mt6890-dvfsrc: SW_REQ readback mismatch\n");
+		return -EIO;
+	}
+	pr_info("mt6890-dvfsrc: INIT=0 START=0 SW_REQ=2 LEVEL_RAW=%08x\n",
+		readl(dvfsrc_base + DVFSRC_LEVEL));
 	return 0;
 }
 late_initcall_sync(mt6890_dvfsrc_start);

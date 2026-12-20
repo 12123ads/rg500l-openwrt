@@ -4,6 +4,9 @@ set -eu
 work=/tmp/rg500l
 base=/opt/rg500l/vendor
 root=/modemroot
+mkdir -p "$work"
+exec 8>"$work/mount.lock"
+flock 8
 [ -e "$work/mounted" ] && exit 0
 slot=
 for arg in $(cat /proc/cmdline); do
@@ -15,7 +18,7 @@ done
 [ -n "$slot" ] && [ -s "$base/usr/bin/ql_datacall" ] || exit 1
 mounted() { awk -v m="$1" '$2==m {found=1} END {exit !found}' /proc/mounts; }
 # Use a dedicated small RAM overlay for all vendor writes.
-mkdir -p "$work" /ram "$root"
+mkdir -p /ram "$root"
 mounted /ram || mount -t tmpfs -o size=160m,mode=0700,nosuid tmpfs /ram
 mkdir -p /ram/upper /ram/work
 mounted "$root" || mount -t overlay -o lowerdir="$base",upperdir=/ram/upper,workdir=/ram/work,nosuid overlay "$root"
@@ -68,9 +71,29 @@ ln -sfn ../nvram/proinfo_raw "$root/mnt/vendor/proinfo/raw"
 for d in proc sys; do
 	mounted "$root/$d" || mount -o bind /"$d" "$root/$d"
 done
+# OpenWrt creates this UCI file at boot. Keep vendor writes in the RAM overlay.
+cp /etc/config/system "$root/etc/config/system"
+# Vendor services (netagent, ql_datacall) log through syslog. Bind only the
+# socket, not the host /dev or /tmp.
+if [ -S /dev/log ]; then
+	[ -e "$root/dev/log" ] || : >"$root/dev/log"
+	mounted "$root/dev/log" || mount -o bind /dev/log "$root/dev/log"
+fi
 # Share only the ubus socket directory, not /tmp with credentials and session data.
 mounted "$root/tmp/run/ubus" || mount -o bind /tmp/run/ubus "$root/tmp/run/ubus"
 ln -sfn ubus/ubus.sock "$root/tmp/run/ubus.sock"
 [ -S "$root/tmp/run/ubus/ubus.sock" ] || exit 1
+# Only install the helper for the exact, locally checked RIL ABI.
+rm -f "$root/usr/bin/rg-ril"
+if [ "$(uname -m)" = aarch64 ] && [ -x /usr/libexec/rg500l/ril ] &&
+   [ -f "$base/usr/lib/libqlril.so" ] && [ -x "$base/usr/bin/ql_ril_service" ] &&
+   (cd "$root" && sha256sum -c - >/dev/null 2>&1 <<'HASHES'
+66c60e197484d32f77092e863428c502fe49deeb7b073a585f3f7d5c98d7529a  usr/lib/libqlril.so
+23cad4eafdc2c23c774e5e4715145a9c5fed60b7e9e06f9734d9de57bfe1f018  usr/bin/ql_ril_service
+HASHES
+   ); then
+	cp /usr/libexec/rg500l/ril "$root/usr/bin/rg-ril"
+	chmod 0700 "$root/usr/bin/rg-ril"
+fi
 [ -s "$root/mnt/vendor/nvdata/md/NVRAM/INFO_FILE" ] || exit 1
 touch "$work/mounted"

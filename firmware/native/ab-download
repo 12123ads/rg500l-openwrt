@@ -15,6 +15,11 @@ esac
 if printf 'ab-rollback\000' | cmp -s - /proc/device-tree/chosen/rg500l,action; then
     exit 0
 fi
+read -r serial </rom/etc/rg500l/release
+case "$serial" in ''|0*|*[!0-9]*) exit 1 ;; esac
+if [ "$serial" -ge 10 ]; then
+    exec "$program" reconcile
+fi
 state=$(cat /tmp/rg500l-resident-state)
 case "$state" in
     pending) ready_by=240 ;;
@@ -24,20 +29,15 @@ esac
 while read -r up idle < /proc/uptime; do
     up=$(printf '%s' "$up" | cut -d. -f1)
     case "$up" in ''|*[!0-9]*) exit 1 ;; esac
-    if [ "$state" = pending ]; then
-        [ "$up" -lt "$ready_by" ] || exit 1
-        if [ -f /tmp/rg500l/management-ready ] && [ -s /tmp/rg500l/adbd.pid ] &&
-           [ -s /etc/dropbear/dropbear_ed25519_host_key ] &&
-           [ -s /etc/uhttpd.crt ] && [ -s /etc/uhttpd.key ] &&
-           pidof dropbear >/dev/null && pidof uhttpd >/dev/null &&
-           pidof rpcd >/dev/null && pidof dnsmasq >/dev/null; then
-            exec "$program" reconcile
-        fi
-        sleep 1
-    elif [ "$up" -ge "$ready_by" ]; then
+    [ "$state" != pending ] || [ "$up" -lt "$ready_by" ] || exit 1
+    if [ -f /tmp/rg500l/management-ready ] && [ -s /tmp/rg500l/adbd.pid ] &&
+       [ -s /etc/dropbear/dropbear_ed25519_host_key ] &&
+       [ -s /etc/uhttpd.crt ] && [ -s /etc/uhttpd.key ] &&
+       pidof dropbear >/dev/null && pidof uhttpd >/dev/null &&
+       pidof rpcd >/dev/null && pidof dnsmasq >/dev/null; then
         exec "$program" reconcile
-    else
-        sleep "$((ready_by - up))"
     fi
+    [ "$up" -lt "$ready_by" ] || exit 1
+    sleep 1
 done
 exit 1

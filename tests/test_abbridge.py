@@ -42,6 +42,10 @@ int main(void)
         load(14,n,0,1);
         assert(transition(img,TRY_A,0)==(n==6));
         assert(transition(img,ISOLATE,1)==(n==6));
+        if (n==6) {
+            assert(!memcmp(next,img[0]+HEADER+8,8));
+            assert(!transition(img,ISOLATE,0));
+        }
     }
     load(15,2,1,0);
     for (int i=0;i<4;i++)
@@ -119,7 +123,7 @@ int main(int argc,char **argv)
 {
     if (argc!=3) return 2;
     verify_written("01234567-89ab-4def-8abc-0123456789ab",AB_UNIT_SHA256,
-                   AB_NORMAL_ROOT_SHA256,argv[1],argv[2]);
+                   argv[1],argv[2]);
     return 0;
 }
 """)
@@ -131,25 +135,9 @@ int main(int argc,char **argv)
                 for index in range(-1, len(fields)):
                     values = fields.copy()
                     if index == 0:
-                        values[index] = "6"*64
+                        values[index] = "g"*64
                     elif index > 0:
                         values[index] = "e" + values[index][1:]
                     result = subprocess.run(["qemu-aarch64", folder / "bridge", phase,
                                              " ".join(values)+"\n"], capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, int(index >= 0), index)
-            if backup:
-                scanner = folder / "scan.c"
-                scanner.write_text(r"""
-#define main unused_runtime
-#include "abbridge.c"
-#undef main
-int main(void) {
-    char sha[65];
-    scan_root(0,42,123,B_DIGEST,sha,TOTAL_PEBS);
-    return 0;
-}
-""")
-                build(scanner)
-                with (Path(backup) / "mtd42").open("rb") as data:
-                    subprocess.run(["qemu-aarch64", folder / "bridge"], stdin=data,
-                                   timeout=60, check=True)

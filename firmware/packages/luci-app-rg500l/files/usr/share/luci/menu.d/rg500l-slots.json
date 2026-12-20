@@ -1,0 +1,8 @@
+{
+  "admin/system/rg500l-slots": {
+    "title": "双槽维护",
+    "order": 69,
+    "action": { "type": "view", "path": "rg500l/slots" },
+    "depends": { "acl": ["rgslots"], "fs": { "/rom/etc/rg500l/model": "file" } }
+  }
+}

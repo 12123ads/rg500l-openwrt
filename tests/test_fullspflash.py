@@ -3,76 +3,58 @@ from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
-import xml.etree.ElementTree as ET
+from unittest.mock import patch
 
-from firmware import mtdpolicy, root, ubi, upgrade
 from firmware.full import spflash
-from firmware.fullimage import Layout
-
-FACTORY = os.environ.get("FACTORY")
+from firmware.fullimage import load_layout, sha
 
 
-class Package(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
-        self.out = self.base / "package"
-        roles = ("boot_a", "rootfs_sig_a", "rootfs_a")
-        parts = tuple((*p, p[0] in roles) for p in mtdpolicy.geometry())
-        names = [p[0] for p in parts]
-        self.layout = Layout("cyber,rg500l-eu-aa", "mediatek/mt6890", parts,
-                             *map(names.index, roles), ubi.PAGE, ubi.PEB, root.BAD_PEBS)
-        self.boot = b"offline payload"
+class Factory(unittest.TestCase):
+    def test_reject_wrong_layout_and_scatter(self):
+        layout = load_layout()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for bad in (replace(layout, board="wrong"),
+                        replace(layout, boot_index=layout.sig_index, sig_index=layout.boot_index)):
+                with self.assertRaisesRegex(ValueError, "unexpected SPFT layout"):
+                    spflash.verify_factory(base, bad)
+            (base / spflash.SCATTER).write_bytes(b"<root/>")
+            with self.assertRaisesRegex(ValueError, "unexpected SPFT input"):
+                spflash.verify_factory(base, layout)
 
-    def test_reject_before_publish(self):
-        for layout in (replace(self.layout, board="wrong"),
-                       replace(self.layout, boot_index=self.layout.sig_index,
-                               sig_index=self.layout.boot_index)):
-            with self.assertRaises(ValueError):
-                spflash.create(self.out, self.boot, self.base, layout)
-        self.base.chmod(0o755)
-        with self.assertRaises(ValueError):
-            spflash.create(self.out, self.boot, self.base, self.layout)
-        self.base.chmod(0o700)
-        (self.base / spflash.SCATTER).write_bytes(b"<root/>")
-        with self.assertRaises(ValueError):
-            spflash.create(self.out, self.boot, self.base, self.layout)
-        self.assertFalse(self.out.exists())
+    def test_reject_replaced_agents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            agent = base / "download_agent"
+            agent.mkdir()
+            pins = {}
+            for name in spflash.AGENTS:
+                (agent / name).write_bytes(name.encode())
+                pins[name] = sha(name.encode())
+            layout = load_layout()
+            rows = []
+            for i, (name, start, size, _) in enumerate(layout.parts):
+                op = ""
+                if name == "user_data":
+                    op, size = "NEEDRESIZE", 0x2000000
+                elif name == "pmt":
+                    op, start = "RESERVED", 0xFFFF0004
+                rows.append(f'<partition_index name="SYS{i}"><partition_name>{name}</partition_name>'
+                            f'<linear_start_addr>{start:x}</linear_start_addr>'
+                            f'<physical_start_addr>{start:x}</physical_start_addr>'
+                            f'<partition_size>{size:x}</partition_size>'
+                            f'<operation_type>{op}</operation_type></partition_index>')
+            xml = ("<root><storage_type>" + "".join(rows) + "</storage_type></root>").encode()
+            (base / spflash.SCATTER).write_bytes(xml)
+            with patch.dict(spflash.AGENTS, pins), patch.object(spflash, "FACTORY_SHA", sha(xml)):
+                spflash.verify_factory(base, layout)
+                for name in pins:
+                    path = agent / name
+                    path.write_bytes(b"changed")
+                    with self.subTest(name=name), self.assertRaises(ValueError):
+                        spflash.verify_factory(base, layout)
+                    path.write_bytes(name.encode())
 
-    @unittest.skipUnless(FACTORY, "set FACTORY to the pinned vendor scatter and DA directory")
-    def test_only_boot(self):
-        factory = Path(FACTORY)
-        spflash.create(self.out, self.boot, factory, self.layout)
-        with self.assertRaises(FileExistsError):
-            spflash.create(self.out, b"other", factory, self.layout)
-        commands = ET.parse(self.out / "write.xml").find("commands")
-        self.assertEqual([c.tag for c in commands], ["WRITE-PARTITIONS"])
-        self.assertEqual([(p.get("name"), p.text) for p in commands.iter("pt")],
-                         [("boot_a", "/package/boot-verified.img")])
-        rows = ET.parse(self.out / spflash.SCATTER).findall("storage_type/partition_index")
-        self.assertEqual([r.findtext("partition_name") for r in rows
-                          if r.findtext("file_name") != "NONE" or r.findtext("is_download") != "false"],
-                         ["boot_a"])
-        self.assertEqual(rows[self.layout.boot_index].findtext("is_download"), "true")
-        for item in [*self.out.glob("*"), *(self.out / "download_agent").glob("*")]:
-            if item.is_file():
-                original = item.read_bytes()
-                item.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
-                with self.assertRaises(ValueError):
-                    spflash.verify(self.out, self.boot, self.layout)
-                item.write_bytes(original)
-        extra = self.out / "misc"
-        extra.write_bytes(b"extra")
-        with self.assertRaises(ValueError):
-            spflash.verify(self.out, self.boot, self.layout)
-        extra.unlink()
-        boot = self.out / upgrade.BOOT
-        copy = self.base / "copy"
-        os.link(boot, copy)
-        with self.assertRaises(ValueError):
-            spflash.verify(self.out, self.boot, self.layout)
-        boot.unlink()
-        boot.symlink_to(copy)
-        with self.assertRaises(ValueError):
-            spflash.verify(self.out, self.boot, self.layout)
+    @unittest.skipUnless(os.environ.get("FACTORY"), "set FACTORY to the original vendor directory")
+    def test_factory(self):
+        spflash.verify_factory(Path(os.environ["FACTORY"]).absolute(), load_layout())

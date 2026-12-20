@@ -3,13 +3,51 @@ USE_PROCD=1
 START=25
 STOP=89
 
-start_service() {
-	[ -x /opt/rg500l/vendor/usr/bin/ql_datacall ] || return 0
-	[ -c /dev/ccci_monitor ] || return 0
-	procd_open_instance
-	procd_set_param command /usr/libexec/rg500l/modem
-	procd_set_param respawn 300 15 4
+# Every vendor program is its own procd instance. The wrappers exec the real
+# daemon, so procd restarts only the process that exited and never duplicates
+# the rest. Ordering (mount/NVRAM, fsd, mdinit, services) lives in the wrapper.
+run_oneshot() {
+	local name="$1"
+	shift
+	procd_open_instance "$name"
+	procd_set_param command "$@"
 	procd_set_param term_timeout 12
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+run_instance() {
+	local name="$1"
+	shift
+	procd_open_instance "$name"
+	procd_set_param command "$@"
+	# ccci_fsd exits normally when the modem stops; the respawn delay lets
+	# mdinit bring the modem back instead of spinning. No retry limit, so a
+	# vendor daemon that exits is always recovered.
+	procd_set_param respawn 3600 15 0
+	procd_set_param term_timeout 12
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+start_service() {
+	[ -x /opt/rg500l/vendor/usr/bin/ql_datacall ] || return 0
+	[ -c /dev/ccci_monitor ] || return 0
+	mkdir -p /tmp/rg500l
+	rm -f /tmp/rg500l/stop
+	# nvram_daemon initializes /modemroot/tmp/nvram_init and exits 0; do not respawn.
+	run_oneshot nvram /usr/libexec/rg500l/modem nvram
+	run_instance fsd /usr/libexec/rg500l/modem fsd
+	run_instance mdinit /usr/libexec/rg500l/modem mdinit
+	for svc in mtk_netagent ql_netd ql_ril_service atci_service atcid mipc_submonitor; do
+		run_instance "$svc" /usr/libexec/rg500l/modem service "$svc"
+	done
+	run_instance watch /usr/libexec/rg500l/modem watch
+	run_instance radio /usr/libexec/rg500l/radio
+	run_instance sms /usr/libexec/rpcd/rg500l.mobile watch
+}
+
+stop_service() {
+	[ -x /opt/rg500l/vendor/usr/bin/ql_datacall ] || return 0
+	/usr/libexec/rg500l/modem stop
 }

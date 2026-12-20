@@ -1,5 +1,4 @@
 """Bounded old-A visit and old-B installation of the initial signed A."""
-import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +12,7 @@ import time
 from kernel import trial
 from kernel.mtk import require
 from . import (abbuild, abhealth, abseed, abupdate, abvisit, downloadreturn, fullimage,
-               install, mtdpolicy, persistcheck, soak, ubi, upgrade)
+               dual, install, mtdpolicy, resident, returnb, soak, ubi, upgrade)
 
 PREFIX = "/tmp/rg-abbridge."
 FILES = {29: "rootfs.ubi", 28: "root_ro.sig", 27: "boot.img"}
@@ -56,15 +55,15 @@ def _id(read):
     return value[:-1]
 
 
-def _pins(ctx):
-    pins = {}
-    for slot in "ab":
-        for row in ctx.release[0]["slots"][slot]["regions"]:
-            if row["kind"] == "pinned":
-                pins[row["mtd"]] = row["sha256"]
-    require(len(pins) == 26 and not pins.keys() & {27, 28, 29, 40, 41, 42},
-            "missing pinned pairs")
-    return pins
+def _inspect_a(ctx, read):
+    mtdpolicy.compare(dual.policy(), resident.parse_policy(read(resident.PROBE).decode()))
+    returnb._mounts(read("cat /proc/self/mountinfo").decode())
+    read(returnb._STORAGE + returnb._TMP + returnb._ABSENT + returnb._ECC)
+    require(read("cat /proc/device-tree/chosen/rg500l,kernel-sha256") ==
+            abhealth.KERNEL.encode() + b"\0" and
+            read("cat /tmp/rg500l-resident-state") == b"confirmed\n", "not confirmed A")
+    require(read("sha256sum /dev/mtd49ro").split() ==
+            [ctx.refs[0][49].encode(), b"/dev/mtd49ro"], "unexpected partition table")
 
 
 def _directory(ctx, name):
@@ -172,6 +171,18 @@ fi"""
     raise ValueError("old A health reset timed out")
 
 
+def _unit(ctx, read):
+    info = read("if test -e /sys/bus/nvmem/devices/mtk-devinfo0/nvmem; then "
+                "printf N; cat /sys/bus/nvmem/devices/mtk-devinfo0/nvmem; "
+                "else printf D; cat /proc/device-tree/chosen/atag,devinfo; fi")
+    require((info[:1] == b"N" and len(info) == 801) or
+            (info[:1] == b"D" and len(info) == 805 and struct.unpack_from("<I", info, 1)[0] == 200),
+            "invalid device identity")
+    offset = 1 if info[:1] == b"N" else 5
+    chip = ("%08x%08x%08x%08x" % struct.unpack_from("<4I", info, offset + 48)).encode()
+    require(sha(chip) == abbuild._unit(ctx.backup), "wrong device")
+
+
 def _authorized(ctx, iface, exchange, trust, cmd, env, before_exchange):
 
     def read(script, data=b""):
@@ -189,22 +200,9 @@ def _authorized(ctx, iface, exchange, trust, cmd, env, before_exchange):
         raw = _wait_health(read, boot, raw)
         ctrl = _control(raw)
     require(re.fullmatch("0f0[012]01000e000100", ctrl), "old A is not exchangeable")
-    if ctrl == abvisit.A:
-        digest, expected = abvisit.authorize(read, ctx.refs, "a", boot.encode(), ctx.package)
-        require(digest == sha(raw), "old control changed")
-    else:
-        abvisit.inspect_a(read, ctx.refs)
-        expected = _changed(raw, abvisit.B[0])
-    abvisit.check_chain(read, _pins(ctx))
-    info = read("if test -e /sys/bus/nvmem/devices/mtk-devinfo0/nvmem; then "
-                "printf N; cat /sys/bus/nvmem/devices/mtk-devinfo0/nvmem; "
-                "else printf D; cat /proc/device-tree/chosen/atag,devinfo; fi")
-    require((info[:1] == b"N" and len(info) == 801) or
-            (info[:1] == b"D" and len(info) == 805 and struct.unpack_from("<I", info, 1)[0] == 200),
-            "invalid A device identity")
-    offset = 1 if info[:1] == b"N" else 5
-    chip = ("%08x%08x%08x%08x" % struct.unpack_from("<4I", info, offset + 48)).encode()
-    require(sha(chip) == abbuild._unit(ctx.backup), "wrong A device")
+    expected = _changed(raw, abvisit.B[0])
+    _inspect_a(ctx, read)
+    _unit(ctx, read)
     read('test "$(id -u)" = 0\ntest "$(cut -d. -f1 /proc/uptime)" -gt 300\n'
          'test -f /tmp/rg500l/management-ready\n'
          'test "$(cat /rom/etc/rg500l/model)" = "$(printf \'cellular\\ngeneric\\n6\')"')
@@ -215,18 +213,15 @@ def _authorized(ctx, iface, exchange, trust, cmd, env, before_exchange):
     require(before_exchange(dict(result, writes=[]), raw) is not False, "old A exchange rejected")
     folder = _directory(ctx, "entry-exchange")
     _save(folder, "before", raw)
-    visit = ctrl == abvisit.A
-    binary = abvisit.helper(ctx.refs) if visit else ctx.extras["abbridge"]
+    binary = ctx.extras["abbridge"]
     path = PREFIX + "exchange"
     read(f"umask 077\nset -C\ncat > {path}\nchmod 700 {path}", binary)
-    args = f"{boot} from-a {sha(raw)}" if visit else f"from-a {boot} {sha(raw)}"
     for check in (True, False):
         trial.check_host()
-        option = " --check" if check else " --exchange-confirmed" if visit else ""
-        marker = "RG-VISIT" if visit else "RG-BRIDGE"
-        status = "checked" if check else "exchanged" if visit else "complete"
-        out = read(f'test "$(sha256sum {path})" = "{sha(binary)}  {path}"\n{path} {args}{option}')
-        require(out == f"{marker} {status}\n".encode(), "old A exchange failed")
+        args = f"from-a {boot} {sha(raw)}" + (" --check" if check else "")
+        out = read(f'test "$(sha256sum {path})" = "{sha(binary)}  {path}"\n{path} {args}')
+        require(out == (b"RG-BRIDGE checked\n" if check else b"RG-BRIDGE complete\n"),
+                "old A exchange failed")
     require(_id(read) == boot and read("cat /dev/mtd3ro") == expected, "wrong A exchange")
     result.update(control=abvisit.B[0], misc_sha256=sha(expected))
     _record(ctx, folder, result)
@@ -279,15 +274,26 @@ def _returned(ctx, returned, boot, now):
     return trial_id
 
 
-def _inspect(ctx, read, returned):
+def _inspect(ctx, read, returned, isolated_boot):
     boot = _id(read)
     raw = read("cat /dev/mtd3ro")
     ctrl = _control(raw)
-    require(ctrl in (abvisit.B if returned is None else (FAILED,)), "unexpected old B control")
+    if isolated_boot is not None:
+        require(returned is None and boot == isolated_boot and ctrl == FAILED and
+                not os.path.lexists(ctx.run / "entry-rollback") and
+                not os.path.lexists(ctx.run / "entry-bootstrap"), "invalid isolated B entry")
+    else:
+        require(ctrl in (abvisit.B if returned is None else (FAILED,)), "unexpected old B control")
     if returned is not None:
         _returned(ctx, returned, boot, time.monotonic())
     install.guard(boot.encode(), ctrl)
-    trial.check_running()
+    _unit(ctx, read)
+    flags = read("cat /proc/cmdline").split()
+    require(sorted(f for f in flags if f.startswith((b"bootslot=", b"ubi."))) ==
+            [b"bootslot=b", b"ubi.mtd=42"], "not running B")
+    read('test "$(cat /sys/class/ubi/ubi0_0/name)" = rootfs\n'
+         'grep -q r39359-16caa1fe55 /etc/openwrt_release\n'
+         'grep -q " /overlay ubifs rw," /proc/mounts')
     read('test "$(id -u)" = 0\ntest "$(uname -r)" = 5.15.150\n'
          'test -f /tmp/rg500l-boot-complete\ntest ! -L /tmp/rg500l-boot-complete\n'
          'test "$(cat /sys/class/ubi/ubi0_0/reserved_ebs)" = 123\n'
@@ -295,37 +301,15 @@ def _inspect(ctx, read, returned):
          'ubus call system board >/dev/null\n'
          'for f in /tmp/rg-abbridge.* /tmp/rg500l-upgrade /tmp/sysupgrade /tmp/rg500l-*-started; '
          'do test ! -e "$f"; test ! -L "$f"; done')
-    pins = {i: value for i, value in ctx.refs[0].items() if i not in (27, 28)}
-    abvisit.check_chain(read, pins | _pins(ctx))
-    candidate = ctx.release[1][0]
-    if returned is None:
-        boots = {ctx.refs[0][27], install.padded_digest(ctx.extras["bridge.img"], 32 << 20)}
-        sig = ctx.refs[0][28]
-        volume = fullimage.verify(ctx.package)[3]
-        require(sha(volume) == ctx.refs[1], "wrong old A root")
-    else:
-        boots = {returned["boot_sha256"]}
-        sig = install.padded_digest(candidate.bundle.signature, 1 << 20)
-        volume = candidate.volume
-    old = {}
-    for i in (27, 28):
-        parts = read(f"sha256sum /dev/mtd{i}ro").split()
-        require(len(parts) == 2 and parts[1] == f"/dev/mtd{i}ro".encode(), "bad old A digest")
-        old[str(i)] = parts[0].decode()
-    require(old["27"] in boots and old["28"] == sig, "unknown A boot or signature")
-    media = read("cat /dev/mtd29ro")
-    require(len(media) == ubi.ROOT_LIMIT, "short inactive root")
-    persistcheck.verify_stream(io.BytesIO(media), volume, expanded=True)
-    old["29"] = sha(media)
     install.guard(boot.encode(), ctrl)
     require(_id(read) == boot and read("cat /dev/mtd3ro") == raw, "old B changed")
-    return dict(active="b", boot_id=boot, control=ctrl, writes=[], previous=old,
+    return dict(active="b", boot_id=boot, control=ctrl, writes=[],
                 misc_sha256=sha(raw)), raw
 
 
-def inspect_b(ctx, *, returned=None):
+def inspect_b(ctx, *, returned=None, isolated_boot=None):
     _inputs(ctx)
-    return _inspect(ctx, _reader(ctx), returned)[0]
+    return _inspect(ctx, _reader(ctx), returned, isolated_boot)[0]
 
 
 def _upload(ctx, read, boot, local, name, digest, mode=600):
@@ -349,7 +333,7 @@ def _bridge(read, boot, digest, helper, action, check=False):
             "bridge rejected " + action)
 
 
-def _program(read, boot, isolated, line, previous, uploads, order):
+def _program(read, boot, isolated, line, uploads, order):
     require(order in ((29, 28, 27), (29, 27)) and tuple(uploads) == order,
             "unsafe A write plan")
     commands = ['test ! -L /tmp/rg500l-slot.lock', 'exec 9</tmp/rg500l-slot.lock',
@@ -365,7 +349,6 @@ def _program(read, boot, isolated, line, previous, uploads, order):
             f'test ! -L {path}', f'test -f {path}',
             f'test "$(sha256sum {path})" = "{uploads[i]}  {path}"',
             f'test -c {dev}', f'test ! -L {dev}',
-            f'test "$(sha256sum {dev}ro)" = "{previous[str(i)]}  {dev}ro"',
             f'test "$(cat /sys/class/mtd/mtd{i}/ecc_failures)" = 0',
             f'test "$(cat /sys/class/mtd/mtd{i}/corrected_bits)" = 0',
             'for m in /sys/class/ubi/ubi*/mtd_num; do id=$(cat "$m"); '
@@ -376,11 +359,11 @@ def _program(read, boot, isolated, line, previous, uploads, order):
             "incomplete A write receipt")
 
 
-def stage_a(ctx, *, returned=None):
+def stage_a(ctx, *, returned=None, isolated_boot=None):
     _inputs(ctx)
     read = _reader(ctx)
-    result, raw = _inspect(ctx, read, returned)
-    boot, previous = result["boot_id"], result["previous"]
+    result, raw = _inspect(ctx, read, returned, isolated_boot)
+    boot = result["boot_id"]
     first = returned is None
     phase = "rollback" if first else "bootstrap"
     order = (29, 28, 27) if first else (29, 27)
@@ -397,8 +380,7 @@ def stage_a(ctx, *, returned=None):
                          boot, media)
     size = media.stat().st_size
     require(0 < size <= ubi.ROOT_LIMIT and size % ubi.PEB == 0 and
-            re.fullmatch(SHA, digest) and len(bundle.signature) == 3680 and
-            previous["27"] != boot_pin and (previous["28"] == sig_pin) == (not first),
+            re.fullmatch(SHA, digest) and len(bundle.signature) == 3680,
             "wrong reset payload")
     uploads = {29: digest}
     if first:
@@ -419,13 +401,14 @@ def stage_a(ctx, *, returned=None):
     for i in order:
         _upload(ctx, read, boot, folder / FILES[i], FILES[i], uploads[i])
     before = sha(raw)
-    if not first:
+    if isolated_boot is not None:
+        publish("retry", f"{boot} {ctx.pin} {before} rollback\n".encode())
+    elif not first:
         publish("returned", (f'{returned["boot_id"]} {returned["trial_boot_id"]} {boot} '
                              f'{ctx.pin} {returned["boot_sha256"]} {before} timeout-300\n').encode())
     isolated = _changed(raw, "0e060000" + result["control"][8:])
     after = sha(isolated)
-    line = (f'{boot} {ctx.pin} {phase} {before} {after} {previous["27"]} '
-            f'{previous["28"]} {previous["29"]}\n').encode()
+    line = f"{boot} {ctx.pin} {phase} {before} {after}\n".encode()
     _bridge(read, boot, before, sha(helper), "isolate-a", True)
     _bridge(read, boot, before, sha(helper), "isolate-a")
     require(read("cat " + PREFIX + "isolated") == line and read("cat /dev/mtd3ro") == isolated,
@@ -433,7 +416,7 @@ def stage_a(ctx, *, returned=None):
     _save(folder, "isolated", line)
     install.guard(boot.encode(), _control(isolated))
     ctx.event(folder.name + "-writing", phase=phase, boot_id=boot, targets=list(order))
-    _program(read, boot, isolated, line, previous, uploads, order)
+    _program(read, boot, isolated, line, uploads, order)
     install.guard(boot.encode(), _control(isolated))
     targets = ",".join(map(str, order))
     publish("written", (f"{digest} {sha(line)} {boot} {ctx.pin} {phase} {targets} "

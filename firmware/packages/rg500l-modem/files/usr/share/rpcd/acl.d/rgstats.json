@@ -1,0 +1,6 @@
+{
+  "rgstats": {
+    "description": "Read RG500L cellular traffic and signal history",
+    "read": { "ubus": { "rgstats": ["status"] } }
+  }
+}

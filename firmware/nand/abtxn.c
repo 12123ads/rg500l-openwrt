@@ -40,8 +40,13 @@ static int valid(const struct ab_txn *t)
         ((t->source=='a' && t->target=='b') || (t->source=='b' && t->target=='a')) &&
         (!strcmp(p,"prepared") || !strcmp(p,"writing") || !strcmp(p,"pending") ||
          !strcmp(p,"confirmed") || !strcmp(p,"await-return") || !strcmp(p,"syncing") ||
-         !strcmp(p,"complete") || !strcmp(p,"failed")) &&
+         !strcmp(p,"complete") || !strcmp(p,"failed") ||
+         (!strcmp(p,"standby") && t->serial>=10 &&
+          (!strcmp(q,"mirror") || !strcmp(q,"repair")))) &&
         (!strcmp(q,"upgrade") || !strcmp(q,"mirror") || !strcmp(q,"repair") ||
+         (!strcmp(q,AB_RESIDENT_PURPOSE) && t->serial>=AB_RESIDENT_MIN && t->target=='a' &&
+          !strcmp(p,"pending") && !strcmp(t->control,AB_RESIDENT_TRIAL) &&
+          !strcmp(t->config_sha256,AB_RESET_SHA256)) ||
          (( !strcmp(q,"bootstrap") || !strcmp(q,"rollback-test")) &&
           t->serial==8 && t->target=='a'));
 }
@@ -147,9 +152,53 @@ int ab_txn_matches(const struct ab_txn *t, const struct ab_release *r)
            !strcmp(t->manifest_sha256,r->manifest_sha256);
 }
 
+int ab_factory_slots(const char *control,char active)
+{
+    if ((active!='a' && active!='b') || !hexstr(control,16)) return 0;
+    for (int i=0;i<2;i++) {
+        const char *s=control+8*i;
+        if (s[0]!='0' || s[1]!=(active=='a'+i?'f':'e') ||
+            s[2]!='0' || s[3]>'6' || s[4]!='0' || s[5]>'1' ||
+            s[6]!='0' || (s[7]!='0' && s[7]!='2')) return 0;
+        const char *peer=control+8*(1-i);
+        if (s[7]=='2' && (s[5]!='1' || peer[5]!='0' || peer[7]!='0')) return 0;
+    }
+    return 1;
+}
+
+/* A staged standby has not booted. Its control describes the result of
+ * the source's copy; LK may later select it after either slot has failed. */
+int ab_factory_seed(const struct ab_txn *t)
+{
+    if (!valid(t) || t->serial<10) return 0;
+    const char *src=t->control+8*(t->source=='b');
+    const char *dst=t->control+8*(t->target=='b');
+    if (!strcmp(t->purpose,"upgrade"))
+        return !strcmp(t->phase,"pending") && ab_factory_slots(t->control,t->target) &&
+            !memcmp(dst,"0f030000",8) && !memcmp(src+4,"0100",4);
+    return !strcmp(t->phase,"standby") && ab_factory_slots(t->control,t->source) &&
+        src[3]=='0' && src[5]=='1' && dst[3]=='0';
+}
+
 const char *ab_seed_mode(const struct ab_txn *t, const struct ab_release *r, char active,
                          const char *id, const char *control, int rollback)
 {
+    if (r->version==2) {
+        if (!strcmp(t->purpose,AB_RESIDENT_PURPOSE))
+            return valid(t) && ab_txn_matches(t,r) && !rollback && active=='a' &&
+                ab_uuid(id) && strcmp(t->boot_id,id) &&
+                (!strcmp(control,AB_RESIDENT_TRIAL) || !strcmp(control,AB_RESIDENT_LAST))
+                ? "reset" : NULL;
+        if (rollback || active!=t->target || !ab_txn_matches(t,r) ||
+            !ab_factory_seed(t) || !ab_uuid(id) || !strcmp(id,t->boot_id) ||
+            !ab_factory_slots(control,active)) return NULL;
+        if (!strcmp(t->phase,"pending")) {
+            unsigned i=8*(active=='b');
+            if (memcmp(control+i+4,"0000",4) || memcmp(control+8-i+4,"0100",4))
+                return NULL;
+        }
+        return "keep";
+    }
     const char *a="0f0500000e000100", *b="0e0001000f050000";
     if (!valid(t) || !ab_txn_matches(t,r) || strcmp(t->phase,"pending") ||
         t->target!=active || !ab_uuid(id) || !strcmp(t->boot_id,id) ||

@@ -34,7 +34,8 @@ def candidate(directory):
     expected = [f"{hashlib.sha256(parts[n]).hexdigest()}  {name}" for n, name in SLOTS.items()]
     require(sorted(checks) == sorted(expected), "wrong artifact digest")
     root_hash = root.verify(parts[29], parts[28])
-    native = image.validated(parts[27], image.device_tree())
+    native = image.validated(parts[27], image.nand_tree(image.device_tree()))
+    require(image.USB3_LAB not in native, "RAM-only USB3 kernel")
     image.check_kernel(native)
     require(native == (disk.KERNEL / "arch/arm64/boot/Image").read_bytes(), "unexpected kernel")
     initramfs = (disk.KERNEL / "usr/initramfs_inc_data").read_bytes()

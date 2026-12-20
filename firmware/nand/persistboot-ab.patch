@@ -1,6 +1,36 @@
 --- a/model.c
 +++ b/model.c
-@@ -47,14 +47,13 @@
+@@ -1,19 +1,4 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* One-shot PID1 for A-slot persistence.
+- *
+- * Physical builds require their own signed action and MTD permissions.
+- * The trial uses fixed root PEBs. The resident build follows UBI moves
+- * and supplies its own signed preinit before OpenWrt loads any hooks.
+- * Each proves the signed root and the already
+- * expanded rootfs_data volume without a writable attach, attaches UBI, checks
+- * both volumes, mounts rootfs_data read-only once to prove the isolated probe
+- * marker is gone, then hands the attached UBI to OpenWrt fstools through a
+- * read-only ubiblock root. The watchdog descriptor is passed to procd as
+- * WDTFD. Nothing writes configuration or a boot confirmation.
+- *
+- * The simulated build runs under QEMU virt, restores the first 256 MiB of
+- * /dev/vda into the only nandsim mtd0 and leaves the reference tail alone.
+- * It shares every policy check with the physical build. */
+ #define _GNU_SOURCE
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -23,7 +8,9 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <linux/watchdog.h>
++#ifndef RG_AB_PID1
+ #include <mbedtls/sha256.h>
++#endif
+ #include <mtd/mtd-user.h>
+ #include <mtd/ubi-user.h>
+ #include <stdarg.h>
+@@ -47,14 +34,13 @@
  enum {
      LEB = 253952,
      ROOT_START = 2,
@@ -19,7 +49,7 @@
      SLOT_SIZE = 0x10000000,
      LAYOUT_VOLUME = 0x7fffefff,
      TABLE_RECORDS = 128,
-@@ -71,13 +70,11 @@
+@@ -71,13 +57,11 @@
  #ifdef SIMULATED
  #error "resident boot requires the physical board"
  #endif
@@ -36,7 +66,24 @@
  _Static_assert(sizeof(ROOT_DIGEST) - 1 == 64, "ROOT_DIGEST must be 64 hex characters");
  _Static_assert(ROOT_LEBS + DATA_LEBS + BAD_RESERVE + 4 == TOTAL_PEBS,
                 "A-slot UBI layout");
-@@ -169,7 +166,7 @@
+@@ -96,6 +80,7 @@
+     TABLE_BAD = 2,
+ };
+ 
++#ifndef RG_AB_PID1
+ static unsigned be32(const unsigned char *p)
+ {
+     return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) |
+@@ -119,6 +104,8 @@
+     return crc ^ 0xffffffffu;
+ }
+ 
++#endif
++
+ static int token_is(const char *token, size_t length, const char *literal)
+ {
+     size_t expected = strlen(literal);
+@@ -169,7 +156,7 @@
  #endif
  
  #if !defined(SIMULATED) || defined(PERSIST_HOST_POLICY)
@@ -45,7 +92,7 @@
  POLICY int overlay_cmdline_physical(const char *cmd)
  {
      unsigned slots = 0;
-@@ -187,7 +184,7 @@
+@@ -187,7 +174,7 @@
              end++;
          length = (size_t)(end - token);
          if (token_has(token, length, "bootslot=")) {
@@ -54,16 +101,33 @@
                  return 0;
              slots++;
          } else if (token_has(token, length, "ubi.") ||
-@@ -227,7 +224,7 @@
- /* Only the authenticated cellular model root used by this resident build. */
+@@ -203,6 +190,7 @@
+ }
+ #endif
+ 
++#ifndef RG_AB_PID1
+ static int hex_value(char c)
+ {
+     if (c >= '0' && c <= '9')
+@@ -224,12 +212,15 @@
+     return hex[64] == 0;
+ }
+ 
+-/* Only the authenticated cellular model root used by this resident build. */
++#endif
++
++/* Check the mounted release identity. */
  POLICY int overlay_trial_marker(const char *text, size_t length)
  {
 -    return length == 19 && !memcmp(text, "cellular\ngeneric\n6\n", 19);
 +    return length == 19 && !memcmp(text, "cellular\ngeneric\n8\n", 19);
  }
  
++#ifndef RG_AB_PID1
  POLICY int overlay_vid_ok(const unsigned char vid[64])
-@@ -281,7 +278,7 @@
+ {
+     return !memcmp(vid, "UBI!\x01\x01", 6) &&
+@@ -281,7 +272,7 @@
      return 1;
  }
  
@@ -72,7 +136,7 @@
   * marker. A freshly installed or half-resized table is uninitialized. */
  POLICY int overlay_table_state(const unsigned char *leb)
  {
-@@ -306,27 +303,7 @@
+@@ -306,27 +297,7 @@
      return TABLE_OK;
  }
  
@@ -100,7 +164,7 @@
  static int table_padding_ok(const unsigned char *leb)
  {
      int zero = 1, erased = 1;
-@@ -353,27 +330,18 @@
+@@ -353,27 +324,18 @@
  {
      uint64_t sequence;
      unsigned lnum, data_size;
@@ -134,7 +198,89 @@
      if (!found[lnum]) {
          newest[lnum] = sequence;
          state[lnum] = current;
-@@ -700,6 +668,8 @@
+@@ -400,6 +362,7 @@
+         return TABLE_BAD;
+     return state[0];
+ }
++#endif
+ 
+ #ifndef PERSIST_HOST_POLICY
+ 
+@@ -417,8 +380,10 @@
+ }
+ 
+ static void fail(void) __attribute__((noreturn));
++#ifndef RG_AB_PID1
+ static void root_mismatch(void) __attribute__((noreturn));
+ static void uninitialized(void) __attribute__((noreturn));
++#endif
+ static void probe_pending(void) __attribute__((noreturn));
+ static void handoff(void) __attribute__((noreturn));
+ 
+@@ -445,6 +410,7 @@
+ 
+ #define CHECK(x) overlay_check(!!(x), __LINE__)
+ 
++#ifndef RG_AB_PID1
+ static void root_mismatch(void)
+ {
+     emit("RG-OVERLAY root mismatch\n");
+@@ -457,6 +423,8 @@
+     fail();
+ }
+ 
++#endif
++
+ static void probe_pending(void)
+ {
+     emit("RG-OVERLAY probe pending\n");
+@@ -518,6 +486,7 @@
+     fail();
+ }
+ 
++#ifndef RG_AB_PID1
+ /* UBI header geometry: EC at 0, VID header at 4096, data at 8192. */
+ static void read_peb(int fd, unsigned peb, unsigned offset, void *data, size_t length)
+ {
+@@ -544,37 +513,6 @@
+     return be32(header + 24);
+ }
+ 
+-static void hash_update(mbedtls_sha256_context *context, int fd,
+-                        off_t offset, size_t length)
+-{
+-    static unsigned char buffer[65536];
+-    size_t done = 0;
+-
+-    while (done < length) {
+-        size_t chunk = length - done > sizeof(buffer) ? sizeof(buffer) : length - done;
+-        ssize_t n;
+-
+-        do {
+-            n = pread(fd, buffer, chunk, offset + (off_t)done);
+-        } while (n < 0 && errno == EINTR);
+-        CHECK(n == (ssize_t)chunk);
+-        CHECK(!mbedtls_sha256_update(context, buffer, chunk));
+-        done += chunk;
+-    }
+-}
+-
+-static void hash_range(int fd, off_t offset, size_t length,
+-                       unsigned char digest[32])
+-{
+-    mbedtls_sha256_context context;
+-
+-    mbedtls_sha256_init(&context);
+-    CHECK(!mbedtls_sha256_starts(&context, 0));
+-    hash_update(&context, fd, offset, length);
+-    CHECK(!mbedtls_sha256_finish(&context, digest));
+-    mbedtls_sha256_free(&context);
+-}
+-
+ #ifdef RESIDENT
+ struct root_peb {
+     uint64_t sequence;
+@@ -700,6 +638,8 @@
                                  &conflict) == TABLE_BAD)
              return TABLE_BAD;
      }
@@ -143,7 +289,16 @@
      return overlay_layout_verdict(best, found, state, conflict);
  }
  
-@@ -750,16 +720,17 @@
+@@ -726,6 +666,8 @@
+         uninitialized();
+ }
+ 
++#endif
++
+ static void vol_expect(int volume, const char *key, const char *value)
+ {
+     char path[128];
+@@ -750,16 +692,17 @@
      expect_number("/sys/class/ubi/ubi0/total_eraseblocks", TOTAL_PEBS);
  
      vol_expect(0, "name", "rootfs");
@@ -164,7 +319,34 @@
      vol_expect(1, "type", "dynamic");
      vol_expect(1, "alignment", "1");
      vol_expect(1, "usable_eb_size", "253952");
-@@ -881,6 +852,11 @@
+@@ -767,26 +710,6 @@
+     vol_expect(1, "upd_marker", "0");
+ }
+ 
+-static void check_root_volume(void)
+-{
+-    unsigned char digest[32];
+-    char extra;
+-    ssize_t n;
+-    int fd;
+-
+-    wait_path("/dev/ubi0_0");
+-    fd = open("/dev/ubi0_0", O_RDONLY | O_CLOEXEC);
+-    CHECK(fd >= 0);
+-    hash_range(fd, 0, ROOT_BYTES, digest);
+-    do {
+-        n = pread(fd, &extra, 1, ROOT_BYTES);
+-    } while (n < 0 && errno == EINTR);
+-    CHECK(n == 0);
+-    CHECK(!close(fd));
+-    if (!digest_matches(digest))
+-        root_mismatch();
+-}
+-
+ static int attach_ubi(int mtd, unsigned per_1024)
+ {
+     struct ubi_attach_req request = {
+@@ -881,6 +804,11 @@
      }
      CHECK(overlay_trial_marker(buffer, used));
      CHECK(!close(fd));
@@ -176,7 +358,24 @@
  }
  
  static void mount_root_volume(void)
-@@ -1132,9 +1108,13 @@
+@@ -911,7 +839,7 @@
+ }
+ 
+ #ifdef RESIDENT
+-/* Both files are authenticated before this point. The bind pins the signed
++/* The bind pins the signed
+  * initramfs inode while switch_root removes the old root's directory entries. */
+ static void bind_resident_preinit(void)
+ {
+@@ -1073,7 +1001,6 @@
+     CHECK(!close(control));
+     wait_path("/dev/ubi0_1");
+     check_ubi(0);
+-    check_root_volume();
+     check_data_probe();
+     mount_root_volume();
+     check_root_files();
+@@ -1132,9 +1059,13 @@
  {
      char name[64];
  
@@ -191,7 +390,7 @@
  #ifdef RESIDENT
          CHECK(!!(mtd_number(i, "flags") & MTD_WRITEABLE) ==
                !!(RESIDENT_WRITABLE_MASK & (1ULL << i)));
-@@ -1145,7 +1125,7 @@
+@@ -1145,7 +1076,7 @@
      CHECK(access("/sys/class/mtd/mtd50", F_OK) < 0 && errno == ENOENT);
  
      mtd_attr(SLOT_MTD, "name", name, sizeof(name));
@@ -200,7 +399,7 @@
      CHECK(mtd_number(SLOT_MTD, "offset") == SLOT_OFFSET);
      CHECK(mtd_number(SLOT_MTD, "size") == SLOT_SIZE);
      CHECK(mtd_number(SLOT_MTD, "erasesize") == PEB);
-@@ -1157,25 +1137,44 @@
+@@ -1157,29 +1088,59 @@
      CHECK(!mtd_number(SLOT_MTD, "ecc_failures"));
      CHECK(!mtd_number(SLOT_MTD, "corrected_bits"));
  
@@ -245,20 +444,36 @@
 +    CHECK(!close(fd));
 +    const unsigned char *self = copies[0] + (RG_SLOT_B ? 12 : 8);
 +    const unsigned char *peer = copies[0] + (RG_SLOT_B ? 8 : 12);
-+    CHECK(self[0] == 15 && peer[0] == 14 && !self[3] && !peer[3]);
++    CHECK(self[0] == 15 && peer[0] == 14);
 +    CHECK(self[1] <= 6 && peer[1] <= 6);
++#if RG_FACTORY_CONTROL
++    CHECK(!peer[3] && peer[2] <= 1 && self[2] <= 1);
++    if (!self[2])
++        CHECK(!self[3] && peer[2]);
++    else if (peer[2])
++        CHECK(!self[3]);
++    else
++        CHECK(!self[3] || self[3] == 2);
++#else
++    CHECK(!self[3] && !peer[3]);
 +    if (self[2] == 0)
 +        CHECK(self[1] >= 5 && !peer[1] && peer[2] == 1);
 +    else
 +        CHECK(!RG_ROLLBACK && self[2] == 1 &&
 +              (peer[2] == 1 || (!peer[2] && peer[1] == 6)));
++#endif
 +    check_ecc();
 +}
 +
  int main(void)
  {
      char action[32];
-@@ -1192,7 +1191,11 @@
+-    int raw, control;
++    int control;
+ 
+     if (getpid() != 1)
+         return 1;
+@@ -1192,7 +1153,11 @@
  
      text("/proc/device-tree/chosen/rg500l,action", action, sizeof(action));
  #ifdef RESIDENT
@@ -271,21 +486,25 @@
  #else
      CHECK(!strcmp(action, "persistent"));
  #endif
-@@ -1202,12 +1205,15 @@
+@@ -1202,12 +1167,7 @@
      check_layout();
      watchdog_start();
  
 -    wait_path("/dev/mtd29ro");
 -    raw = open("/dev/mtd29ro", O_RDONLY | O_CLOEXEC);
+-    CHECK(raw >= 0);
+-    check_root_mtd(raw);
+-    check_initialized(raw);
+-    CHECK(!close(raw));
 +    check_control();
-+    const char *root = RG_SLOT_B ? "/dev/mtd42ro" : "/dev/mtd29ro";
-+    wait_path(root);
-+    raw = open(root, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-     CHECK(raw >= 0);
-     check_root_mtd(raw);
-     check_initialized(raw);
-     CHECK(!close(raw));
-+    check_ecc();
  
      keepalive();
      control = attach_ubi(SLOT_MTD, 20);
+@@ -1215,7 +1175,6 @@
+     CHECK(!close(control));
+     wait_path("/dev/ubi0_1");
+     check_ubi(SLOT_MTD);
+-    check_root_volume();
+     check_data_probe();
+     keepalive();
+ 

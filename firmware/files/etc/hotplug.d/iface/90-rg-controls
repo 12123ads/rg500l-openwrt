@@ -1,0 +1,13 @@
+# Only drive an enumerated, unclaimed PMIC network LED. Leave GPIO LEDs alone.
+[ "$INTERFACE" = wan ] || return 0
+case "$ACTION" in
+	ifup) level=1 ;;
+	ifdown) level=0 ;;
+	*) return 0 ;;
+esac
+led=/sys/class/leds/5g_evb_net_status
+[ -r "$led/trigger" ] && [ -w "$led/brightness" ] || return 0
+case "$(cat "$led/trigger")" in
+	*'[none]'*) printf '%s\n' "$level" > "$led/brightness" ;;
+esac
+return 0

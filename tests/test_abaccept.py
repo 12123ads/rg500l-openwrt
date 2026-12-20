@@ -8,6 +8,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
 
 from firmware import abaccept as field
 
@@ -67,6 +68,10 @@ class Acceptance(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             field._parse(self.ctx, "b", self.sample(**data, matched_pairs=15))
         self.assertEqual(field._parse(self.ctx, "b", self.sample(**data, matched_pairs=16))[0]["active"], "b")
+        receipt = self.sample(**data, matched_pairs=None, evidence="receipt")
+        self.assertIsNone(field._parse(self.ctx, "b", receipt)[0]["matched_pairs"])
+        with self.assertRaises(RuntimeError):
+            field._parse(self.ctx, "b", self.sample(**data, matched_pairs=None))
 
     def test_transport(self):
         row = "unit device usb:1-1.4 transport_id:22\n"
@@ -213,8 +218,8 @@ nft() { echo "$@"; }
 
     def test_ssh_rejection(self):
         (self.ctx.run / "hosts").write_text("test")
-        with patch.object(field.identity, "DEFAULT_LOGIN", "dummy"), \
-                patch.object(subprocess, "run") as run:
+        with patch.object(field.identity, "trial_secret", return_value=field.identity.DEFAULT_LOGIN), \
+                patch.object(field, "_prompt") as prompt, patch.object(subprocess, "run") as run:
             proc = run.return_value
             proc.returncode = 255
             for stderr in (b"Permission denied (publickey).", b"Host key verification failed."):
@@ -227,25 +232,35 @@ nft() { echo "$@"; }
             self.assertIn("HostKeyAlias=" + field.dr.HOST, args)
             self.assertIn("StrictHostKeyChecking=yes", args)
             self.assertEqual(args[-4:-1], ["-B", "eth0", "root@" + field.LAN])
+            wrong = prompt.call_args.args[1]
+            proc.returncode = 0
+            field._ssh(self.ctx, field.LAN, "eth0", "true")
+            accepted = prompt.call_args.args[1]
+            self.assertTrue(accepted == field.identity.DEFAULT_LOGIN and wrong != accepted)
 
     def test_luci(self):
         login, overview = Mock(status=302), Mock(status=200)
         login.read.return_value = b""
         overview.read.return_value = b"luci-static"
-        with patch.object(field, "_secret", return_value="dummy"), \
-                patch.object(field.http.client.HTTPSConnection, "request"), \
+        # An explicit login may equal the ordinary rejection probe.
+        override = "rg-ab-invalid-login"
+        with patch.object(field.identity, "trial_secret", return_value=override), \
+                patch.object(field.http.client.HTTPSConnection, "request") as request, \
                 patch.object(field.http.client.HTTPSConnection, "getresponse") as response:
             response.side_effect = [login, overview, login, login]
             login.getheaders.return_value = [("Set-Cookie", "sysauth_https=abc; Secure")]
             field._luci(field.LAN, "eth0", "test", False)
+            accepted = parse_qs(request.call_args_list[0].args[2])["luci_password"][0]
+            self.assertTrue(accepted == override)
             login.getheaders.return_value = [("Set-Cookie", "sysauth_https=; Secure")]
             with self.assertRaises(RuntimeError):
                 field._luci(field.LAN, "eth0", "test", False)
             login.getheaders.return_value = []
             login.status = 403
             login.getheader.return_value = "yes"
-            with patch.object(field.identity, "DEFAULT_LOGIN", "dummy"):
-                field._luci(field.LAN, "eth0", "test", True)
+            field._luci(field.LAN, "eth0", "test", True)
+            wrong = parse_qs(request.call_args.args[2])["luci_password"][0]
+            self.assertTrue(wrong != accepted and wrong != field.identity.DEFAULT_LOGIN)
 
     def test_prompt(self):
         saved = dict(os.environ)

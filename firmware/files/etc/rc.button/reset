@@ -1,0 +1,17 @@
+#!/bin/sh
+# Never arm procd's timeout or dispatch factoryreset, including on release.
+[ "$BUTTON" = reset ] || exit 0
+case "$ACTION" in
+	pressed) event=pressed ;;
+	released)
+		case "$SEEN" in
+			''|*[!0-9]*) exit 0 ;;
+			[0-4]) event=short ;;
+			[5-9]|[1-9][0-9]*) event=long-recovery-simulated ;;
+			*) exit 0 ;;
+		esac
+		;;
+	*) exit 0 ;;
+esac
+logger -t rg-controls "reset $event"
+exit 0

@@ -29,21 +29,21 @@
 #define DATA_AT_CMD_Q	5
 #else //For CPE/MIFI, data plane DPMAIF
 #define EXP_CTRL_Q		6
-#ifndef _DPMAIF_MED_SUPPORT_
+#if !defined(_DPMAIF_MED_SUPPORT_) && !defined(_DPMAIF_GEN98_CODA_)
 #define DATA_TX_Q		0
 #else
-#define DATA_TX_Q		2	/*0 and 1 reassigned to MED */
+#define DATA_TX_Q		2	/*0 and 1 reserved for MED */
 #endif
 #define DATA_RX_Q		0
-#ifndef _DPMAIF_MED_SUPPORT_
+#if !defined(_DPMAIF_MED_SUPPORT_) && !defined(_DPMAIF_GEN98_CODA_)
 #define DATA_TX_ACK_Q	1
 #else
-#define DATA_TX_ACK_Q	2	/*0 and 1 reassigned to MED */
+#define DATA_TX_ACK_Q	2	/*0 and 1 reserved for MED */
 #endif
-#ifndef _DPMAIF_MED_SUPPORT_
+#if !defined(_DPMAIF_MED_SUPPORT_) && !defined(_DPMAIF_GEN98_CODA_)
 #define DATA1_TX_Q		0
 #else
-#define DATA1_TX_Q		2	/*0 and 1 reassigned to MED */
+#define DATA1_TX_Q		2	/*0 and 1 reserved for MED */
 #endif
 #define DATA1_RX_Q		0
 #define DATA2_Q			2

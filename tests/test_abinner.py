@@ -6,8 +6,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from firmware import TOP, WORK, image, ubi, ubiprobe
+from firmware import TOP, WORK, image, mtdpolicy, ubi, ubiprobe
 from firmware.full import early
 from kernel import mtk, pack
 
@@ -30,6 +31,7 @@ int main(int argc, char **argv)
     struct ab_payloads files;
     struct ab_slot *s = &release.slots[slot];
     release.serial = atoi(argv[10]);
+    release.version = release.serial >= 10 ? 2 : 1;
     strcpy(release.batch, argv[11]);
     strcpy(s->preinit, argv[12]);
     s->root_lebs = atoi(argv[2]);
@@ -114,6 +116,30 @@ class Inner(unittest.TestCase):
         self.verify(0, slot=1, volume=volume, boot=image.sign(self.kernel, tree))
         self.verify(1, slot=1)
         self.verify(1, volume=volume)
+
+    def test_versioned_partition_permissions(self):
+        for slot, serial in enumerate((10, 12)):
+            active, peer = "ab"[slot], "ba"[slot]
+            binding = dict(BINDING, serial=serial)
+            tree = early.release_tree(self.key, self.volume, active, **binding)
+            self.verify(0, slot=slot, binding=binding, boot=image.sign(self.kernel, tree))
+
+            # Preserve the peer suffix and permissions but alter its physical label.
+            altered = tree.replace(f"mcf1_{peer}\0".encode(), f"mcf9_{peer}\0".encode(), 1)
+            self.verify(1, slot=slot, binding=binding, boot=image.sign(self.kernel, altered))
+
+            for version, label, writable in ((serial, "loader_ext_" + peer, False),
+                                             (serial, "boot_" + active, True),
+                                             (serial, "preloader_backup", True),
+                                             (9, "mcf1_" + peer, True)):
+                with self.subTest(slot=active, serial=version, label=label):
+                    policy = mtdpolicy.release_policy(active, serial=version)
+                    next(row for row in policy if row[0] == label)[3] = writable
+                    expected = dict(BINDING, serial=version)
+                    # Re-sign exactly one changed permission with canonical node/property order.
+                    with patch.object(mtdpolicy, "boot_policy", return_value=policy):
+                        wrong = early.release_tree(self.key, self.volume, active, **expected)
+                    self.verify(1, slot=slot, binding=expected, boot=image.sign(self.kernel, wrong))
 
     def test_manifest_binding(self):
         for field, value in (("serial", 9), ("batch", "ef"*16), ("preinit", "ac"*32)):

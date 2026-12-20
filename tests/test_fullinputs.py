@@ -1,13 +1,7 @@
-"""Offline checks for the single-slot root and boot validators.
-
-``make_root`` populates a fixture tree for ``fullimage.simulation_layout()``
-with a simulation release key (the file name is its usign fingerprint) and
-returns the page-aligned SquashFS.  It is reused by the package round-trip
-test; nothing here touches a device or the MTK private key chain beyond the
-simulated signature boundary.
-"""
+"""Offline checks for root, kernel and configuration binding in the resident input."""
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -19,12 +13,12 @@ from unittest.mock import patch
 
 from cryptography.exceptions import InvalidSignature
 
-from firmware import TOP, WORK, fullimage as full, root, ubi, upgrade
-from firmware.full import inputs
+from firmware import WORK, fullimage as full, root, ubi, upgrade
+from firmware.full import inputs, runtime
 from kernel import mtk, pack
 
 VERSION = upgrade.VERSION
-MACS = (b"02:00:00:00:00:01\n", b"02:00:00:00:00:02\n")
+CREDENTIAL = b"$6$test$" + b"A" * 86
 PLATFORM = b"""#!/bin/sh
 REQUIRE_IMAGE_METADATA=1
 REQUIRE_IMAGE_SIGNATURE=1
@@ -54,7 +48,7 @@ def _write(folder, name, data, mode=0o644):
     path.chmod(mode)
 
 
-def _populate(folder, keyname, key, *, version=None, modem=False, trial=False):
+def _populate(folder, keyname, key):
     folder.mkdir(parents=True, exist_ok=True)
     release = (f"DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='SNAPSHOT'\n"
                f"DISTRIB_REVISION='{VERSION}'\nDISTRIB_TARGET='mediatek/mt6890'\n"
@@ -62,10 +56,8 @@ def _populate(folder, keyname, key, *, version=None, modem=False, trial=False):
     _write(folder, "etc/openwrt_release", release)
     _write(folder, "etc/openwrt_version", VERSION.encode() + b"\n")
     _write(folder, f"etc/rg500l/release-keys/{keyname}", key)
-    if version is not None:
-        _write(folder, "etc/rg500l-test-version", version.encode() + b"\n")
-    _write(folder, "etc/rg500l/usb0", MACS[0])
-    _write(folder, "etc/rg500l/host", MACS[1])
+    _write(folder, "etc/rg500l/model", b"cellular\ngeneric\n6\n")
+    _write(folder, "etc/shadow", b"root:" + CREDENTIAL + b":0:0:99999:7:::\n")
 
     _write(folder, "lib/upgrade/platform.sh", PLATFORM)
     _write(folder, "lib/rg500l/config.sh", CONFIG)
@@ -75,7 +67,7 @@ def _populate(folder, keyname, key, *, version=None, modem=False, trial=False):
     if os.path.lexists(link):
         link.unlink()
     link.symlink_to("../init.d/rg-full-restore")
-    _write(folder, "sbin/rgfull", b"\x7fELF" + bytes(4092), 0o755)
+    _write(folder, "sbin/rgfull", b"\x7fELFRG500L-v2:cellular:6\0", 0o755)
 
     _write(folder, "usr/sbin/dropbear", b"\x7fELF" + bytes(2047), 0o755)
     _write(folder, "usr/sbin/uhttpd", b"\x7fELF" + bytes(2047), 0o755)
@@ -83,16 +75,18 @@ def _populate(folder, keyname, key, *, version=None, modem=False, trial=False):
            b"// LuCI fixture\n" + b"x" * 2048)
     _write(folder, "usr/share/rpcd/acl.d/luci-mod-system.json", b'{"luci-mod-system":{}}\n')
 
-    if trial:
-        _write(folder, "etc/rg500l-trial", b"RAM\n")
-        _write(folder, "lib/preinit/01_rg500l_trial", b"exit 0\n")
-    if modem:
-        _write(folder, "lib/netifd/proto/rg500l.sh", b"#!/bin/sh\nexit 0\n", 0o755)
-        _write(folder, "usr/libexec/rpcd/rg500l", b"#!/bin/sh\nexit 0\n", 0o755)
-        _write(folder, "etc/init.d/rg-modem", b"#!/bin/sh /etc/rc.common\nSTART=90\n",
-               0o755)
-        _write(folder, "opt/rg500l/vendor/usr/bin/ql_datacall",
-               b"\x7fELF" + bytes(4092), 0o755)
+    _write(folder, "lib/netifd/proto/rg500l.sh", b"#!/bin/sh\nexit 0\n", 0o755)
+    _write(folder, "usr/libexec/rpcd/rg500l", b"#!/bin/sh\nexit 0\n", 0o755)
+    _write(folder, "etc/init.d/rg-modem", b"#!/bin/sh /etc/rc.common\nSTART=90\n", 0o755)
+    vendor = folder / inputs.VENDOR
+    for directory in runtime.MOUNTS | {"usr/lib"}:
+        (vendor / directory).mkdir(parents=True, exist_ok=True)
+    for name, target in runtime.ALIASES.items():
+        (vendor / name).symlink_to(target)
+    data = b"\x7fELF" + bytes(4092)
+    _write(vendor, "usr/bin/ql_datacall", data, 0o755)
+    meta = {"usr/bin/ql_datacall": dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())}
+    return json.dumps(meta, sort_keys=True, separators=(",", ":")).encode()
 
 
 def _squash(folder):
@@ -108,33 +102,9 @@ def _squash(folder):
         output.unlink(missing_ok=True)
 
 
-def make_root(folder, pub, *, version="old"):
-    """Create the simulation fixture in ``folder``; return aligned SquashFS."""
-    folder, pub = Path(folder), Path(pub)
-    key = pub.read_bytes()
-    inputs._public_key(pub.name, key)
-    folder.mkdir(parents=True, exist_ok=True)
-    _populate(folder, pub.name, key, version=version)
-    return _squash(folder)
-
-
-def production_layout():
-    parts = (("boot_a", 0, 32 << 20, True), ("rootfs_sig_a", 32 << 20, 1 << 20, True),
-             ("rootfs_a", 33 << 20, 256 << 20, True))
-    return full.Layout("rg500l", "mediatek/mt6890", parts, 0, 1, 2,
-                       ubi.PAGE, ubi.PEB, root.BAD_PEBS)
-
-
 @unittest.skipUnless(upgrade.USIGN.is_file() and (upgrade.HOST / "mksquashfs4").is_file(),
                      "requires OpenWrt host tools")
 class Root(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not upgrade.USIGN.is_file():
-            raise unittest.SkipTest("requires OpenWrt host usign")
-        if not (upgrade.HOST / "mksquashfs4").is_file():
-            raise unittest.SkipTest("requires OpenWrt host mksquashfs4")
-
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(dir=WORK,
                                                                      prefix="fullinputs-")))
@@ -146,46 +116,54 @@ class Root(unittest.TestCase):
         self.pub = self.tmp / self.name
         generated.rename(self.pub)
         self.key = self.pub.read_bytes()
-        self.case = 0
+        self.folder = self.tmp / "root"
+        manifest = _populate(self.folder, self.name, self.key)
+        shadow = (self.folder / "etc/shadow").read_bytes()
+        self.enterContext(patch.object(inputs, "RELEASE_SHADOW", hashlib.sha256(shadow).hexdigest()))
+        (self.tmp / "vendor.json").write_bytes(manifest)
+        self.enterContext(patch.object(runtime, "MANIFEST_SHA256", hashlib.sha256(manifest).hexdigest()))
 
-    def fixture(self, *, version="old", modem=False, trial=False):
-        self.case += 1
-        folder = self.tmp / f"root{self.case}"
-        _populate(folder, self.name, self.key, version=version, modem=modem, trial=trial)
-        return folder, _squash(folder)
+    def inspect(self, data, *, name=None):
+        return inputs.inspect_root(data, full.load_layout(), name or self.name, self.key, self.tmp)
 
-    def rebuilt(self, mutate, **kwargs):
-        folder, _ = self.fixture(**kwargs)
-        mutate(folder)
-        return _squash(folder)
+    def rebuilt(self, mutate):
+        folder = self.tmp / "mutated"
+        shutil.copytree(self.folder, folder, symlinks=True)
+        try:
+            mutate(folder)
+            return _squash(folder)
+        finally:
+            shutil.rmtree(folder)
 
-    def rejected(self, data, layout=None):
+    def rejected(self, data):
         with self.assertRaises(ValueError):
-            inputs.inspect_root(data, layout or full.simulation_layout(), self.name, self.key)
+            self.inspect(data)
 
-    def test_simulation_root(self):
-        folder, data = self.fixture()
-        made = make_root(self.tmp / "make", self.pub)
-        self.assertEqual(inputs.inspect_root(made, full.simulation_layout(), self.name,
-                                             self.key),
-                         inputs.inspect_root(data, full.simulation_layout(), self.name, self.key))
-        revision, unit = inputs.inspect_root(data, full.simulation_layout(), self.name, self.key)
-        self.assertEqual(revision, VERSION)
-        self.assertEqual(unit, hashlib.sha256(MACS[0] + MACS[1]).hexdigest())
-        self.assertEqual(len(data) % ubi.PAGE, 0)
-        self.assertEqual(data[:4], b"hsqs")
-        for version in ("new",):
-            folder, data = self.fixture(version=version)
-            self.assertEqual(inputs.inspect_root(data, full.simulation_layout(), self.name,
-                                                 self.key)[1], unit)
+    def test_signed_root_policy(self):
+        data = _squash(self.folder)
+        self.assertEqual(self.inspect(data), VERSION)
+        for credential in (b"", b"$6$test$" + b"B" * 86):
+            def replace_account(folder):
+                shadow = folder / "etc/shadow"
+                shadow.write_bytes(shadow.read_bytes().replace(CREDENTIAL, credential))
+            with self.assertRaisesRegex(ValueError, "credentials"):
+                self.inspect(self.rebuilt(replace_account))
+        for marker in (b"cellular\ngeneric\n7\n", b"management\ngeneric\n6\n",
+                       b"cellular\nmigrate\n6\n"):
+            self.rejected(self.rebuilt(lambda f: _write(f, inputs.MODEL, marker)))
+        for name in ("etc/rg500l/eth0", "etc/rg500l/host", "etc/dropbear/authorized_keys",
+                     "etc/dropbear/dropbear_ed25519_host_key", "root/.ssh/authorized_keys",
+                     "etc/rg500l/macs", "etc/rg500l/seed", "etc/uhttpd.key",
+                     "etc/rg500l-test-version", "etc/rg500l/simulated", *inputs.TRIAL):
+            with self.subTest(name=name):
+                self.rejected(self.rebuilt(lambda f: _write(f, name, b"unexpected\n")))
 
-    def test_profile_and_trial(self):
-        self.rejected(self.rebuilt(lambda f: _write(f, "etc/rg500l-test-version", b"other\n")))
-        self.rejected(self.rebuilt(lambda f: (f / "etc/rg500l-test-version").unlink()))
-        self.rejected(self.rebuilt(lambda f: _write(f, "etc/rg500l-trial", b"RAM\n")))
-        folder, _ = self.fixture()
-        _write(folder, "lib/preinit/01_rg500l_trial", b"exit 0\n")
-        self.rejected(_squash(folder))
+    def test_cellular_runtime(self):
+        name = inputs.VENDOR + "/usr/bin/ql_datacall"
+        self.rejected(self.rebuilt(lambda f: (f / name).unlink()))
+        damaged = self.rebuilt(lambda f: _write(f, name, b"\x7fELF" + b"x" * 4092, 0o755))
+        with self.assertRaisesRegex(ValueError, "runtime digest"):
+            self.inspect(damaged)
 
     def test_release_key_exact(self):
         other = self.rebuilt(
@@ -199,7 +177,7 @@ class Root(unittest.TestCase):
                 (f / "etc/rg500l/release-keys" / ("0" * 16))))
         self.rejected(renamed)
         with self.assertRaises(ValueError):
-            inputs.inspect_root(self.fixture()[1], full.simulation_layout(), "0" * 16, self.key)
+            self.inspect(_squash(self.folder), name="0" * 16)
 
     def test_required_hooks(self):
         for name in ("lib/upgrade/platform.sh", "lib/rg500l/config.sh",
@@ -211,34 +189,16 @@ class Root(unittest.TestCase):
         self.rejected(self.rebuilt(lambda f: (f / "etc/init.d/rg-full-restore").chmod(0o644)))
         self.rejected(self.rebuilt(lambda f: (f / "etc/rc.d/S10rg-full-restore").unlink()))
         self.rejected(self.rebuilt(lambda f: _write(f, "sbin/rgfull", b"#!/bin/sh\n")))
-        folder, _ = self.fixture()
-        (folder / "lib/upgrade/platform.sh").unlink()
-        (folder / "lib/upgrade/platform.sh").symlink_to("../../../sbin/rgfull")
-        self.rejected(_squash(folder))
+        hook = self.folder / "lib/upgrade/platform.sh"
+        hook.unlink()
+        hook.symlink_to("../../../sbin/rgfull")
+        self.rejected(_squash(self.folder))
 
-    def test_release_and_unit(self):
-        self.rejected(self.rebuilt(
-            lambda f: _write(f, "etc/openwrt_release",
+    def test_release_and_management(self):
+        self.rejected(self.rebuilt(lambda f: _write(f, "etc/openwrt_release",
                              (f / "etc/openwrt_release").read_bytes().replace(
                                  VERSION.encode(), b"r1-deadbeef00"))))
-        self.rejected(self.rebuilt(lambda f: _write(f, "etc/rg500l/host", MACS[0])))
-        self.rejected(self.rebuilt(lambda f: _write(f, "etc/rg500l/usb0", b"02:00:00:00:00\n")))
-
-    def test_management_and_production(self):
         self.rejected(self.rebuilt(lambda f: (f / "usr/sbin/dropbear").unlink()))
-        sim = self.fixture()[1]
-        with self.assertRaises(ValueError):
-            inputs.inspect_root(sim, production_layout(), self.name, self.key)
-
-        folder, data = self.fixture(version=None, modem=True)
-        self.assertEqual(inputs.inspect_root(data, production_layout(), self.name, self.key)[0],
-                         VERSION)
-        self.rejected(self.rebuilt(
-            lambda f: (f / "opt/rg500l/vendor/usr/bin/ql_datacall").unlink(),
-            version=None, modem=True), production_layout())
-        self.rejected(self.rebuilt(
-            lambda f: _write(f, "etc/rg500l-test-version", b"old\n"),
-            version=None, modem=True), production_layout())
 
 
 class Boot(unittest.TestCase):
@@ -314,24 +274,17 @@ class Boot(unittest.TestCase):
 
     def test_signed_boot(self):
         boot, sig, volume, tree, initramfs, native = self.bundle()
-        self.assertEqual(inputs.check_boot(boot, sig, volume, production_layout(), tree,
-                                           initramfs), native)
-
-    def test_production_only(self):
-        boot, sig, volume, tree, initramfs, _ = self.bundle()
-        with self.assertRaisesRegex(ValueError, "production"):
-            inputs.check_boot(boot, sig, volume, full.simulation_layout(), tree, initramfs)
+        layout = full.load_layout()
+        self.assertEqual(inputs.check_boot(boot, sig, volume, layout, tree, initramfs, native), native)
+        with self.assertRaisesRegex(ValueError, "release tree"):
+            inputs.release_kernel(boot, sig, volume, layout)
 
     def test_chosen_identity(self):
         boot, sig, volume, tree, initramfs, native = self.bundle()
-        wrong = self.dtb("0" * 64)
-        with self.assertRaisesRegex(ValueError, "chosen"):
-            inputs.check_boot(self.boot(native, wrong), sig, volume, production_layout(),
-                              wrong, initramfs)
-        missing = self.dtb()
-        with self.assertRaisesRegex(ValueError, "chosen"):
-            inputs.check_boot(self.boot(native, missing), sig, volume, production_layout(),
-                              missing, initramfs)
+        for wrong in (self.dtb("0" * 64), self.dtb()):
+            with self.assertRaisesRegex(ValueError, "chosen"):
+                inputs.check_boot(self.boot(native, wrong), sig, volume, full.load_layout(),
+                                  wrong, initramfs, native)
 
     def test_initramfs_binding(self):
         volume = self.root_volume()
@@ -341,30 +294,30 @@ class Boot(unittest.TestCase):
         boot = self.boot(native, tree)
         sig = self.sign(ubi.payload(volume), b"")
         with self.assertRaisesRegex(ValueError, "bind"):
-            inputs.check_boot(boot, sig, volume, production_layout(), tree, other)
+            inputs.check_boot(boot, sig, volume, full.load_layout(), tree, other, native)
         bound = self.initramfs(volume)
         empty = self.image(b"x")
+        dtb = self.dtb(hashlib.sha256(empty).hexdigest())
         with self.assertRaisesRegex(ValueError, "contain"):
-            inputs.check_boot(self.boot(empty, self.dtb(hashlib.sha256(empty).hexdigest())),
-                              sig, volume, production_layout(),
-                              self.dtb(hashlib.sha256(empty).hexdigest()), bound)
+            inputs.check_boot(self.boot(empty, dtb), sig, volume, full.load_layout(), dtb, bound, empty)
 
     def test_tampering(self):
-        boot, sig, volume, tree, initramfs, _ = self.bundle()
+        boot, sig, volume, tree, initramfs, native = self.bundle()
         damaged = bytearray(boot)
         damaged[pack.PAGE + 8] ^= 1
+        layout = full.load_layout()
         with self.assertRaises((ValueError, InvalidSignature)):
-            inputs.check_boot(bytes(damaged), sig, volume, production_layout(), tree, initramfs)
+            inputs.check_boot(bytes(damaged), sig, volume, layout, tree, initramfs, native)
         with self.assertRaisesRegex(ValueError, "signature"):
-            inputs.check_boot(boot, sig[:-1], volume, production_layout(), tree, initramfs)
+            inputs.check_boot(boot, sig[:-1], volume, layout, tree, initramfs, native)
         changed = bytearray(volume)
         changed[50] ^= 1
         with self.assertRaises((ValueError, InvalidSignature)):
-            inputs.check_boot(boot, sig, bytes(changed), production_layout(), tree, initramfs)
+            inputs.check_boot(boot, sig, bytes(changed), layout, tree, initramfs, native)
         dirty = bytearray(volume)
         dirty[-1] = 0
         with self.assertRaises(ValueError):
-            inputs.check_boot(boot, sig, bytes(dirty), production_layout(), tree, initramfs)
+            inputs.check_boot(boot, sig, bytes(dirty), layout, tree, initramfs, native)
 
 
 if __name__ == "__main__":

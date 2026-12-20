@@ -1,10 +1,15 @@
 # RG500L-EU 可选长稳观测
 
-仅在需要排查长期运行问题时使用。[功能验收](../ROADMAP.md#开发顺序)无需运行此工具。
+**本工具未证明当前版本长稳可用。** EL2 排查已停止，本文保留工具使用说明，不授权继续测速、循环观测或重启。[失败与停止记录](EL2_FAILURE.md)
 
 在控制机上运行 `firmware.soak`，每轮只执行一次固定的只读 SSH 探针。探针读取板型、procfs、sysfs 和 netifd 的 WAN 状态。不会修改 UCI、配置网络、重拨、安装软件、写分区、确认启动或重启。SSH 登录本身可能被设备的日志服务记录。
 
-## 实机使用条件
+## USB 密码登录观测
+
+历史 A 的 USB 密码登录方式如下，不代表当前槽位或序号 15 的登录验收。项目根目录下的 `python3 -B -m firmware.soak --model --host 192.168.77.1 --bind "$USB" --known-hosts "$KNOWN_HOSTS" --output "$NEW_LOG"` 使用已核实指纹的连接。OpenSSH 在终端询问一次密码，采样期间复用私有连接。[历史 A 实测](MODEL.md#双槽常驻-a-实测)已通过 LAN 和 USB ECM 客户端 IPv4 软件转发。该结果不涵盖新开发构建。
+另用 `python3 -B -m firmware.throughput "$INTERFACE" "$HTTPS_FILE" "$BYTES"` 做一次有界下载，选择接入实际 LAN 或 USB 的电脑网卡。须有 ip、dig 和支持接口绑定的 curl。提供获准访问的普通 HTTPS 文件 URL 和准确字节数，最大 64 MiB，消耗蜂窝流量。检查模组 DNS、默认网关、绑定接口、源地址、证书、状态码、传输量和网卡计数。输出为包含连接时间的单次应用层速率，不代表链路上限、上行、硬件 NAT 命中或长稳结果。
+
+## 旧双槽 SSH 密钥观测条件
 
 先按 [ROADMAP](../ROADMAP.md) 验证恢复能力和常驻候选。不要为观测停掉试用计时器。建议从独立管理口采集，避免 LAN 热插拔中断 SSH。控制机需能访问管理 IPv4 地址，管理员公钥已安装，认证身份已在本地 ssh-agent 中。提前通过可信渠道独立核验设备主机密钥，准备与目标 IP 对应的专用 OpenSSH known_hosts 文件。工具不会学习新主机密钥或从磁盘选取私钥，不使用用户的 SSH 配置和全局主机密钥库。
 

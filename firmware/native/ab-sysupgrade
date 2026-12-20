@@ -1,0 +1,15 @@
+#!/rom/bin/sh
+usage() {
+	echo 'Usage: sysupgrade [-T] <signed AB256 archive file or HTTP(S) URL>' >&2
+	exit 1
+}
+case "$#:$1" in
+	1:*) op=apply ;;
+	2:-T) op=check; shift ;;
+	*) usage ;;
+esac
+case "$1" in
+	http://*|https://*) ;;
+	''|-*|*://*) usage ;;
+esac
+exec /rom/usr/sbin/rg-ab "$op-archive" "$1"

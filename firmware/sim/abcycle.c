@@ -128,10 +128,14 @@ static void provision(void)
         CHECK(!close(in));
         end=pos+p->bytes;
     }
+#ifndef FACTORY_OTA
     CHECK(program(-1,0,-1,parts[0]));
     old_overlay();
+#endif
     for (int i=0;i<2;i++) CHECK(program(-1,i,-1,parts[i]));
+#ifndef FACTORY_OTA
     prepare_old_b();
+#endif
     control(NULL,transitions[0]);
 }
 #endif
@@ -238,10 +242,11 @@ int main(void)
     attach_root(1);
     CHECK(strcmp(FAULT,"table"));
     CHECK(!mount("/dev/ubiblock0_0","/base","squashfs",MS_RDONLY|MS_NODEV,NULL));
-    CHECK(!mount("ubi0:rootfs_data","/rw","ubifs",MS_NODEV|MS_NOSUID,NULL));
+    /* Match fstools' noatime mounts for the persistent upper and overlay. */
+    CHECK(!mount("ubi0:rootfs_data","/rw","ubifs",MS_NODEV|MS_NOSUID|MS_NOATIME,NULL));
     char fs_state[2];
     CHECK(readlink("/rw/.fs_state",fs_state,sizeof(fs_state))==1 && fs_state[0]=='2');
-#if INITIAL
+#if INITIAL && !defined(FACTORY_OTA)
     struct stat st;
     CHECK(lstat(OLD_SYSTEM,&st)<0 && errno==ENOENT);
     CHECK(lstat(OLD_KEYS,&st)<0 && errno==ENOENT);
@@ -253,15 +258,21 @@ int main(void)
         CHECK(fd>=0 && write(fd,"#",1)==1 && !fsync(fd) && !close(fd));
         puts("ABCYCLE CUT config");
     }
-    CHECK(!mount("overlay","/new","overlay",0,"lowerdir=/base,upperdir=/rw/upper,workdir=/rw/work"));
+    CHECK(!mount("overlay","/new","overlay",MS_NOATIME,"lowerdir=/base,upperdir=/rw/upper,workdir=/rw/work"));
     bind_ro("/base","/new/rom");
     CHECK(!mount("/rw","/new/overlay",NULL,MS_MOVE,NULL));
     bind_ro("/mnt","/new/mnt");
     bind_ro("/mnt/manager","/new/rom/usr/sbin/rg-ab");
     bind_ro("/hook","/new/lib/preinit/02_default_set_state");
-    /* S99 owns the sole invocation. Replace the physical UDC wait, never
-     * launch a second reconcile from rc.local. */
+#ifdef FACTORY_OTA
+    /* S95 starts the observer. The signed S99 service and sysupgrade script
+     * run unmodified. Only the absent hardware AT client is a fixture. */
+    bind_ro("/probe","/new/etc/rc.local");
+    bind_ro("/mnt/modem-cli","/new/rom/opt/rg500l/vendor/usr/bin/mipc_wan_cli");
+    CHECK(!mkdir("/new/modemroot",0755) || errno==EEXIST);
+#else
     bind_ro("/probe","/new/rom/lib/rg500l/download-check");
+#endif
     expect("/new/rom/etc/rg500l/model","cellular\ngeneric\n8\n");
     int sock=socket(AF_INET,SOCK_DGRAM,0);
     struct ifreq req={.ifr_name="eth0"};

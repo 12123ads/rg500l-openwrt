@@ -6,17 +6,17 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import WORK, abrelease, dual, image, mtdpolicy, root, ubi, ubiprobe
+from firmware import abrelease, dual, image, mtdpolicy, root, ubi, ubiprobe
 from firmware.full import inputs
 
 
 class Early(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=WORK)
+        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
 
-    def squash(self, slot):
+    def squash(self, slot, serial=8):
         stage = self.tmp / slot
         target = next((image.TREE / "build_dir").glob("target-aarch64*/root-mediatek"))
         for name in ("lib/libc.so", "lib/libgcc_s.so.1", "bin/busybox"):
@@ -28,7 +28,7 @@ class Early(unittest.TestCase):
         (stage / dual.HOOK).write_bytes(b"true\n")
         (stage / inputs.MODEL).parent.mkdir(parents=True)
         (stage / inputs.MODEL).write_bytes(abrelease.MODEL)
-        (stage / "etc/rg500l/release").write_bytes(abrelease.marker(8, "a" * 32, slot))
+        (stage / "etc/rg500l/release").write_bytes(abrelease.marker(serial, "a" * 32, slot))
         out = stage.with_suffix(".sqfs")
         subprocess.run([inputs._tool("mksquashfs4"), stage, out, "-comp", "xz", "-processors",
                         "1", "-all-root", "-noappend"], stdout=subprocess.DEVNULL, check=True)
@@ -63,9 +63,18 @@ class Early(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         dual.release_initramfs(other, squash, volume, "b")
 
+    def test_resident_recovery_timer(self):
+        squash = self.squash("a", 13)
+        volume = squash.ljust(28 * ubi.LEB, b"\xff")
+        folder = self.tmp / "resident"
+        folder.mkdir()
+        dual.release_initramfs(folder, squash, volume, "a")
+        self.locked_start(folder, "a", False)
+
     def physical_gate(self, folder, slot, count, mask):
         code = f"""
 #define PERSIST_HOST_POLICY
+#define RG_AB_PID1
 #define RESIDENT
 #define RESIDENT_WRITABLE_MASK {mask}ULL
 #define ROOT_BYTES {count * ubi.LEB}
@@ -91,6 +100,7 @@ int main(void) {{
         hook = hook.replace("-c misc", "-f misc").replace("/proc/cmdline", "cmdline")
         hook = hook.replace("/sys/class/mtd/mtd3/", "").replace("/tmp/", "./")
         hook = hook.replace("/proc/sys/kernel/random/boot_id", "boot_id")
+        hook = hook.replace("/etc/rg500l/release", f"../{slot}/etc/rg500l/release")
         hooks = subprocess.check_output(["sh", "-c", 'boot_hook_add() { echo "$@"; }\n' + hook],
                                         text=True)
         self.assertNotIn("preinit_mount_root rg_ab_hold", hooks.splitlines())

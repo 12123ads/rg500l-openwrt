@@ -9,7 +9,6 @@
 #include <time.h>
 #include <unistd.h>
 
-int ab_check_failed_peer(const struct ab_live *,const struct ab_package *);
 
 static const char *const trial[]={"0f0500000e000100","0e0001000f050000"};
 static const char *const good[]={"0f0001000e000100","0e0001000f000100"};
@@ -36,7 +35,7 @@ static int control_matches(const struct ab_live *l,const char *expected)
 static int healthy(const struct ab_live *l,const struct ab_release *r,char config[65])
 {
     char batch[33],digest[65];
-    return ab_check_active(l,r) || ab_services(l) || ab_applied(batch,digest) ||
+    return (r->version!=2 && ab_services(l)) || ab_applied(batch,digest) ||
         strcmp(batch,r->batch) || ab_capture(config) ? -1 : 0;
 }
 
@@ -92,28 +91,29 @@ static int prepare(struct ab_txn *t,const struct ab_live *l)
     return save(t,"prepared",l->control);
 }
 
-/* Only a complete source with a verified peer can retire an unused cache.
- * Remove only the eight verified files, never walk an arbitrary tree. */
-static int retire(const char *path)
+/* Remove only members of the previously verified package. */
+static int retire(const char *path,const struct ab_release *r)
 {
-    static const char *const files[]={"boot-verified.img","root_ro.sig","rootfs.ubi"};
+    static const char *const dirs[]={"a","b","payload"};
     int flags=O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_RDONLY;
     int dir=open(path,flags);
     if (dir<0) return -1;
     int error=0;
-    for (char s='a';s<='b' && !error;s++) {
-        char name[]={s,0};
-        int slot=openat(dir,name,flags);
-        if (slot<0) {
-            error=1;
-            break;
+    for (unsigned i=0;i<3 && !error;i++) {
+        enum ab_kind kind=i==2?AB_PAYLOAD:AB_SYSTEM;
+        int sub=-1;
+        for (unsigned j=0;j<16 && !error;j++) {
+            const struct ab_region *reg=&r->slots[i==1].regions[j];
+            if (reg->kind!=kind) continue;
+            if (sub<0) sub=openat(dir,dirs[i],flags);
+            error=sub<0 || unlinkat(sub,reg->name,0);
         }
-        for (unsigned i=0;i<sizeof(files)/sizeof(*files) && !error;i++)
-            error=unlinkat(slot,files[i],0);
-        if (close(slot) || error || unlinkat(dir,name,AT_REMOVEDIR)) error=1;
+        if (sub>=0 && (close(sub) || error || unlinkat(dir,dirs[i],AT_REMOVEDIR)))
+            error=1;
     }
     if (!error)
-        error=unlinkat(dir,"manifest.json",0) || unlinkat(dir,"manifest.sig",0);
+        error=unlinkat(dir,"manifest.json",0) || unlinkat(dir,"manifest.sig",0) ||
+            (r->version==2 && unlinkat(dir,"vendor_info",0));
     return close(dir) || error || rmdir(path) ? -1 : 0;
 }
 
@@ -136,11 +136,25 @@ static int freeze_new(const struct ab_package *p)
             rmdir(dir);
             return -1;
         }
-        if (retire(path) || rmdir(dir))
+        if (retire(path,&old.r) || rmdir(dir))
             return -1;
     } else if (errno!=ENOENT)
         return -1;
     return ab_incoming(p);
+}
+
+static int publish(void)
+{
+    const char *tmp="/tmp/rg500l-resident-state.new";
+    int fd=open(tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if (fd<0)
+        return -1;
+    int error=write(fd,"confirmed\n",10)!=10 || fsync(fd);
+    if (close(fd) || error || rename(tmp,"/tmp/rg500l-resident-state")) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 /* The source keeps the outgoing record. The target always receives pending,
@@ -152,17 +166,11 @@ static int transfer(const struct ab_live *l,const struct ab_release *old,
     struct ab_live io=*l;
     char path[256]={0},hash[65]={0};
     int written=!strcmp(t.phase,"syncing");
-    if (diff & ~0x7000U || (written && diff))
+    if (diff!=ab_full_mask(&p->r))
         return -1;
-    int root=0;
-    if (resume) {
-        root=ab_resume_root(l,p,&t);
-        if ((root!=0 && root!=1) || (written && !root) || (root && (diff & (1U<<14))))
-            return -1;
-    }
-    int stage=!written && !root;
-    unsigned original=diff;
-    if (stage) {
+    /* Only syncing proves that all three writes and syncs finished.
+     * An interrupted writing transaction starts again at the root. */
+    if (!written) {
         struct ab_txn seed=t;
         strcpy(seed.phase,"pending");
         strcpy(seed.control,trial[1-a]);
@@ -171,30 +179,22 @@ static int transfer(const struct ab_live *l,const struct ab_release *old,
             return -1;
         if (ab_stage(p,old,&seed,path,hash))
             return -1;
-        /* Logical root equality alone cannot prove the new UBIFS seed. */
-        diff|=1U<<14;
-    }
-    int rc=-1;
-    unsigned check;
-    if (ab_prepare_io(l,&p->r,&check) || (check & ~0x7000U) ||
-        check!=original || stable(l,t.config_sha256))
-        goto out;
-    if (stage) {
-        if (resume && ab_resume_root(l,p,&t)!=0)
-            goto out;
         strcpy(t.boot_id,l->id);
     }
+    int rc=-1;
+    if (stable(l,t.config_sha256))
+        goto out;
     if (!resume && prepare(&t,l))
         goto out;
     if (!written) {
-        if (stage && save(&t,"writing",isolated[a]))
+        if (save(&t,"writing",isolated[a]))
             goto out;
         if (strcmp(l->control,isolated[a]) && ab_control(l,isolated[a])) {
             failed(&t,"isolate");
             goto out;
         }
         strcpy(io.control,isolated[a]);
-        int error=ab_program(&io,p,path,hash,diff);
+        int error=ab_program(&io,p,path,hash,diff,NULL);
         int cleanup=*path && unlink(path);
         path[0]=0;
         if (error || cleanup)
@@ -215,6 +215,70 @@ out:
     return rc;
 }
 
+static int factory_allowed(const struct ab_live *l,const struct ab_release *r,int upgrade,int mirror)
+{
+    if (r->version!=2 || l->rollback || !ab_uuid(l->id) || l->serial!=r->serial ||
+        strcmp(l->batch,r->batch) ||
+        !ab_factory_slots(l->control,'a'+l->active)) return 0;
+    const char *self=l->control+8*l->active, *peer=l->control+8*(1-l->active);
+    if (mirror)
+        return !strcmp(l->state,"pending") && !memcmp(self+4,"0000",4);
+    return (!strcmp(l->state,"confirmed") || !strcmp(l->state,"recovery")) &&
+        self[5]=='1' && (upgrade || peer[3]>'3');
+}
+
+/* do_upgrade_ab marks an incomplete target before erasing. S99 keeps both
+ * priorities, clears the current retry first, and commits success only after
+ * all peer writes have synced. Neither path needs a durable write cursor. */
+static int factory_transfer(const struct ab_live *l,const struct ab_release *old,
+                            const struct ab_package *p,struct ab_txn t,unsigned mask)
+{
+    int upgrade=!strcmp(t.purpose,"upgrade"), mirror=!strcmp(t.purpose,"mirror");
+    unsigned self=8*l->active, peer=8-self;
+    struct ab_live io=*l;
+    char finish[17],path[256],hash[65];
+    if (upgrade) {
+        io.control[self+7]='2';
+        io.control[peer+5]='0';
+    }
+    strcpy(finish,io.control);
+    if (upgrade) {
+        finish[self+1]='e';
+        finish[self+7]='0';
+        memcpy(finish+peer,"0f030000",8);
+    } else {
+        finish[peer+3]='0';
+        if (mirror) {
+            finish[peer+7]='0';
+            finish[self+5]='1';
+        }
+    }
+    strcpy(t.phase,upgrade?"pending":"standby");
+    strcpy(t.control,finish);
+    if (ab_stage(p,old,&t,path,hash)) return -1;
+    int error=stable(l,t.config_sha256) ||
+        (strcmp(l->control,io.control) && ab_factory_control(l,io.control));
+    if (!error) {
+        strcpy(t.phase,"writing");
+        strcpy(t.control,io.control);
+        error=ab_program(&io,p,path,hash,mask,&t);
+    }
+    if (unlink(path) || error || stable(&io,t.config_sha256)) return -1;
+    /* This is a receipt for a finished copy, not a boot of the standby.
+     * Until misc is committed S99 still starts the entire copy from zero. */
+    if (!upgrade && save(&t,"complete",finish)) return -1;
+    if (mirror && io.control[peer+3]!='0') {
+        char cleared[17];
+        strcpy(cleared,io.control);
+        cleared[peer+3]='0';
+        if (ab_factory_control(&io,cleared)) return -1;
+        strcpy(io.control,cleared);
+    }
+    if (ab_factory_control(&io,finish)) return -1;
+    if (upgrade) return ab_restart();
+    return mirror ? publish() : 0;
+}
+
 static int rolled_back(const struct ab_live *l,const struct ab_txn *t)
 {
     return t->source=='a'+l->active && !strcmp(t->phase,"pending") &&
@@ -222,43 +286,20 @@ static int rolled_back(const struct ab_live *l,const struct ab_txn *t)
         control_matches(l,isolated[l->active]);
 }
 
-/* Keep the existing seed and its receipt intact. A stopped isolation is
- * never a resumable media write. */
-static int retry_peer(const struct ab_live *l,const struct ab_release *r,struct ab_txn t)
+static int eligible(const struct ab_live *l,const struct ab_release *r,
+                    const struct ab_release *desired,int upgrade,int mirror)
 {
-    unsigned a=l->active,diff;
-    struct ab_live io=*l;
-    if (ab_prepare_io(l,r,&diff) || diff || stable(l,t.config_sha256) ||
-        ab_receipt(l,r,t.config_sha256) || prepare(&t,l))
-        return -1;
-    if (ab_control(l,isolated[a]))
-        return failed(&t,"isolate");
-    strcpy(io.control,isolated[a]);
-    if (stable(&io,t.config_sha256) || save(&t,"pending",trial[1-a]) ||
-        ab_control(&io,trial[1-a]))
-        return failed(&t,"retrial");
-    return ab_restart();
-}
-
-int ab_plan(const struct ab_live *l,const struct ab_package *cur,
-            const struct ab_package *desired,const char *purpose,int apply)
-{
-    struct ab_txn prior,t={0};
-    const struct ab_release *r=&cur->r;
-    int upgrade=!strcmp(purpose,"upgrade"),mirror=!strcmp(purpose,"mirror");
-    if (!source(l,r) || ab_txn_read(AB_STATE,&prior) ||
-        (!upgrade && !mirror && strcmp(purpose,"repair")) ||
-        (apply!=0 && apply!=1))
-        return -1;
+    if (desired->version==2)
+        return factory_allowed(l,r,upgrade,mirror) ? 0 : -1;
+    struct ab_txn prior;
+    if (!source(l,r) || ab_txn_read(AB_STATE,&prior)) return -1;
     unsigned a=l->active;
     int complete=!strcmp(prior.phase,"complete") && ab_txn_matches(&prior,r) &&
         !strcmp(prior.control,good[a]) &&
         (!strcmp(prior.purpose,"mirror") || !strcmp(prior.purpose,"repair"));
-    if (!upgrade)
-        desired=cur;
     if (upgrade) {
         if (!complete || strcmp(l->state,"confirmed") || !control_matches(l,good[a]) ||
-            !newer(r,&desired->r) || ab_check_peer(l,r) ||
+            !newer(r,desired) ||
             ab_peer_receipt(l,r,prior.config_sha256))
             return -1;
     } else if (mirror) {
@@ -268,34 +309,47 @@ int ab_plan(const struct ab_live *l,const struct ab_package *cur,
             strcmp(prior.control,good[a]))
             return -1;
         if (!strcmp(prior.purpose,"bootstrap")) {
-            if (strcmp(prior.phase,"await-return") || strcmp(l->control,"0f0201000e000100") ||
-                ab_check_old_b(l))
+            if (strcmp(prior.phase,"await-return") || strcmp(l->control,"0f0201000e000100"))
                 return -1;
         } else if (strcmp(prior.purpose,"upgrade") || strcmp(prior.phase,"confirmed") ||
-                   ab_previous(&previous) || !newer(&previous,r) || ab_check_peer(l,&previous))
+                   ab_previous(&previous) || !newer(&previous,r))
             return -1;
     } else if (rolled_back(l,&prior) && !strcmp(prior.purpose,"upgrade")) {
         struct ab_package bad;
         if (frozen(&prior,r,&bad))
             return -1;
-        int error=ab_check_failed_peer(l,&bad);
         ab_close_payloads(&bad.f);
-        if (error)
-            return -1;
     } else {
         const char *peer=l->control+8*(1-a);
         if (!complete || strncmp(peer,"0e0",3) || peer[3]<'4' || peer[3]>'6' ||
-            memcmp(peer+4,"0100",4) || ab_check_peer(l,r))
+            memcmp(peer+4,"0100",4))
             return -1;
     }
-    unsigned diff;
-    if (healthy(l,r,t.config_sha256) || ab_prepare_io(l,&desired->r,&diff) ||
-        (diff & ~0x7000U) || stable(l,t.config_sha256))
-        return -1;
-    int retry=complete && !upgrade && !mirror && !diff &&
-        !strcmp(prior.config_sha256,t.config_sha256);
-    if (retry && (strcmp(l->state,"confirmed") ||
-                  ab_peer_receipt(l,r,t.config_sha256)))
+    return 0;
+}
+
+int ab_plan(const struct ab_live *l,const struct ab_package *cur,
+            const struct ab_package *desired,const char *purpose,int apply)
+{
+    int upgrade=!strcmp(purpose,"upgrade"),mirror=!strcmp(purpose,"mirror");
+    if (l->active>1 || (!upgrade && !mirror && strcmp(purpose,"repair")) ||
+        (apply!=0 && apply!=1)) return -1;
+    if (!upgrade) desired=cur;
+    const struct ab_release *r=&cur->r;
+    if (eligible(l,r,&desired->r,upgrade,mirror)) return -1;
+    int factory=desired->r.version==2;
+    unsigned a=l->active,diff;
+    struct ab_txn t={0};
+    if (healthy(l,r,t.config_sha256)) return -1;
+    struct ab_live cleared;
+    if (factory && apply && !upgrade && l->control[8*a+3]!='0') {
+        cleared=*l;
+        cleared.control[8*a+3]='0';
+        if (ab_factory_control(l,cleared.control)) return -1;
+        l=&cleared;
+    }
+    if (ab_prepare_io(l,&desired->r,!upgrade,&diff) ||
+        diff!=ab_full_mask(&desired->r) || stable(l,t.config_sha256))
         return -1;
     if (!apply)
         return 0;
@@ -306,59 +360,42 @@ int ab_plan(const struct ab_live *l,const struct ab_package *cur,
     strcpy(t.manifest_sha256,desired->r.manifest_sha256);
     strcpy(t.purpose,purpose);
     strcpy(t.boot_id,l->id);
-    if (retry)
-        return retry_peer(l,r,t);
-    if (!upgrade)
-        return transfer(l,r,cur,t,diff,0);
+    /* Archive intake already holds its private tree and verified descriptors.
+     * Freeze them into the target seed. Keeping a second release on the
+     * running configuration volume can prevent a full-size OTA from fitting. */
+    if (factory && upgrade)
+        return factory_transfer(l,r,desired,t,diff);
     struct ab_package copy;
-    if (freeze_new(desired) || frozen(&t,r,&copy))
+    if ((upgrade && freeze_new(desired)) || ab_load(upgrade?AB_NEW:AB_CURRENT,&copy))
         return -1;
-    int rc=transfer(l,r,&copy,t,diff,0);
+    if (!ab_txn_matches(&t,&copy.r)) {
+        ab_close_payloads(&copy.f);
+        return -1;
+    }
+    int rc=factory ? factory_transfer(l,r,&copy,t,diff) : transfer(l,r,&copy,t,diff,0);
     ab_close_payloads(&copy.f);
     return rc;
 }
 
-static int publish(void)
+/* Invoked only by the explicit, boot-ID- and release-bound host command.
+ * Leave the original seed intact. The four controller copies record success,
+ * including across a power loss between the commit and publishing RAM state. */
+int ab_confirm_resident(const struct ab_live *l,const struct ab_release *r,const struct ab_txn *t)
 {
-    const char *tmp="/tmp/rg500l-resident-state.new";
-    int fd=open(tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (fd<0)
+    char batch[33],digest[65];
+    if (r->version!=2 || l->active || l->rollback || l->serial!=r->serial ||
+        strcmp(l->batch,r->batch) || strcmp(l->state,"pending") || l->uptime>=240 ||
+        strcmp(t->purpose,AB_RESIDENT_PURPOSE) ||
+        !ab_seed_mode(t,r,'a',l->id,l->control,0) || ab_applied(batch,digest) ||
+        strcmp(batch,t->batch) || strcmp(digest,AB_RESET_SHA256) || ab_services(l))
         return -1;
-    int error=write(fd,"confirmed\n",10)!=10 || fsync(fd);
-    if (close(fd) || error || rename(tmp,"/tmp/rg500l-resident-state")) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
-}
-
-int ab_retrial(const struct ab_live *l,const struct ab_package *p,const struct ab_txn *t)
-{
-    unsigned a=l->active;
-    const struct ab_release *r=&p->r;
-    char batch[33],digest[65],config[65];
-    if (a>1 || l->rollback || strcmp(l->state,"pending") || !ab_uuid(l->id) ||
-        l->serial!=r->serial || strcmp(l->batch,r->batch) || !ab_txn_matches(t,r) ||
-        !strcmp(t->boot_id,l->id) ||
-        (strcmp(t->purpose,"mirror") && strcmp(t->purpose,"repair")) ||
-        (strcmp(l->control,trial[a]) && strcmp(l->control,
-            a?"0e0001000f060000":"0f0600000e000100")))
-        return 0;
-    int outgoing=t->source=='a'+a;
-    if (!strcmp(t->phase,"complete")) {
-        if (strcmp(t->control,good[a])) return 0;
-    } else if (!outgoing || strcmp(t->phase,"pending") ||
-               strcmp(t->control,trial[1-a])) return 0;
-    /* The original mirror source can still carry its bootstrap marker.
-     * Its receipt binds the later exported configuration. */
-    return !ab_applied(batch,digest) && !strcmp(batch,t->batch) &&
-        (outgoing || !strcmp(digest,t->config_sha256)) &&
-        !ab_peer_receipt(l,r,t->config_sha256) && !ab_check_active(l,r) &&
-        !ab_check_peer(l,r) && !ab_capture(config) && !strcmp(config,t->config_sha256);
+    return ab_control(l,AB_RESIDENT_GOOD) || publish() ? -1 : 0;
 }
 
 int ab_complete(const struct ab_live *l,const struct ab_package *cur)
 {
+    if (cur->r.version==2)
+        return ab_plan(l,cur,cur,"mirror",1);
     struct ab_txn t;
     struct ab_release prev;
     const struct ab_release *r=&cur->r;
@@ -368,11 +405,10 @@ int ab_complete(const struct ab_live *l,const struct ab_package *cur)
         !strcmp(t.purpose,"rollback-test"))
         return -1;
     int pending=!strcmp(l->state,"pending");
-    int retry=pending && ab_retrial(l,cur,&t);
-    if (!retry && t.target!='a'+a)
+    if (t.target!='a'+a)
         return -1;
     if (pending) {
-        if (l->uptime>=240 || (!retry && !ab_seed_mode(&t,r,t.target,l->id,l->control,0)))
+        if (l->uptime>=240 || !ab_seed_mode(&t,r,t.target,l->id,l->control,0))
             return -1;
     } else if (!source(l,r) || strcmp(l->state,"confirmed") || !control_matches(l,good[a]) ||
                (!strcmp(t.phase,"pending") ?
@@ -382,19 +418,14 @@ int ab_complete(const struct ab_live *l,const struct ab_package *cur)
 
     int first=!strcmp(t.purpose,"bootstrap"),upgrade=!strcmp(t.purpose,"upgrade");
     char config[65],batch[33],digest[65];
-    if (retry) {
-        if (ab_services(l) || stable(l,t.config_sha256))
-            return -1;
-    } else {
-        if (first ? ab_check_old_b(l) :
-            (ab_previous(&prev) || (upgrade ? !newer(&prev,r) : !ab_txn_matches(&t,&prev)) ||
-             ab_check_peer(l,&prev)))
-            return -1;
-        if (healthy(l,r,config) || ab_applied(batch,digest) || strcmp(batch,t.batch) ||
-            strcmp(digest,t.config_sha256) || (!first && strcmp(config,digest)) ||
-            (!first && !upgrade && ab_peer_receipt(l,r,config)) || stable(l,config))
-            return -1;
-    }
+    if (!first && (ab_previous(&prev) ||
+                   (upgrade ? !newer(&prev,r) : !ab_txn_matches(&t,&prev))))
+        return -1;
+    if (ab_check_seed(l,r) || ab_services(l) || ab_capture(config) ||
+        ab_applied(batch,digest) || strcmp(batch,t.batch) ||
+        strcmp(digest,t.config_sha256) || (!first && strcmp(config,digest)) ||
+        (!first && !upgrade && ab_peer_receipt(l,r,config)) || stable(l,config))
+        return -1;
 
     struct ab_live next=*l;
     if (pending) {
@@ -406,8 +437,6 @@ int ab_complete(const struct ab_live *l,const struct ab_package *cur)
         strcpy(next.control,good[a]);
         next.uptime=now.tv_sec;
     }
-    if (retry)
-        return save(&t,"complete",good[a]);
     if (strcmp(t.phase,"confirmed") && save(&t,"confirmed",good[a]))
         return -1;
     if (upgrade)
@@ -417,6 +446,8 @@ int ab_complete(const struct ab_live *l,const struct ab_package *cur)
 
 int ab_fault(const struct ab_live *l,const struct ab_package *cur)
 {
+    if (cur->r.version==2)
+        return ab_plan(l,cur,cur,"repair",1);
     struct ab_txn t;
     if (!source(l,&cur->r) || ab_txn_read(AB_STATE,&t))
         return -1;
@@ -436,7 +467,7 @@ int ab_fault(const struct ab_live *l,const struct ab_package *cur)
         char config[65];
         if (strcmp(t.phase,"pending") || strcmp(t.control,trial[1-l->active]) ||
             healthy(l,&cur->r,config) || strcmp(config,t.config_sha256) ||
-            ab_check_peer(l,&cur->r) || ab_peer_receipt(l,&cur->r,config) ||
+            ab_peer_receipt(l,&cur->r,config) ||
             stable(l,config))
             return -1;
         return save(&t,"complete",good[l->active]);
@@ -446,8 +477,7 @@ int ab_fault(const struct ab_live *l,const struct ab_package *cur)
     return ab_plan(l,cur,cur,"repair",1);
 }
 
-/* Restore the exact pre-transaction record only while the original peer
- * and control state are still independently verifiable. */
+/* A prepared transaction has not started programming the isolated slot. */
 static int cancel_prepared(const struct ab_live *l,const struct ab_release *r,
                            const struct ab_txn *t)
 {
@@ -464,9 +494,7 @@ static int cancel_prepared(const struct ab_live *l,const struct ab_release *r,
         !strcmp(t->purpose,"repair")) {
         struct ab_package bad;
         if (frozen(&prior,r,&bad)) return -1;
-        int error=ab_check_failed_peer(l,&bad);
         ab_close_payloads(&bad.f);
-        if (error) return -1;
     } else if (!ab_txn_matches(&prior,r) || strcmp(prior.control,good[a]) ||
                strcmp(l->state,"confirmed")) {
         return -1;
@@ -475,18 +503,17 @@ static int cancel_prepared(const struct ab_live *l,const struct ab_release *r,
         if ((strcmp(prior.purpose,"mirror") && strcmp(prior.purpose,"repair")) ||
             (!strcmp(t->purpose,"upgrade") ? strcmp(before,good[a]) :
              (strcmp(t->purpose,"repair") || strncmp(peer,"0e0",3) ||
-              peer[3]<'4' || peer[3]>'6' || memcmp(peer+4,"0100",4))) ||
-            ab_check_peer(l,r))
+              peer[3]<'4' || peer[3]>'6' || memcmp(peer+4,"0100",4))))
             return -1;
     } else {
         if (strcmp(t->purpose,"mirror") || prior.target!='a'+a || strcmp(before,good[a]))
             return -1;
         if (!strcmp(prior.purpose,"bootstrap")) {
-            if (strcmp(prior.phase,"await-return") || ab_check_old_b(l)) return -1;
+            if (strcmp(prior.phase,"await-return")) return -1;
         } else {
             struct ab_release previous;
             if (strcmp(prior.phase,"confirmed") || strcmp(prior.purpose,"upgrade") ||
-                ab_previous(&previous) || !newer(&previous,r) || ab_check_peer(l,&previous))
+                ab_previous(&previous) || !newer(&previous,r))
                 return -1;
         }
     }
@@ -499,7 +526,8 @@ int ab_resume(const struct ab_live *l,const struct ab_package *cur,const char *b
     char config[65];
     unsigned diff;
     const struct ab_release *r=&cur->r;
-    if (!source(l,r) || ab_txn_read(AB_STATE,&t) || strcmp(batch,t.batch) ||
+    if (r->version==2 || !source(l,r) || ab_txn_read(AB_STATE,&t) || t.serial>=10 ||
+        strcmp(batch,t.batch) ||
         !strcmp(t.boot_id,l->id) || t.source!='a'+l->active ||
         t.target!='b'-l->active ||
         (strcmp(t.phase,"prepared") &&
@@ -522,8 +550,7 @@ int ab_resume(const struct ab_live *l,const struct ab_package *cur,const char *b
     int rc=-1;
     if (!strcmp(t.phase,"prepared"))
         rc=cancel_prepared(l,r,&t);
-    else if (!ab_prepare_io(l,&p->r,&diff)) {
-        fprintf(stderr,"rg-ab resume %s %s diff=%x\n",t.purpose,t.phase,diff);
+    else if (!ab_prepare_io(l,&p->r,!upgrade,&diff)) {
         rc=transfer(l,r,p,t,diff,1);
     }
     if (upgrade)

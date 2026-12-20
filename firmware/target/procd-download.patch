@@ -28,7 +28,7 @@
  #include "sysupgrade.h"
  #include "watchdog.h"
  #include "service/service.h"
-@@ -484,6 +486,19 @@
+@@ -484,6 +486,22 @@
  	return 0;
  }
  
@@ -36,11 +36,14 @@
 +				  struct ubus_request_data *req, const char *method,
 +				  struct blob_attr *msg)
 +{
++	static int requested;
++
 +	if (msg && blob_len(msg))
 +		return UBUS_STATUS_INVALID_ARGUMENT;
-+	if (is_container() || !rg_download_ready())
++	if (requested || is_container() || !rg_download_ready() || !rg_restart_allowed())
 +		return UBUS_STATUS_NOT_SUPPORTED;
 +
++	requested = 1;
 +	procd_shutdown(RG_DOWNLOAD_EVENT);
 +	return 0;
 +}
@@ -48,7 +51,7 @@
  enum {
  	WDT_FREQUENCY,
  	WDT_TIMEOUT,
-@@ -882,6 +897,7 @@
+@@ -882,6 +900,7 @@
  	UBUS_METHOD_NOARG("board", system_board),
  	UBUS_METHOD_NOARG("info",  system_info),
  	UBUS_METHOD_NOARG("reboot", system_reboot),
@@ -58,11 +61,13 @@
  	UBUS_METHOD("validate_firmware_image", validate_firmware_image, validate_firmware_image_policy),
 --- /dev/null
 +++ b/rg-download.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,65 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +#pragma once
 +
 +#include <arpa/inet.h>
++#include <errno.h>
++#include <sys/stat.h>
 +#include <fcntl.h>
 +#include <linux/reboot.h>
 +#include <stdint.h>
@@ -76,15 +81,16 @@
 +
 +static inline int rg_mode_value(const char *path, uint32_t expected)
 +{
-+	uint32_t value;
++	uint32_t value[2];
 +	int fd = open(path, O_RDONLY | O_CLOEXEC);
 +
 +	if (fd < 0)
 +		return 0;
 +
-+	ssize_t n = read(fd, &value, sizeof(value));
++	/* A binding property must be exactly one big-endian cell. */
++	ssize_t n = read(fd, value, sizeof(value));
 +
-+	return close(fd) == 0 && n == sizeof(value) && ntohl(value) == expected;
++	return close(fd) == 0 && n == sizeof(value[0]) && ntohl(value[0]) == expected;
 +}
 +
 +static inline int rg_download_ready(void)
@@ -92,6 +98,25 @@
 +	return rg_mode_value(RG_MODE "offset", 0x24) &&
 +	       rg_mode_value(RG_MODE "mask", 0x0f) &&
 +	       rg_mode_value(RG_MODE "mode-download", 9);
++}
++
++/* Only the ordinary RAM trial can request download mode. */
++#define RG_NAND "/proc/device-tree/nfi@11005000/nand@0/rg500l,"
++static inline int rg_absent(const char *path)
++{
++	struct stat st;
++
++	return lstat(path, &st) < 0 && errno == ENOENT;
++}
++
++static inline int rg_restart_allowed(void)
++{
++	return rg_absent(RG_NAND "aonly") &&
++	       rg_absent(RG_NAND "resident") &&
++	       rg_absent(RG_NAND "ubi-test") &&
++	       rg_absent(RG_NAND "scratch-test") &&
++	       rg_absent("/proc/device-tree/chosen/rg500l,action") &&
++	       rg_absent("/rom/sbin/rgfull");
 +}
 +
 +static inline int rg_reboot(int event)

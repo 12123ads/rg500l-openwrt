@@ -1,15 +1,9 @@
-"""Host-side trust checks for a single-slot A-only root and its signed boot.
-
-Nothing here reads a device, extracts the upload or takes a path from a
-package.  ``inspect_root`` reads the actual SquashFS through the locked
-``unsquashfs4`` and returns the revision and this unit's identity digest.
-``check_boot`` reproduces the LK envelope, the signed device tree, the DT
-``chosen`` kernel identity and the embedded initramfs.  Production layouts
-only: the QEMU board is rejected here and uses its own simulated checks.
-"""
+"""Validate the signed cellular 6 input for resident A without extracting it."""
 import base64
 import binascii
 import hashlib
+from pathlib import PurePosixPath
+import posixpath
 import os
 import re
 import resource
@@ -17,11 +11,15 @@ import subprocess
 
 from kernel import mtk, pack
 from kernel.mtk import require
-from .. import image, root, ubi, upgrade
+from .. import image, root, ubi, ubiprobe, upgrade
 
-__all__ = ("SIM_BOARD", "inspect_root", "check_boot")
-
-SIM_BOARD = "rg500l-sim"
+# These are immutable regions of the approved release, not the new resident boot.
+RELEASE_DTB = "9aef5da738ba85d9c688447d9843e471cb31a8671765a5e62c1d83ca6b0b87aa"
+RELEASE_INITRD = "57a239e8f2a615dfde39f67eb598002ea2181d02dd6ce201eadf0345ba0e5606"
+# Pin the complete signed account table. No separate login verifier file is needed.
+RELEASE_SHADOW = "d05299c3295c8489c2095ffe7740f4e584bb34a4a8fa9098c82b5e810c6edb4d"
+INITRD_OFFSET = 12357656
+INITRD_SIZE = 624184
 ROOT_SIGNATURE = 3680  # vendor detached root signature, no partition padding
 LIMIT = image.DT_ADDR - image.LOAD_ADDR
 MAX_HOOK = 1 << 20
@@ -31,8 +29,7 @@ PROFILE = "etc/rg500l-test-version"
 TRIAL = ("etc/rg500l-trial", "lib/preinit/01_rg500l_trial")
 
 MANAGEMENT = {
-    # LuCI over HTTPS plus its SSH login.  The ACL is the file the single-slot
-    # page patches; requiring it keeps a stripped root from passing.
+    # Check both LuCI access and the SSH management service.
     "usr/sbin/dropbear": (1024, False),
     "usr/sbin/uhttpd": (1024, False),
     "www/luci-static/resources/luci.js": (1024, False),
@@ -44,14 +41,6 @@ MODEM = {
     "etc/init.d/rg-modem": (16, True),
     "opt/rg500l/vendor/usr/bin/ql_datacall": (1024, False),
 }
-HOOKS = (
-    "lib/upgrade/platform.sh",
-    "lib/rg500l/config.sh",
-    "etc/init.d/rg-full-restore",
-    "etc/rc.d/S10rg-full-restore",
-    "sbin/rgfull",
-)
-
 
 def _tool(name):
     local = upgrade.HOST / name
@@ -144,13 +133,6 @@ def _public_key(keyname, key):
             "release key does not match its fingerprint")
 
 
-def _mac(name, data):
-    require(re.fullmatch(rb"[0-9a-f]{2}(?::[0-9a-f]{2}){5}\n", data), f"invalid {name}")
-    raw = bytes.fromhex(data[:-1].decode("ascii").replace(":", ""))
-    require(raw[0] & 1 == 0 and raw[0] & 2 == 2, f"invalid {name}")
-    return raw
-
-
 def _release(data, revision):
     fields = {}
     for line in data.splitlines():
@@ -162,23 +144,74 @@ def _release(data, revision):
             and fields.get(b"REVISION") == revision.encode(), "wrong release fields")
 
 
-def inspect_root(squash, layout, keyname, key):
-    """Verify the trusted read-only root and return (revision, unit_sha256).
+MODEL = "etc/rg500l/model"
+VENDOR = "opt/rg500l/vendor"
 
-    ``squash`` is the SquashFS file or the page-aligned bytes produced by
-    ``root.aligned_squash``; the LEB-padded volume belongs to check_boot.
-    ``keyname`` is the ``usign -F`` fingerprint and ``key`` is that public key.
-    ``unit_sha256`` is sha256(usb0 bytes + host bytes), in that order.
-    """
+
+def _runtime(fd, entries, source):
+    from . import runtime
+
+    source = source.absolute()
+    require(source.resolve() == source and ".." not in source.parts, "runtime path")
+    prefix = VENDOR + "/"
+    actual = {name[len(prefix):] for name in entries if name.startswith(prefix)}
+    manifest = runtime._manifest(source, image_members=actual)
+    required = runtime.MOUNTS | {"usr/lib"}
+    dirs = required | {str(parent) for name in manifest.keys() | required
+                       for parent in PurePosixPath(name).parents if str(parent) != "."}
+    require(actual == dirs | manifest.keys() | runtime.ALIASES.keys(), "runtime file set")
+    require(entries[VENDOR][0][0] == "d" and
+            all(entries[prefix + name][0][0] == "d" for name in dirs), "runtime directories")
+    for name, target in runtime.ALIASES.items():
+        _link(entries, prefix + name, target)
+    for name, meta in manifest.items():
+        path = prefix + name
+        if "link" in meta:
+            _link(entries, path, posixpath.relpath(meta["link"], posixpath.dirname(name)))
+            continue
+        size = _file(entries, path, maximum=MAX_BINARY)
+        require(size == meta["bytes"], "runtime size")
+        blob = _read(fd, path, size)
+        mode = "-rwxr-xr-x" if blob.startswith(b"\x7fELF") else "-rw-r--r--"
+        require(entries[path][0] == mode and hashlib.sha256(blob).hexdigest() == meta["sha256"],
+                "runtime digest or permissions")
+
+
+def _model_root(fd, entries, runtime_source, binary):
+    _file(entries, MODEL, maximum=64)
+    require(_read(fd, MODEL, 64) == b"cellular\ngeneric\n6\n", "model marker")
+    require(b"RG500L-v2:cellular:6\0" in binary, "incompatible model upgrader")
+    _file(entries, "etc/shadow", maximum=65536)
+    shadow = _read(fd, "etc/shadow", 65536)
+    rows = [line.split(b":") for line in shadow.splitlines() if line.startswith(b"root:")]
+    require(hashlib.sha256(shadow).hexdigest() == RELEASE_SHADOW
+            and len(rows) == 1 and len(rows[0]) == 9
+            and re.fullmatch(rb"\$6\$(?:rounds=[1-9][0-9]{3,8}\$)?[./a-zA-Z0-9]{1,16}\$[./a-zA-Z0-9]{86}",
+                             rows[0][1]), "root credentials")
+    for name in entries:
+        leaf = name.rsplit("/", 1)[-1]
+        require(not leaf.startswith(("authorized_keys", "ssh_host_", "dropbear_"))
+                and name not in ("etc/uhttpd.crt", "etc/uhttpd.key",
+                                 "etc/rg500l/seed", "etc/rg500l/macs"),
+                "preinstalled device credentials")
+    for port in ("eth0", "eth1", "usb0", "host"):
+        require("etc/rg500l/" + port not in entries, "preinstalled device address")
+    for name, (minimum, executable) in MODEM.items():
+        _file(entries, name, executable=executable, minimum=minimum)
+    _runtime(fd, entries, runtime_source)
+
+
+def inspect_root(squash, layout, keyname, key, runtime_source):
+    """Check the revision, management hooks, credentials and modem runtime."""
+    from ..fullimage import load_layout
+
     require(type(squash) is bytes and isinstance(key, bytes), "invalid root input")
-    require(getattr(layout, "target", None) == "mediatek/mt6890", "invalid layout")
-    board = getattr(layout, "board", None)
-    require(isinstance(board, str), "invalid layout")
+    require(layout == load_layout(), "model layout")
     _public_key(keyname, key)
     aligned = root.aligned_squash(squash)
-    paths = (RELEASE_DIR, "etc/openwrt_release", "etc/openwrt_version",
-             "etc/rg500l/usb0", "etc/rg500l/host", PROFILE, *TRIAL, *HOOKS,
-             *MANAGEMENT, *MODEM)
+    paths = ("etc", "root", VENDOR, "lib/upgrade/platform.sh", "lib/rg500l/config.sh",
+             "sbin/rgfull", *MANAGEMENT, "lib/preinit/01_rg500l_trial",
+             *(p for p in MODEM if not p.startswith(("etc/", "opt/"))))
     with upgrade.memory(aligned) as fd:
         entries = _entries(fd, paths)
         required = entries.get(RELEASE_DIR)
@@ -205,8 +238,8 @@ def inspect_root(squash, layout, keyname, key):
         config = _read(fd, "lib/rg500l/config.sh", MAX_HOOK)
         for marker in (b"rg_save_config", b"rg_check_config", b"rg_restore_config"):
             require(marker in config, f"config hook missing {marker.decode()}")
-        require(_read(fd, "sbin/rgfull", MAX_BINARY)[:4] == b"\x7fELF",
-                "rgfull is not a native binary")
+        binary = _read(fd, "sbin/rgfull", MAX_BINARY)
+        require(binary[:4] == b"\x7fELF", "rgfull is not a native binary")
 
         for name, (minimum, executable) in MANAGEMENT.items():
             _file(entries, name, executable=executable, minimum=minimum)
@@ -217,21 +250,11 @@ def inspect_root(squash, layout, keyname, key):
         revision = version[:-1].decode("ascii")
         _release(_read(fd, "etc/openwrt_release", 4096), revision)
 
-        _file(entries, "etc/rg500l/usb0", minimum=18, maximum=18)
-        _file(entries, "etc/rg500l/host", minimum=18, maximum=18)
-        usb = _read(fd, "etc/rg500l/usb0", 64)
-        host = _read(fd, "etc/rg500l/host", 64)
-        require(_mac("usb0 address", usb) != _mac("host address", host),
-                "duplicate unit addresses")
-
-        if board == SIM_BOARD:
-            require(_read(fd, PROFILE, 16) in (b"old\n", b"new\n"),
-                    "wrong simulation root identity")
-        else:
-            require(PROFILE not in entries, "simulation root cannot ship")
-            for name, (minimum, executable) in MODEM.items():
-                _file(entries, name, executable=executable, minimum=minimum)
-    return revision, hashlib.sha256(usb + host).hexdigest()
+        require(revision == upgrade.VERSION, "wrong model revision")
+        require(PROFILE not in entries and "etc/rg500l/simulated" not in entries,
+                "simulation root cannot ship")
+        _model_root(fd, entries, runtime_source, binary)
+        return revision
 
 
 def _chosen(dtb):
@@ -246,16 +269,38 @@ def _chosen(dtb):
     return lines[0]
 
 
-def check_boot(boot, sig, volume, layout, dtb, initramfs):
-    """Cross-check the signed LK boot, root signature and build initramfs.
+def release_kernel(boot, sig, volume, layout):
+    """Authenticate the original boot as a configuration source, never as a flash image."""
+    from ..fullimage import load_layout
 
-    ``volume`` is the complete LEB-padded logical root.  ``dtb`` is the DTB
-    generated by the trusted single-slot source and ``initramfs`` the gzip
-    cpio it produced for this exact volume.  Returns the native kernel.
-    """
+    require(layout == load_layout(), "production boot required")
+    dtb = mtk.boot_tree(boot)
+    require(hashlib.sha256(dtb).hexdigest() == RELEASE_DTB, "unexpected release tree")
+    native = upgrade.inflate(boot[pack.PAGE:pack.PAGE + mtk.u32(boot, 8)], LIMIT)
+    ramdisk = native[INITRD_OFFSET:INITRD_OFFSET + INITRD_SIZE]
+    require(hashlib.sha256(ramdisk).hexdigest() == RELEASE_INITRD, "unexpected release initramfs")
+    check_boot(boot, sig, volume, layout, dtb, ramdisk, native)
+    settings = set(image.image_config(native))
+    required = {"CONFIG_INITRAMFS_FORCE=y", "CONFIG_WATCHDOG_SYSFS=y",
+                "CONFIG_UBIFS_FS=y", "CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y",
+                "CONFIG_WATCHDOG_OPEN_TIMEOUT=60", "CONFIG_MTD_UBI_BEB_LIMIT=20",
+                "CONFIG_SYSCON_REBOOT_MODE=y", "CONFIG_REBOOT_MODE=y",
+                "CONFIG_BLK_DEV_LOOP=y", "CONFIG_SQUASHFS_XZ=y",
+                'CONFIG_INITRAMFS_SOURCE="usr/rg-aonly.cpio.gz"'}
+    forbidden = {"CONFIG_MTD_CMDLINE_PARTS=y", "CONFIG_MTD_PARTITIONED_MASTER=y",
+                 "CONFIG_MTD_UBI_FASTMAP=y", "CONFIG_MTD_NAND_NANDSIM=y",
+                 "CONFIG_CMDLINE_FORCE=y"}
+    require(required <= settings and not settings & forbidden
+            and b"RG-AONLY guarded A targets" in native
+            and ubiprobe.ENABLED not in native and ubiprobe.RESIDENT_ENABLED not in native,
+            "unexpected release kernel")
+    return native
+
+
+def check_boot(boot, sig, volume, layout, dtb, initramfs, native):
+    """Check the boot envelope, logical root signature, kernel and root binding."""
     require(type(boot) is bytes and type(sig) is bytes and type(volume) is bytes
             and type(dtb) is bytes and type(initramfs) is bytes, "invalid boot input")
-    require(getattr(layout, "board", None) != SIM_BOARD, "production boot required")
     require(getattr(layout, "target", None) == "mediatek/mt6890", "invalid layout")
     require(0 < len(volume) and len(volume) % ubi.LEB == 0, "invalid logical root length")
     require(len(sig) == ROOT_SIGNATURE, "unexpected root signature length")
@@ -271,7 +316,6 @@ def check_boot(boot, sig, volume, layout, dtb, initramfs):
 
     size = mtk.u32(boot, 8)
     require(0 < size <= len(boot) - pack.PAGE, "invalid kernel length")
-    native = upgrade.inflate(boot[pack.PAGE:pack.PAGE + size], LIMIT)
     require(image.validated(boot, dtb) == native, "inconsistent boot payload")
     require(mtk.boot_tree(boot) == dtb, "unexpected boot device tree")
     image.check_kernel(native)

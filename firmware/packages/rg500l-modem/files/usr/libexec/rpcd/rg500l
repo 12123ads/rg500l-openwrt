@@ -3,7 +3,7 @@
 . /usr/share/libubox/jshn.sh
 dir=/tmp/rg500l
 status() {
-	local device wan stage sim operator rat csq time now rx tx
+	local device wan stage sim operator rat csq time now rx tx address addresses
 	wan=$(cat "$dir/wan" 2>/dev/null)
 	stage=$(cat "$dir/modem" 2>/dev/null)
 	[ -x /opt/rg500l/vendor/usr/bin/ql_datacall ] || stage=unavailable
@@ -19,7 +19,9 @@ status() {
 	case "$device" in
 		ccmni[0-9]|ccmni1[0-9]|ccmni20)
 			rx=$(cat "/sys/class/net/$device/statistics/rx_bytes")
-			tx=$(cat "/sys/class/net/$device/statistics/tx_bytes");;
+			tx=$(cat "/sys/class/net/$device/statistics/tx_bytes")
+			addresses=$(ip -6 -o addr show dev "$device" scope global |
+				awk '$3 == "inet6" && !/ (tentative|dadfailed)( |$)/ {sub(/\/.*/, "", $4); print $4}');;
 		*) device="";;
 	esac
 	json_init
@@ -30,6 +32,9 @@ status() {
 	json_add_string rat "$rat"
 	json_add_string csq "$csq"
 	json_add_string device "$device"
+	json_add_array ipv6
+	for address in $addresses; do json_add_string "" "$address"; done
+	json_close_array
 	json_add_string rx "${rx:-0}"
 	json_add_string tx "${tx:-0}"
 	json_dump

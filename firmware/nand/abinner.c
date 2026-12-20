@@ -167,7 +167,7 @@ static int properties(const void *dt, int node, const char **keys,
     return offset == -FDT_ERR_NOTFOUND && seen == (1u<<count)-1;
 }
 
-static int partitions_ok(const void *dt, int nand, unsigned slot)
+static int partitions_ok(const void *dt, int nand, unsigned slot, unsigned serial)
 {
     int parts = fdt_subnode_offset(dt, nand, "partitions");
     if (parts < 0 || fdt_node_check_compatible(dt, parts, "fixed-partitions"))
@@ -187,8 +187,7 @@ static int partitions_ok(const void *dt, int nand, unsigned slot)
     fdt_for_each_subnode(node, dt, parts) {
         int offset;
         unsigned seen = 0;
-        int writable = i == 3 || i == 29 || i == 42 ||
-                       (slot ? (i == 27 || i == 28) : (i == 40 || i == 41));
+        int writable = 0;
         if (i >= 50 || fdt_first_subnode(dt, node) != -FDT_ERR_NOTFOUND)
             return 0;
         fdt_for_each_property_offset(offset, dt, node) {
@@ -198,9 +197,10 @@ static int partitions_ok(const void *dt, int nand, unsigned slot)
             if (!p || !name)
                 return 0;
             if (!strcmp(name, "label") && !seen && len > 1 && len <= 64 &&
-                memchr(p, 0, len) == (const byte *)p + len - 1)
+                memchr(p, 0, len) == (const byte *)p + len - 1) {
                 seen = 1;
-            else if (!strcmp(name, "reg") && seen == 1 && len == 8) {
+                writable = ab_partition_writable(i, p, slot, serial, 0);
+            } else if (!strcmp(name, "reg") && seen == 1 && len == 8) {
                 char unit[32];
                 snprintf(unit, sizeof(unit), "partition@%x", fdt32_ld(p));
                 const char *actual = fdt_get_name(dt, node, NULL);
@@ -241,7 +241,7 @@ static int tree_ok(const void *dt, unsigned size, const struct ab_release *relea
     const char *selector = slot ? "rg500l,ab-b" : "rg500l,ab-a", *empty = NULL;
     int nand = fdt_path_offset(dt, "/nfi@11005000/nand@0");
     return properties(dt, fdt_path_offset(dt, "/chosen"), keys, values, 7) &&
-        properties(dt, nand, &selector, &empty, 1) && partitions_ok(dt, nand, slot);
+        properties(dt, nand, &selector, &empty, 1) && partitions_ok(dt, nand, slot, release->serial);
 }
 
 /* Recreate kernel.pack.unsigned on the little-endian ARM64 target. */

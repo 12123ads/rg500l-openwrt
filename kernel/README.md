@@ -1,10 +1,12 @@
 # RG500L-EU 自编译内核试启动
 
-本目录验证 MT6890 的 Linux 6.18.67。系统从 A 槽 boot 镜像内的 initramfs 运行，OpenWrt 的 procd、netifd、ubus 等进程使用主线用户空间。基带用户态程序和运行库来自校验过的 A 槽只读根卷。内核禁用模块加载。此试验不切换常驻槽位，不修改分区布局。
+**本文说明历史 22-clean 诊断路径，不是当前 A 槽的 6.18.55 迁移系统，也不是序号 15 常驻发行。** 6.18.67 的 5G 稳定性实测失败，EL2 排查已停止；不据下列试启动命令继续刷写或重启。当前 A 槽运行 500L 出厂 6.18.55，B 槽保留序号 15（6.18.67）。[项目现状](../README.md) · [失败记录与停止指令](../firmware/EL2_FAILURE.md)
+
+本目录验证 MT6890 的 Linux 6.18.67。该历史试验从 A 槽 boot 镜像内的 initramfs 运行，OpenWrt 的 procd、netifd、ubus 等进程使用主线用户空间。基带用户态程序和运行库来自当时校验过的 A 槽只读根卷。内核禁用模块加载。此试验不切换常驻槽位，不修改分区布局。
 
 ## 从源码构建
 
-使用 Linux x86_64 普通用户，在不含空格的目录里构建。离线测试需要 GNU Make、Python 3.11+、cryptography、dtc 和 fdtget。编译还需要 GCC、binutils、flex、bison、patch、curl、tar、gzip、xz、zstd、Perl、OpenSSL 开发文件及常用 GNU 工具。启动检查使用系统的 `qemu-system-aarch64`（需支持 Cortex-A55），也可使用 `work/qemu/usr/` 下带配套库的本机安装。设置 `JOBS` 可限制并发，默认 12。
+使用 Linux x86_64 普通用户，在不含空格的目录里构建。离线测试需要 GNU Make、Python 3.11+、cryptography、Node.js、dtc 和 fdtget。编译还需要 GCC、binutils、flex、bison、patch、curl、tar、gzip、xz、zstd、Perl、OpenSSL 开发文件及常用 GNU 工具。启动检查使用系统的 `qemu-system-aarch64`（需支持 Cortex-A55），也可使用 `work/qemu/usr/` 下带配套库的本机安装。设置 `JOBS` 可限制并发，默认 12。
 
 `make prepare` 按 [inputs.sha256](inputs.sha256) 下载和核对 `work/upstream/` 中的 Linux 源码、JFFS2 LZMA 补丁、OpenWrt SDK、两个签名索引及 28 个 APK。快照会轮换，若上游已替换文件，请从自己的缓存按清单中的相对路径恢复原文件。已有文件校验失败时不会覆盖。只从 SDK 解出交叉工具链与所需主机工具。源码、构建中间件和产物在 `work/rgkernel/`。
 
@@ -23,11 +25,11 @@ make kernel-probe
 make verify
 ```
 
-`make` 与 `make kernel-probe` 等效。分步构建时，`make image` 生成带 initramfs 的 ARM64 Image，随后用 `python3 -B -m kernel.pack` 封装 Android boot v2 并签名。只有验签、Image 与配置比对、设备树核对和 QEMU 启动都通过，才替换 `work/rgkernel/boot-verified.img`。仅修改 `kernel/files/` 时可先运行 `bash kernel/image.sh` 再打包。不要把这个镜像刷到其他设备。
+`make kernel-probe` 是具名历史入口；默认 `make` 只读核验 500L 6.18.55 原包，不执行本诊断构建。分步构建时，`make image` 生成带 initramfs 的 ARM64 Image，随后用 `python3 -B -m kernel.pack` 封装 Android boot v2 并签名。只有验签、Image 与配置比对、设备树核对和 QEMU 启动都通过，才替换 `work/rgkernel/boot-verified.img`。仅修改 `kernel/files/` 时可先运行 `bash kernel/image.sh` 再打包。不要把这个镜像刷到当前 A 槽或 B 槽，也不要刷到其他设备。
 
 ## 实机边界
 
-以下流程只适用于原始 A 槽根卷仍在、从 B 槽开始的短时诊断。本机已安装[原生 OpenWrt 常驻版](../firmware/INSTALL.md#a-槽常驻)，请勿用诊断镜像覆盖现有的 `boot_a`。
+以下流程只适用于 6.18.67 时代原始 A 槽根卷仍在、从 B 槽开始的短时诊断，属于历史操作。当前 A 槽是 500L 出厂 6.18.55 迁移系统，B 槽是序号 15（6.18.67）回退系统；请勿用诊断镜像覆盖当前任一槽。首版常驻 A 的历史实测见[旧双槽验收记录](../ROADMAP.md#旧双槽验收记录)。
 
 - `python3 -B -m kernel.trial` 只读核对已确认的 B 槽、分区表、ECC、A 槽空闲状态和镜像。加上 `--write-boot-a-and-reboot` 会擦写整个 boot_a，写入和同步成功后修改启动控制块并重启，跳过 boot_a 回读，期间会断网。需要 ADB 连接唯一的 RG500L-EU USB 设备。工具直接核对 B 槽启动镜像、根卷签名和只读卷的固定摘要，并比对芯片标识。两个根卷都保持原样。
 - A 槽保留未确认状态。init 在完成检查或到达独立的 88 秒时限后重启，交给引导器回 B 槽。若内核在定时进程启动前挂住，仍可能需要手工恢复。

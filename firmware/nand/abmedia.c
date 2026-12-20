@@ -83,7 +83,7 @@ static int table(const struct ab_slot *s, const byte *body)
            filled(body+IO, LEB-IO, 255);
 }
 
-enum mode { COMPACT, GENERATED, INSTALLED };
+enum mode { COMPACT, GENERATED, INSTALLED, ACTIVE_ROOT };
 struct mapping {
     uint64_t seq;
     off_t pos;
@@ -97,7 +97,9 @@ static int scan(const struct ab_slot *s, int fd, enum mode mode, unsigned *image
     byte initial[32] = {0};
     uint64_t layouts[2] = {0}, versions[1024], config[916] = {0};
     unsigned count = 0, mapped = 0, blocks = 1024, good = 0;
-    int installed = mode == INSTALLED;
+    int active = mode == ACTIVE_ROOT;
+    int installed = mode == INSTALLED || active;
+    ssize_t span = active ? 2*PAGE : PEB;
     if (!geometry(s) || fstat(fd, &st))
         return -1;
     int device = installed && S_ISCHR(st.st_mode);
@@ -132,9 +134,9 @@ static int scan(const struct ab_slot *s, int fd, enum mode mode, unsigned *image
                 continue;
         }
         good++;
-        if (pread(fd, buf, PEB, pos) != PEB)
+        if (pread(fd, buf, span, pos) != span)
             goto done;
-        if (installed && filled(buf, PEB, 255))
+        if (installed && filled(buf, span, 255))
             continue;
         unsigned seq = word(buf+24);
         if (!seq || (*image && *image != seq) || memcmp(buf, "UBI#\1", 5) ||
@@ -142,14 +144,22 @@ static int scan(const struct ab_slot *s, int fd, enum mode mode, unsigned *image
             word(buf+20) != 2*PAGE || word(buf+60) != crc(buf, 60))
             goto done;
         *image = seq;
-        if (installed && filled(v, 64, 255) && filled(body, LEB, 255))
+        if (installed && filled(v, 64, 255) && (active || filled(body, LEB, 255)))
             continue;
         unsigned id = word(v+8), n = word(v+12), len = word(v+20);
         uint64_t sq = wide(v+40);
         if (memcmp(v, "UBI!\1\1", 6) || word(v+60) != crc(v, 60) ||
             v[7] != (id == LAYOUT ? 5 : 0) || word(v+24) || word(v+28) ||
-            v[6] > 1 || (v[6] ? !sq || !len || len > LEB || crc(body,len) != word(v+32)
-                               : len || word(v+32)))
+            v[6] > 1 || (v[6] ? !sq || !len || len > LEB : len || word(v+32)))
+            goto done;
+        /* Ordinary roots are read in logical order after generation selection.
+         * Tables and copied roots also need their erased tails checked. */
+        if (active && (id == LAYOUT || v[6])) {
+            ssize_t need = id == 1 ? len : LEB;
+            if (pread(fd, body, need, pos+2*PAGE) != need)
+                goto done;
+        }
+        if (v[6] && crc(body,len) != word(v+32))
             goto done;
         if (sq) {
             for (unsigned j = 0; j < count; j++)
@@ -235,6 +245,12 @@ int ab_check_installed(const struct ab_slot *s, int fd)
 {
     unsigned seq = 0;
     return scan(s, fd, INSTALLED, &seq, -1, -1);
+}
+
+int ab_check_active_root(const struct ab_slot *s, int fd)
+{
+    unsigned seq = 0;
+    return scan(s, fd, ACTIVE_ROOT, &seq, -1, -1);
 }
 
 #ifndef AB_MEDIA_TEST_BIN

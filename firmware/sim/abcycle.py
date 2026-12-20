@@ -222,10 +222,7 @@ def verify_case(lab, case, pin, tests, expected, loader, batches):
                 "serial evidence does not match")
         verify_transition(event, spec, selected, legacy, batches[generation])
         if case in CUTS and action == "resume":
-            # The detached signature fits in one programmed page. The boot
-            # image and root volume require more than one page each.
-            expected_writes = ["root", "sig", "boot"] if case == "cut-root" else ["boot"]
-            require(event["writes"] == expected_writes, "wrong resume write set")
+            require(event["writes"] == ["root", "sig", "boot"], "wrong resume write set")
         proof = event["login"]
         require((type(proof) is dict) if auth else proof is None, "missing authentication proof")
         if auth:
@@ -261,10 +258,7 @@ def verify_transition(event, spec, selected, legacy, batch):
     require(event["copies"] == [after]*4, "inconsistent post-boot copies")
     if target:
         require(after == pending and event["restart"], "peer not selected")
-        if action in ("apply", "finish") or (generation == "9" and action == "reconcile"):
-            require(event["writes"] == ["root", "sig", "boot"], "incomplete programming")
-        elif action == "resume":
-            require(event["writes"] and event["writes"][-1] == "boot", "no interrupted write resumed")
+        require(event["writes"] == ["root", "sig", "boot"], "incomplete programming")
     elif fault in CUTS + ("sync", "io", "copy0"):
         require(after == isolated, "unsafe partial installation")
         limit = CUTS.index(fault)+1 if fault in CUTS else 0 if fault == "copy0" else 1
@@ -283,13 +277,13 @@ def verify_transition(event, spec, selected, legacy, batch):
         require(len(event["status"]) == 1, "missing or ambiguous status")
         status = event["status"][-1]
         require(type(status) is dict and type(status["model"]) is int and
-                type(status["serial"]) is int and type(status["matched_pairs"]) is int and
-                0 <= status["matched_pairs"] <= 16 and status["result"] == "ok"
+                type(status["serial"]) is int and status["matched_pairs"] is None and
+                status["evidence"] == "receipt" and status["result"] == "ok"
                 and status["model"] == 8 and status["phase"] == phase
                 and status["active"] == slot and status["batch"] == batch and
                 status["serial"] == (9 if generation == "9" else 8) and status["control"] == after
                 and status["trust"] == "verified" and (phase != "complete" or
-                (status["matched_pairs"] == 16 and status["state"] == "confirmed")),
+                (not status["reason"] and status["state"] == "confirmed")),
                 "wrong signed generation or incomplete status")
 
 
@@ -446,10 +440,9 @@ def scanner(folder, candidate, rollback):
             "incomplete OpenWrt preinit")
     with (folder / "hook").open("ab") as out:
         out.write(script[len(prefix):])
-    mask = mtdpolicy.mask(mtdpolicy.boot_policy(mtdpolicy.release_action(b.slot, rollback)))
     src = folder / ("scan-" + b.slot + ".c")
     src.write_text(f"""#define RESIDENT
-#define RESIDENT_WRITABLE_MASK {mask}
+#define RESIDENT_WRITABLE_MASK RG_EXPECTED_MASK
 #define ROOT_BYTES {len(candidate.volume)}
 #define ROOT_DIGEST "{fullimage.sha(candidate.volume)}"
 #define main unused_init_{b.slot}
@@ -465,14 +458,28 @@ void scan_{b.slot}(int fd)
     return src
 
 
-def make_inputs(opts, folder, pair, initial, active, before, selected, cmd, fault, cpio):
+def make_inputs(opts, folder, pair, initial, active, before, selected, cmd, fault, cpio, *, factory=False):
+    pebs = ab.PEBS
+    nand_args = cycle.NAND_ARGS
+    if factory:
+        pm = mtdpolicy.geometry()
+        end = 0
+        for _, offset, size in pm:
+            require(offset == end and size % ubi.PEB == 0, "noncontiguous factory NAND geometry")
+            end += size
+        require(0 < end < cycle.PAGE * cycle.PAGES, "missing NAND spare tail")
+        pebs = (*[size // ubi.PEB for _, _, size in pm], (cycle.PAGE * cycle.PAGES - end) // ubi.PEB)
+        nand_args = nand_args.split("parts=")[0] + "parts=" + ",".join(map(str, pebs[:-1]))
     rows = [f'#define EXPECTED_CMD "{cmd}\\n"', f'#define INITIAL {int(initial)}',
             f'#define ACTIVE {active}', f'#define FAULT "{fault}"',
             f'#define ROOT_LEBS {len(pair[active].volume)//ubi.LEB}',
-            f'#define NAND_ARGS "{cycle.NAND_ARGS}"',
-            "static const unsigned sizes[] = {" + ",".join(map(str, ab.PEBS)) + "};",
+            f'#define NAND_ARGS "{nand_args}"',
+            "static const unsigned sizes[] = {" + ",".join(map(str, pebs)) + "};",
             "static const unsigned char transitions[][8] = {" +
             ",".join("{" + ",".join(map(str, v)) + "}" for v in (before, selected)) + "};"]
+
+    if factory:
+        rows.append("#define FACTORY_OTA 1")
 
     def member(name, data):
         if initial:
@@ -489,13 +496,16 @@ def make_inputs(opts, folder, pair, initial, active, before, selected, cmd, faul
         layout = mtdpolicy.geometry()
         items = sorted((index, name, b) for name, (a, b) in ar.slot_pairs().items()
                        if name not in ar.SYSTEM for index in (a, b))
-        blobs, offsets = [], []
+        blobs, offsets, shared = [], [], {}
         for index, name, source in items:
             _, offset, size = layout[index]
-            data = upgrade.read(opts.backup / f"mtd{source}", size)
-            require(len(data) == size and fullimage.sha(data) == opts.pins[name],
-                    "wrong simulated baseline " + name)
-            blobs.append(member(f"mtd{index}", data))
+            key = source if factory else index
+            if key not in shared:
+                data = upgrade.read(opts.backup / f"mtd{source}", size)
+                require(len(data) == size and fullimage.sha(data) == opts.pins[name],
+                        "wrong simulated baseline " + name)
+                shared[key] = member(f"mtd{key}", data)
+            blobs.append(shared[key])
             offsets.append(str(offset))
         rows += ["static const struct piece pinned[] = {" + ",".join(blobs) + "};",
                  "static const unsigned offsets[] = {" + ",".join(offsets) + "};"]
@@ -504,11 +514,13 @@ def make_inputs(opts, folder, pair, initial, active, before, selected, cmd, faul
 
 def ramdisk(opts, disk, tmp, pair, initial, active, before, selected, cmd, action, fault, auth=False):
     mode = mtdpolicy.release_action("ab"[active], fault == "timeout")
-    subprocess.run(["bash", SRC / "abcycle-check", "--prepare-virtual", tmp, "ab"[active], mode],
-                   cwd=TOP, check=True)
+    factory = action in ("factory-submit", "factory-confirm")
+    prepare = "--prepare-factory" if factory else "--prepare-virtual"
+    probe = SRC / ("abfactory-check" if factory else "abcycle-check")
+    subprocess.run(["bash", SRC / "abcycle-check", prepare, tmp, "ab"[active], mode], cwd=TOP, check=True)
     cpio = [f"dir /{n} 755 0 0" for n in ("dev", "proc", "sys", "mnt", "base", "rw", "new")]
     cpio += ["nod /dev/console 600 0 0 c 5 1", f"file /init {tmp}/init 755 0 0",
-             f"file /sim.ko {disk}/nandsim.ko 400 0 0", f"file /probe {SRC}/abcycle-check 700 0 0",
+             f"file /sim.ko {disk}/nandsim.ko 400 0 0", f"file /probe {probe} 700 0 0",
              f"file /hook {tmp}/hook 444 0 0", f"file /mnt/manager {tmp}/rg-ab 700 0 0"]
     fields = {"token": opts.token, "action": action, "fault": fault, "auth": str(int(auth))}
     if action == "change":
@@ -523,7 +535,13 @@ def ramdisk(opts, disk, tmp, pair, initial, active, before, selected, cmd, actio
             cpio.append(f"dir /mnt/{name} 700 0 0")
         for name in ("manifest.json", "manifest.sig", *(f"{s}/{p}" for s in "ab" for p in abupdate.NAMES)):
             cpio.append(f"file /mnt/incoming/{name} {source}/{name} 600 0 0")
-    make_inputs(opts, tmp, pair, initial, active, before, selected, cmd, fault, cpio)
+    if factory:
+        abbuild.program(tmp, "modem-cli", (SRC / "abfactory-modem.c",),
+                        flags=(f"-DSIM_ENDC={json.dumps(opts.endc)}",))
+        cpio.append(f"file /mnt/modem-cli {tmp}/modem-cli 500 0 0")
+        if action == "factory-submit":
+            cpio.append(f"file /mnt/ota.tar {opts.archive} 400 0 0")
+    make_inputs(opts, tmp, pair, initial, active, before, selected, cmd, fault, cpio, factory=factory)
     abbuild.headers(tmp, opts.pins, opts.refs, opts.backup)
     flags = ("-I", disk, "-I", SRC, "-Wno-unused-function", "-Wno-unused-const-variable")
     runtime = tuple(n for n in abbuild.RUNTIME if n not in ("abboard.c", "abio.c"))
@@ -533,7 +551,8 @@ def ramdisk(opts, disk, tmp, pair, initial, active, before, selected, cmd, actio
     source = (abbuild.NAND / "abmanager.c").read_text()
     manager.write_text(source.replace("return -1;",
         r'do { dprintf(2,"ABCYCLE manager refused line %d errno %d\n",__LINE__,errno); return -1; } while (0);'))
-    abbuild.manager(tmp, manager, flags=flags, sources=(*runtime, SRC / "abvirtual.c"))
+    entry = SRC / "abfactory-entry.c" if factory else manager
+    abbuild.manager(tmp, entry, flags=flags, sources=(*runtime, SRC / "abvirtual.c"))
     scans = [] if len(pair[active].volume) == 123 * ubi.LEB else [
         scanner(tmp, pair[active], fault == "timeout")]
     abbuild.program(tmp, "init", (SRC / "abcycle.c", *scans), flags=flags)
@@ -824,7 +843,8 @@ class Run:
             require(status["active"] == slot and status["phase"] == phase and
                     status["batch"] == opts.releases[self.serial][0]["batch"] and
                     status["control"] == after.hex() and status["trust"] == "verified" and
-                    (phase != "complete" or status["matched_pairs"] == 16), "incorrect guest evidence")
+                    status["evidence"] == "receipt" and status["matched_pairs"] is None,
+                    "incorrect guest evidence")
         if login_proof:
             identity = [login_proof["mac"], login_proof["host"]]
             require(self.identity is None or identity == self.identity, "management identity changed")

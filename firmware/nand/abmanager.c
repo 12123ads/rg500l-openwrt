@@ -5,12 +5,14 @@
 #include "abruntime.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -54,6 +56,14 @@ static int expired(const struct ab_live *l,const char *id,const char *expected)
 {
     if (!pending(l) || l->uptime<300 || strcmp(l->id,id) || strcmp(l->control,expected))
         return -1;
+    if (l->serial>=10) {
+        /* No overlay or marker is needed to return an unconfirmed field A.
+         * The reverse transition never programs either slot's firmware. */
+        if (l->serial<AB_RESIDENT_MIN || l->active || l->rollback ||
+            ab_control(l,"0e0600000f000100"))
+            return -1;
+        return ab_restart();
+    }
     char next[17];
     memcpy(next,l->control,sizeof(next));
     next[8*l->active+3]='6';
@@ -97,18 +107,27 @@ static int expired(const struct ab_live *l,const char *id,const char *expected)
 static int seed(const struct ab_live *l, const struct ab_package *p, const struct ab_txn *t)
 {
     const char *mode;
-    if (pending(l) && ab_retrial(l,p,t)!=1) {
+    if (p->r.version==2) {
+        if (l->rollback || !ab_factory_slots(l->control,'a'+l->active)) return -1;
+        mode=ab_seed_mode(t,&p->r,'a'+l->active,l->id,l->control,0);
+        if (mode) {
+            printf("%s %s %s\n",mode,t->batch,t->config_sha256);
+            return 0;
+        }
+        /* A provisioned target needs its bound seed for the first import.
+         * An installed root uses its own applied marker across later boots. */
+    } else if (pending(l)) {
         mode=ab_seed_mode(t,&p->r,'a'+l->active,l->id,l->control,l->rollback);
         if (!mode)
             return -1;
         printf("%s %s %s\n",mode,t->batch,t->config_sha256);
-    } else {
-        char batch[33],digest[65];
-        if (l->rollback || (!pending(l) && strcmp(l->state,"confirmed") && strcmp(l->state,"recovery")) ||
-            ab_applied(batch,digest) || strcmp(batch,p->r.batch))
-            return -1;
-        printf("installed %s %s\n",batch,digest);
+        return 0;
     }
+    char batch[33],digest[65];
+    if (l->rollback || (p->r.version!=2 && strcmp(l->state,"confirmed") && strcmp(l->state,"recovery")) ||
+        ab_applied(batch,digest) || strcmp(batch,p->r.batch))
+        return -1;
+    printf("installed %s %s\n",batch,digest);
     return 0;
 }
 
@@ -157,8 +176,7 @@ int ab_download(const struct ab_live *l,const struct ab_package *p,int reserve)
         !ab_txn_matches(&t,&p->r) || !idle() || ab_download_ready(l) || ab_services(l))
         return -1;
     int first=first_a(l,&t);
-    if (first ? ab_check_old_b(l) :
-        (strcmp(t.phase,"complete") || ab_check_peer(l,&p->r)))
+    if (!first && (strcmp(t.phase,"complete") || ab_peer_receipt(l,&p->r,t.config_sha256)))
         return -1;
     if (!reserve)
         return 0;
@@ -170,24 +188,27 @@ int ab_download(const struct ab_live *l,const struct ab_package *p,int reserve)
 
 int ab_status(const struct ab_live *l,const struct ab_package *p)
 {
-    struct ab_txn t;
-    if (ab_txn_read(AB_STATE,&t))
-        return -1;
-    unsigned matched=0,diff;
-    int complete=!strcmp(t.phase,"complete");
-    if (!l->rollback && !pending(l) && !ab_prepare_io(l,&p->r,&diff)) {
-        matched=16-__builtin_popcount(diff & 0x7000U);
-        if (matched==16 && (!complete || !ab_txn_matches(&t,&p->r) ||
-            strcmp(l->state,"confirmed") || l->control[5]!='1' || l->control[13]!='1' ||
-            ab_peer_receipt(l,&p->r,t.config_sha256)))
-            matched=15;
-    }
+    struct ab_txn t={0};
+    int recorded=!ab_txn_read(AB_STATE,&t);
+    if (!recorded && p->r.version!=2) return -1;
+    if (p->r.version==2 && !ab_txn_matches(&t,&p->r)) recorded=0;
+    const char *phase=recorded?t.phase:"unknown";
+    const char *evidence=recorded?"receipt":"none";
+    if (recorded && p->r.version==2 && !strcmp(t.purpose,AB_RESIDENT_PURPOSE)) {
+        evidence="seed";
+        if (!l->active && !strcmp(l->state,"confirmed") && l->control[5]=='1')
+            phase="confirmed";
+    } else if (recorded && p->r.version==2 && ab_factory_seed(&t)) evidence="seed";
+    int incomplete=!strcmp(phase,"complete") &&
+        (!ab_txn_matches(&t,&p->r) ||
+         (p->r.version!=2 && (strcmp(l->state,"confirmed") || l->control[5]!='1' || l->control[13]!='1')) ||
+         ab_peer_receipt(l,&p->r,t.config_sha256));
     printf("{\"result\":\"ok\",\"model\":8,\"active\":\"%c\",\"state\":\"%s\","
            "\"control\":\"%s\",\"serial\":%u,\"batch\":\"%s\",\"phase\":\"%s\","
-           "\"matched_pairs\":%u,\"online_upgrade\":false,\"pair\":null,"
+           "\"matched_pairs\":null,\"evidence\":\"%s\",\"online_upgrade\":false,\"pair\":null,"
            "\"trust\":\"verified\",\"reason\":\"%s\"}\n",
-           'a'+l->active,l->state,l->control,l->serial,l->batch,t.phase,matched,
-           !strcmp(t.phase,"failed")?"failed":complete && matched!=16?"incomplete":"");
+           'a'+l->active,l->state,l->control,l->serial,l->batch,phase,evidence,
+           !strcmp(phase,"failed")?"failed":incomplete?"incomplete":"");
     return 0;
 }
 
@@ -195,6 +216,36 @@ static int reconcile(const struct ab_live *l,const struct ab_package *p,const st
 {
     if (l->rollback)
         return -1;
+    if (p->r.version==2) {
+        if (!ab_factory_slots(l->control,'a'+l->active))
+            return -1;
+        if (!l->active && l->serial>=AB_RESIDENT_MIN) {
+            /* A missing or damaged seed must never fall through to S99's
+             * automatic mirror/repair of an independently confirmed old B. */
+            if (!ab_txn_matches(t,&p->r)) return -1;
+            if (!strcmp(t->purpose,AB_RESIDENT_PURPOSE)) {
+                if (strcmp(l->control+8,"0e000100")) return -1;
+                if (pending(l)) return 0;
+                if (strcmp(l->state,"confirmed") || memcmp(l->control+4,"0100",4)) return -1;
+                return !count(l,0) ? 0 : ab_factory_control(l,AB_RESIDENT_GOOD);
+            }
+            /* The last-attempt selector with a pristine successful B is
+             * reserved for host confirmation, even if a foreign OTA seed
+             * was copied into this overlay. */
+            if (pending(l) || (l->control[5]=='0' && !ab_seed_mode(t,&p->r,'a',l->id,l->control,0)))
+                return -1;
+        }
+        if (l->control[8*l->active+5]=='0')
+            return ab_complete(l,p);
+        if (strcmp(l->state,"confirmed") && strcmp(l->state,"recovery")) return -1;
+        if (count(l,1-l->active)>3)
+            return ab_fault(l,p);
+        if (!count(l,l->active)) return 0;
+        char next[17];
+        strcpy(next,l->control);
+        next[8*l->active+3]='0';
+        return ab_factory_control(l,next);
+    }
     if (pending(l))
         return l->uptime<240 && clear_path(EXPIRED) ? ab_complete(l,p) : -1;
     if (!strcmp(t->phase,"failed") || !strcmp(t->phase,"writing") ||
@@ -214,9 +265,9 @@ static int reconcile(const struct ab_live *l,const struct ab_package *p,const st
         return -1;
     if (count(l,1-l->active)>3)
         return ab_fault(l,p);
-    if (count(l,l->active)<3)
+    if (!count(l,l->active))
         return 0;
-    if (l->uptime<310 || ab_services(l) || ab_check_peer(l,&p->r))
+    if (ab_services(l))
         return -1;
     char next[17];
     memcpy(next,l->control,sizeof(next));
@@ -224,61 +275,99 @@ static int reconcile(const struct ab_live *l,const struct ab_package *p,const st
     return ab_control(l,next);
 }
 
-static int dispatch(int argc,char **argv,const struct ab_live *l,const struct ab_package *p)
+static int archive_op(const char *op)
+{
+    return !strcmp(op,"apply-archive") || !strcmp(op,"check-archive");
+}
+
+/* Allow cancellation during archive intake. Once a writer enters the
+ * transaction, losing the originating terminal must not interrupt a write. */
+static int protect_writer(void)
+{
+    return signal(SIGHUP,SIG_IGN)==SIG_ERR || signal(SIGINT,SIG_IGN)==SIG_ERR ||
+           signal(SIGTERM,SIG_IGN)==SIG_ERR;
+}
+
+static int upgrade_request(const char *op,const struct ab_live *l,const struct ab_package *p,
+                           const struct ab_txn *t,const struct ab_package *desired)
+{
+    if (desired->r.version==2 && (l->serial<10 || ab_check_endc(desired->r.endc))) {
+        fprintf(stderr,"RG-AB modem ENDC unavailable or different from signed vendor_info\n");
+        return -1;
+    }
+    /* The factory image test returns before checking slot success or
+     * preparing configuration. Every actual submission checks them anew. */
+    if (!strcmp(op,"check-archive")) return 0;
+    if (l->control[8*l->active+5]!='1' ||
+        (strcmp(l->state,"confirmed") && (p->r.version!=2 || strcmp(l->state,"recovery"))) ||
+        (p->r.version!=2 && (strcmp(t->phase,"complete") || !ab_txn_matches(t,&p->r))))
+        return -1;
+    if (!strcmp(op,"apply-archive") && protect_writer()) return -1;
+    return ab_plan(l,p,desired,"upgrade",strcmp(op,"check")!=0);
+}
+
+static int dispatch(int argc,char **argv,const struct ab_live *l,const struct ab_package *p,
+                    const struct ab_txn *t,const struct ab_package *staged)
 {
     const char *op=argv[1];
-    struct ab_txn t;
-    if (ab_txn_read(AB_STATE,&t))
-        return -1;
     if (argc==2 && !strcmp(op,"check-seed"))
-        return seed(l,p,&t);
+        return seed(l,p,t);
     if (l->rollback || !idle())
         return -1;
     if (argc==2) {
         if (!strcmp(op,"status"))
             return ab_status(l,p);
         if (!strcmp(op,"reconcile"))
-            return reconcile(l,p,&t);
+            return reconcile(l,p,t);
         if (!strcmp(op,"check-download") || !strcmp(op,"reserve-download"))
             return ab_download(l,p,!strcmp(op,"reserve-download"));
     }
+    if (argc==4 && !strcmp(op,"confirm-resident") && !strcmp(argv[2],p->r.manifest_sha256) &&
+        !strcmp(argv[3],l->id))
+        return ab_confirm_resident(l,&p->r,t);
     if (argc==4 && !strcmp(op,"finish-bootstrap") && !strcmp(argv[2],l->batch) &&
-        !strcmp(argv[3],l->id) && first_a(l,&t) && !strcmp(l->control,"0f0201000e000100") &&
+        !strcmp(argv[3],l->id) && first_a(l,t) && !strcmp(l->control,"0f0201000e000100") &&
         !ab_download(l,p,0) && !download_session(l,0))
         return ab_plan(l,p,p,"mirror",1);
     if (argc==3 && !strcmp(op,"resume"))
-        return ab_resume(l,p,argv[2]);
-    if (argc!=3 || (strcmp(op,"apply") && strcmp(op,"check")) || strcmp(argv[2],AB_DROP) ||
-        strcmp(t.phase,"complete") || !ab_txn_matches(&t,&p->r))
+        return p->r.version==2 ? -1 : ab_resume(l,p,argv[2]);
+    if (staged) return l->serial>=10 ? upgrade_request(op,l,p,t,staged) : -1;
+    if (argc!=3 || (strcmp(op,"apply") && strcmp(op,"check")) || strcmp(argv[2],AB_DROP))
         return -1;
     struct ab_package desired;
-    if (ab_load(AB_DROP,&desired))
-        return -1;
-    int result=ab_plan(l,p,&desired,"upgrade",!strcmp(op,"apply"));
+    if (ab_load(AB_DROP,&desired)) return -1;
+    int rc=upgrade_request(op,l,p,t,&desired);
     ab_close_payloads(&desired.f);
-    return result;
+    return rc;
 }
 
-static int locked(int argc,char **argv)
+static int locked(int argc,char **argv,const struct ab_package *staged)
 {
     struct ab_live l;
     if (ab_live_read(&l) || l.active>1 || !ab_uuid(l.id))
         return -1;
     if (argc==4 && !strcmp(argv[1],"timeout"))
         return expired(&l,argv[2],argv[3]);
+    struct ab_txn t={0};
+    if (ab_txn_read(AB_STATE,&t) && l.serial<10)
+        return -1;
+    int import=argc==2 && !strcmp(argv[1],"check-seed");
+    if (l.rollback && !(import && pending(&l)))
+        return -1;
+    /* Only a writer consumes cached images. ab_plan opens its own signed
+     * payloads after the transaction and slot checks have passed. */
+    int resume=argc==3 && !strcmp(argv[1],"resume");
+    if (resume && l.serial>=10) return -1;
     struct ab_package p;
-    if (ab_load(AB_CURRENT,&p))
+    if (resume ? ab_load(AB_CURRENT,&p) : ab_verify_cached_manifest(AB_CURRENT,AB_KEY,&p.r))
         return -1;
     int rc=-1;
-    if (l.serial==p.r.serial && !strcmp(l.batch,p.r.batch)) {
-        int import=argc==2 && !strcmp(argv[1],"check-seed");
-        /* Pending ab_complete checks ACTIVE in healthy or ab_retrial. */
-        int defer=argc==2 && !strcmp(argv[1],"reconcile") && pending(&l);
-        if (l.rollback ? import && pending(&l) :
-            import ? !ab_check_seed(&l,&p.r) : defer || !ab_check_active(&l,&p.r))
-            rc=dispatch(argc,argv,&l,&p);
-    }
-    ab_close_payloads(&p.f);
+    int confirming=p.r.version!=2 && argc==2 && !strcmp(argv[1],"reconcile") && pending(&l);
+    if (l.serial==p.r.serial && !strcmp(l.batch,p.r.batch) &&
+        (l.rollback || confirming || !ab_check_seed(&l,&p.r)))
+        rc=dispatch(argc,argv,&l,&p,&t,staged);
+    if (resume)
+        ab_close_payloads(&p.f);
     return rc;
 }
 
@@ -295,9 +384,11 @@ static int boot_lock(int fd,const char *marker)
     if (close(in) || clock_gettime(CLOCK_BOOTTIME,&now))
         return -1;
     time_t end;
-    if (n==8 && !memcmp(state,"pending\n",8))
-        end=240;
-    else if ((n==10 && !memcmp(state,"confirmed\n",10)) ||
+    if (n==8 && !memcmp(state,"pending\n",8)) {
+        struct ab_live live;
+        if (ab_live_read(&live)) return -1;
+        end=live.serial>=10 ? now.tv_sec+30 : 240;
+    } else if ((n==10 && !memcmp(state,"confirmed\n",10)) ||
              (n==9 && !memcmp(state,"recovery\n",9)))
         end=now.tv_sec+30;
     else
@@ -321,12 +412,25 @@ static int boot_lock(int fd,const char *marker)
     return -1;
 }
 
+enum lock_use { WRITER, READER };
+
+static int readonly_preflight(void)
+{
+    /* Read-only opens alone can dirty access times on persistent files.
+     * fstools mounts both the writable overlay and its upper with noatime. */
+    struct statvfs root,upper;
+    struct statfs tmp;
+    return !statvfs("/",&root) && (root.f_flag&(ST_RDONLY|ST_NOATIME)) &&
+           !statvfs("/overlay",&upper) && (upper.f_flag&(ST_RDONLY|ST_NOATIME)) &&
+           !statfs("/tmp",&tmp) && tmp.f_type==TMPFS_MAGIC;
+}
+
 /* Linux record locks are independent of flock. Announce a waiting writer
  * before draining readers so a stream of status requests cannot starve it. */
-static int maintenance_lock(int fd,int observer,int timer,int boot,const char *marker)
+static int maintenance_lock(int fd,enum lock_use use,int timer,int boot,const char *marker)
 {
     struct flock gate={.l_type=F_WRLCK,.l_whence=SEEK_SET};
-    if (observer) {
+    if (use==READER) {
         if (flock(fd,LOCK_SH|LOCK_NB) || fcntl(fd,F_GETLK,&gate))
             return -1;
         return gate.l_type==F_UNLCK ? 0 : -1;
@@ -338,27 +442,93 @@ static int maintenance_lock(int fd,int observer,int timer,int boot,const char *m
     return flock(fd,LOCK_EX|(timer?0:LOCK_NB));
 }
 
+static int slot_lock(enum lock_use use,int timer,int boot)
+{
+    int fd=open(AB_LOCK,(use==WRITER?O_RDWR:O_RDONLY)|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    if (fd<0) return -1;
+    struct stat s;
+    if (fstat(fd,&s) || s.st_mode!=(S_IFREG|0600) || s.st_uid || s.st_nlink!=1 ||
+        maintenance_lock(fd,use,timer,boot,"/tmp/rg500l-resident-state")) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int run_locked(int argc,char **argv,const struct ab_package *staged)
+{
+    const char *op=argv[1];
+    int reader=!strcmp(op,"status") || !strcmp(op,"check") || !strcmp(op,"check-archive") ||
+               !strcmp(op,"check-download") || !strcmp(op,"check-seed");
+    int lock=slot_lock(reader?READER:WRITER,argc==4 && !strcmp(op,"timeout"),
+                       argc==2 && !strcmp(op,"reconcile"));
+    if (lock<0) return -1;
+    int rc=(reader || staged || !protect_writer()) ? locked(argc,argv,staged) : -1;
+    return close(lock) || rc ? -1 : 0;
+}
+
+/* Immutable, common inode for the staging memory budget. Network reception
+ * must not hold the slot lock needed by boot confirmation or recovery. */
+static int intake_lock(void)
+{
+    int fd=open("/rom/usr/sbin/rg-ab",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    struct stat st;
+    if (fd>=0 && (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid || (st.st_mode&0077) ||
+                  flock(fd,LOCK_EX|LOCK_NB))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int receiver_ready(void)
+{
+    int lock=slot_lock(READER,0,0);
+    if (lock<0) return -1;
+    struct ab_live l;
+    struct ab_release current;
+    int rc=ab_live_read(&l) || l.active>1 || !ab_uuid(l.id) || l.serial<10 || l.rollback ||
+           !idle() || ab_verify_cached_manifest(AB_CURRENT,AB_KEY,&current) ||
+           ab_check_seed(&l,&current);
+    return close(lock) || rc ? -1 : 0;
+}
+
+static int archive_command(int argc,char **argv)
+{
+    if (argc!=3) return -1;
+    if (!strcmp(argv[1],"check-archive") && !readonly_preflight()) {
+        fprintf(stderr,"RG-AB preflight needs tmpfs /tmp and read-only or noatime state mounts\n");
+        return -1;
+    }
+    int guard=intake_lock();
+    if (guard<0) {
+        fprintf(stderr,"RG-AB archive receiver busy or unavailable\n");
+        return -1;
+    }
+    int rc=-1;
+    if (!receiver_ready()) {
+        struct ab_package desired;
+        char dir[AB_STAGE_PATH];
+        int root=ab_load_archive(argv[2],dir,&desired);
+        if (root>=0) {
+            rc=run_locked(argc,argv,&desired);
+            ab_close_payloads(&desired.f);
+            if (close(root)) rc=-1;
+        } else {
+            fprintf(stderr,"RG-AB could not receive and verify the signed archive\n");
+        }
+    }
+    return close(guard) || rc ? -1 : 0;
+}
+
 int main(int argc,char **argv)
 {
-    if (argc<2 || argc>4 || geteuid() || getpid()==1)
-        return 1;
+    if (argc<2 || argc>4 || geteuid() || getpid()==1) return 1;
+    /* All helpers are direct children. Retain their status until waitpid,
+     * even when a service launched the CLI with SIGCHLD ignored. */
+    if (signal(SIGCHLD,SIG_DFL)==SIG_ERR) return 1;
     umask(077);
-    int observer=!strcmp(argv[1],"status") || !strcmp(argv[1],"check") ||
-                 !strcmp(argv[1],"check-download") || !strcmp(argv[1],"check-seed");
-    int timer=argc==4 && !strcmp(argv[1],"timeout");
-    int boot=argc==2 && !strcmp(argv[1],"reconcile");
-    int lock=open(AB_LOCK,(observer?O_RDONLY:O_RDWR)|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
-    struct stat s;
-    if (lock<0 || fstat(lock,&s) || s.st_mode!=(S_IFREG|0600) || s.st_uid || s.st_nlink!=1 ||
-        maintenance_lock(lock,observer,timer,boot,"/tmp/rg500l-resident-state"))
-        return 1;
-    if (!observer && (signal(SIGHUP,SIG_IGN)==SIG_ERR || signal(SIGINT,SIG_IGN)==SIG_ERR ||
-                      signal(SIGTERM,SIG_IGN)==SIG_ERR))
-        return 1;
-    int rc=locked(argc,argv);
-    if (close(lock) || rc) {
-        fprintf(stderr,"RG-AB refused or incomplete\n");
-        return 1;
-    }
-    return 0;
+    int rc=archive_op(argv[1]) ? archive_command(argc,argv) : run_locked(argc,argv,NULL);
+    if (rc) fprintf(stderr,"RG-AB refused or incomplete\n");
+    return !!rc;
 }

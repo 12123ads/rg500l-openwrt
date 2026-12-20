@@ -12,6 +12,9 @@ import unittest
 from firmware import WORK, abrelease, abupdate, mtdpolicy, ubi, upgrade
 
 
+VENDOR_INFO = b"PLATFORM=mt6890\r\nQL_ENDC=ENDC_211028\r\n"
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -85,7 +88,8 @@ int main(int argc, char **argv) {
     struct ab_payloads files;
     int retain = argc == 5;
     int rc = retain ? ab_verify_open(argv[1], argv[2], &out, &files) :
-        (argc == 4 ? ab_verify_manifest : ab_verify)(argv[1], argv[2], &out);
+        (argc == 3 ? ab_verify : !strcmp(argv[3], "cached") ? ab_verify_cached_manifest :
+         ab_verify_manifest)(argv[1], argv[2], &out);
     if (rc == -1) return 1;
     if (rc) return 2;
     if (retain) {
@@ -93,11 +97,11 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 2; i++)
             for (int j = 0; j < 16; j++) {
                 int fd = files.fd[i][j];
-                if (j < 12 || j > 14) {
+                struct ab_region *r = &out.slots[i].regions[j];
+                if (r->kind == AB_CLONE || r->kind == AB_PINNED) {
                     if (fd != -1) return 4;
                     continue;
                 }
-                struct ab_region *r = &out.slots[i].regions[j];
                 char hash[65];
                 if (fcntl(fd, F_GETFD) != FD_CLOEXEC ||
                     ab_sha256_fd(fd, r->length, hash) || strcmp(hash, r->sha256) ||
@@ -143,12 +147,14 @@ exec {command} "$@"
         put(self.tree / "manifest.json", data)
         put(self.tree / "manifest.sig", upgrade.sign(data, self.secret))
 
-    def check(self, good=False, previous=False, record=None, replace=None):
+    def check(self, good=False, previous=False, record=None, replace=None, cached=False, destination=None):
         args = ["qemu-aarch64", self.binary, self.tree, self.public]
-        if previous:
+        if cached:
+            args.append("cached")
+        elif previous:
             args.append("previous")
         if replace:
-            args.extend([replace, self.tree / "a" / upgrade.BOOT])
+            args.extend([replace, destination or self.tree / "a" / upgrade.BOOT])
         run = subprocess.run(args, capture_output=True, timeout=10)
         self.assertEqual(run.returncode, 0 if good else 1, run.stderr)
         if good:
@@ -158,17 +164,86 @@ exec {command} "$@"
                 str(rec["slots"]["b"]["root_lebs"]), sha(self.payloads["a", upgrade.BOOT])])
 
     @classmethod
-    def produce(cls, batch="ab"*16):
+    def produce(cls, batch="ab"*16, *, serial=8, payloads=None):
         slots = [abrelease.Candidate(
             abupdate.Bundle(s, *(cls.payloads[s, f] for f in abupdate.NAMES)),
             sha(s.encode()), "d"*64, s.encode()*(24*ubi.LEB)) for s in "ab"]
-        return abrelease.record(8, batch, slots, cls.pins)
+        return abrelease.record(serial, batch, slots, cls.pins, payloads,
+                                vendor_info=VENDOR_INFO if serial >= 10 else None)
 
     def test_payload_descriptors(self):
         replacement = self.d / "new-boot"
         put(replacement, b"other")
         self.check(True, replace=replacement)
         self.check()
+
+    def test_v2_shared_descriptors_and_previous(self):
+        put(self.tree / "vendor_info", VENDOR_INFO)
+        files = {pattern.replace("*", ""): base.encode() for base, pattern in abrelease.OTA_NAMES.items()}
+        payload = self.tree / "payload"
+        payload.mkdir(0o700)
+        for name, blob in files.items():
+            put(payload / name, blob)
+        raw = self.produce(serial=2147483647, payloads=files)
+        rec = json.loads(raw)
+        self.sign(raw)
+        self.check(True, record=rec, cached=True)
+        replacement = self.d / "replaced-payload"
+        put(replacement, b"bad")
+        self.check(True, record=rec, replace=replacement, destination=payload / "tee.img")
+        self.check()
+        put(payload / "tee.img", b"tee")
+        put(payload / "unexpected.img", b"x")
+        self.check()
+        shutil.rmtree(payload)
+        self.check(cached=True)
+        (self.tree / "vendor_info").unlink()
+        for slot in "ab":
+            shutil.rmtree(self.tree / slot)
+        self.check(True, previous=True, record=rec)
+
+    def test_v2_source_binding(self):
+        put(self.tree / "vendor_info", VENDOR_INFO)
+        clones = self.produce(serial=10)
+        self.sign(clones)
+        self.check(True, record=json.loads(clones))
+        raw = self.produce(serial=10, payloads={"modem-fw.img": b"firmware"})
+        payload = self.tree / "payload"
+        payload.mkdir(0o700)
+        put(payload / "modem-fw.img", b"firmware")
+        rec = json.loads(raw)
+        self.sign(raw)
+        self.check(True, record=rec)
+        for slot in "ab":
+            shutil.rmtree(self.tree / slot)
+        shutil.rmtree(payload)
+        (self.tree / "vendor_info").unlink()
+        for index, key, value in [(0, "kind", "pinned"), (0, "length", 1),
+                                  (2, "name", "dsp.img"), (2, "name", "modem/../bad.img"),
+                                  (2, "name", "modem" + "x"*86 + ".img"), (2, "kind", "clone"),
+                                  (2, "length", 2), (2, "sha256", "0"*64),
+                                  (12, "kind", "payload")]:
+            with self.subTest(index=index, key=key, value=value):
+                wrong = copy.deepcopy(rec)
+                slots = "a" if index == 2 and key in ("length", "sha256") else "ab"
+                for slot in slots:
+                    wrong["slots"][slot]["regions"][index][key] = value
+                self.sign(canonical(wrong))
+                self.check(previous=True)
+        for serial, fmt in [(9, abrelease.FORMAT_V2), (10, abrelease.FORMAT)]:
+            self.sign(canonical(dict(rec, serial=serial, format=fmt)))
+            self.check(previous=True)
+
+    def test_resigned_vendor_mode(self):
+        record = json.loads(self.produce(serial=10))
+        for raw in (b"QL_ENDC=ENDC_250101\n", b"QL_ENDC=ENDC_211028\nENDC=ENDC_211028\n",
+                    b"QL_ENDC=ENDC_211028\rX=1", b"X=1\n", b"QL_ENDC=ENDC_211028\n\x00"):
+            with self.subTest(raw=raw):
+                record["vendor_info"].update(sha256=sha(raw), length=len(raw))
+                self.sign(canonical(record))
+                put(self.tree / "vendor_info", raw)
+                self.check()
+                self.check(cached=True)
 
     def test_all_payloads(self):
         for (slot, name), data in self.payloads.items():
@@ -195,6 +270,13 @@ exec {command} "$@"
         data = self.produce()
         self.sign(data)
         self.check(True, record=json.loads(data))
+
+    def test_boot_manifest(self):
+        put(self.tree / "a" / upgrade.BOOT, b"damaged")
+        self.check(True, cached=True)
+        self.check()
+        (self.tree / "manifest.sig").write_bytes(b"invalid")
+        self.check(cached=True)
 
     def test_full_and_previous(self):
         self.check(True)
@@ -226,7 +308,7 @@ exec {command} "$@"
     def test_sizes(self):
         for size in [24, 25, 32, 33]:
             rec = copy.deepcopy(self.record)
-            rec["serial"] = 2147483647
+            rec["serial"] = 9
             for s in rec["slots"].values():
                 s.update(root_lebs=size, data_lebs=940-size)
             self.sign(canonical(rec))

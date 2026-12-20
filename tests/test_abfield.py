@@ -103,6 +103,10 @@ class Field(unittest.TestCase):
                      control="0e0001000f000100")
         verify = lambda row: field._new(self.ctx, row, "b", "complete", 0, self.first)
         self.assertEqual(verify(after), after)
+        receipt = dict(after, matched_pairs=None, evidence="receipt")
+        self.assertEqual(verify(receipt), receipt)
+        with self.assertRaises(ValueError):
+            verify(dict(after, matched_pairs=None))
         for change in (dict(active="a"), dict(serial=7), dict(batch="b"*32),
                        dict(matched_pairs=15), dict(phase="pending"), dict(public_https=False),
                        dict(boot_id=self.first["boot_id"]), dict(config_sha256="a"*64),
@@ -202,10 +206,24 @@ class Field(unittest.TestCase):
             ctx.event(entry + "-writing", phase=phase, boot_id=row["boot_id"], targets=targets)
             ctx.event(entry + "-complete", **result)
             ctx.event(phase + "-dispatched", **result)
+            with patch.object(field, "bind", return_value=ctx), patch.dict(os.environ), \
+                    patch.object(abtransport, "_receipt", return_value=independent):
+                status = field.execute("status", ctx.run)
+                self.assertEqual(status["state"], "incomplete-do-not-replay")
+                self.assertEqual(status["rollback"]["returned_boot_id"], boot(5))
+                if phase == "rollback":
+                    self.assertNotIn("bootstrap", status)
+                else:
+                    self.assertEqual(status["bootstrap"], dict(state="dispatched-unverified", writes=[29, 27]))
+                    log = ctx.journal / ("logs-" + boot(4) + ".json")
+                    saved = log.rename(ctx.run / log.name)
+                    with self.assertRaises(KeyError):
+                        field.execute("status", ctx.run)
+                    saved.rename(log)
         a = dict(self.first, boot_id=boot(6), control="0f0001000e000100")
         b = dict(a, active="b", boot_id=boot(7), control="0e0001000f000100",
                  phase="complete", matched_pairs=16)
-        final = dict(b, boot_id=boot(8), control="0e0001000f010100")
+        final = dict(b, boot_id=boot(8))
         for row in (a, b):
             slot = row["active"]
             ctx.event(slot + "-confirmed", **row)
@@ -283,6 +301,40 @@ class Field(unittest.TestCase):
             self.assertTrue(field._authorized_helper())
             helper.chmod(0o777)
             self.assertFalse(field._authorized_helper())
+
+    def test_replacement_requires_failed_a_and_new_release(self):
+        from types import SimpleNamespace
+        from firmware import abentry, install
+
+        boot = self.first["boot_id"]
+        old = SimpleNamespace(pin="2"*64, release=(dict(batch="b"*32), [SimpleNamespace(boot=b"old")]))
+        source = dict(active="b", control=abentry.FAILED, misc_sha256="3"*64,
+                      boot_id=boot, writes=[])
+        records = {"bootstrap-dispatched": dict(boot_sha256=install.padded_digest(b"old", 32 << 20)),
+                   "rollback-verified": dict(misc_sha256=source["misc_sha256"], boot_id=self.last["boot_id"])}
+        report = dict(state="incomplete-do-not-replay", bootstrap=dict(state="dispatched-unverified"))
+        with patch.object(field, "_status", return_value=report), patch.object(field, "_records", return_value=records):
+            self.assertEqual(field._replacement_origin(self.ctx, old, source)["boot_id"], boot)
+            for change in (dict(boot_id=self.last["boot_id"]), dict(control="0e0001000f010100"),
+                           dict(active="a"), dict(misc_sha256="4"*64)):
+                with self.assertRaises(ValueError):
+                    field._replacement_origin(self.ctx, old, dict(source, **change))
+            records["a-confirmed"] = {}
+            with self.assertRaises(ValueError):
+                field._replacement_origin(self.ctx, old, source)
+
+    def test_a_only_stops_before_mirror(self):
+        from firmware import abaccept
+        self.ctx.journal.mkdir(mode=0o700)
+        returned = dict(self.last, matched_pairs=None, evidence="receipt")
+        with patch.object(field, "_ready", return_value=self.first), \
+                patch.object(field, "_reboot", return_value=self.first), \
+                patch.object(field, "_download", return_value=returned), \
+                patch.object(field, "_status", return_value={"state": "a-accepted"}), \
+                patch.object(abaccept, "request") as request:
+            field._accept(self.ctx, dict(boot_id="prior"), a_only=True)
+            request.assert_not_called()
+            self.assertEqual(field._records(self.ctx)["a-accepted"], returned)
 
     def test_missing_lab(self):
         with patch.object(field, "_usb") as usb, self.assertRaises((OSError, ValueError)):

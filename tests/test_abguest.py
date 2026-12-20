@@ -71,7 +71,7 @@ static const char *roots[2] = {{ "unused", "{refs[1]}" }};
             subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Os", *flags,
                             "-I", tmp, "-I", include, "-c", SRC / "abcycle.c", "-o", tmp / "init.o"],
                            check=True, env=env, timeout=30)
-            sources = ("abtxn.c", "abcache.c", "abflow.c", SRC / "abvirtual.c")
+            sources = ("abtxn.c", "abcache.c", "abarchive.c", "abinput.c", "abflow.c", SRC / "abvirtual.c")
             abbuild.manager(tmp, "abmanager.c", sources=sources, flags=flags)
             # User-mode emulation must never reach a host block device.
             result = subprocess.run(["qemu-aarch64", tmp / "rg-ab", "status"],

@@ -1,12 +1,16 @@
 """No ADB or physical flash. Test the device profile and native firmware invariants."""
 import hashlib
 import json
+import os
+from pathlib import Path
 import shutil
 import struct
 import subprocess
 import unittest
+import tempfile
+from unittest.mock import patch
 
-from firmware import HERE, PRIVATE, WORK, prepare, root, ubi, vendor
+from firmware import HERE, PRIVATE, WORK, identity, prepare, root, ubi, vendor
 from kernel import mtk
 
 MODEM = HERE / "packages/rg500l-modem/files"
@@ -69,6 +73,47 @@ class Profile(unittest.TestCase):
             self.assertEqual(proc.returncode,1)
 
 
+class TrialIdentity(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory(dir=WORK)))
+        self.private = self.temp / "private/firmware"
+        for key, path in (("PRIVATE", self.private), ("TOP", self.temp), ("WORK", self.temp)):
+            self.enterContext(patch.object(identity, key, path))
+        self.enterContext(patch.dict(os.environ))
+        identity.trial_secret.cache_clear()
+        self.addCleanup(identity.trial_secret.cache_clear)
+        self.addCleanup(os.umask, os.umask(0o077))
+
+        shadow = self.temp / "openwrt/package/base-files/files/etc/shadow"
+        shadow.parent.mkdir(parents=True)
+        shadow.write_bytes(b"root:!:0:0:99999:7:::\ndaemon:!:0:0:99999:7:::\n")
+
+    def test_trial_keeps_only_the_ssh_identity(self):
+        os.environ["RG500L_TRIAL_SECRET"] = "ephemeral-trial-test"
+        identity.provision()
+        overlay = self.temp / "openwrt/files/etc"
+        self.assertEqual({p.name for p in self.private.iterdir()}, {"admin"})
+        self.assertNotIn("RG500L_TRIAL_SECRET", os.environ)
+        content = (overlay / "shadow").read_bytes()
+        self.assertIn(b"daemon:!:", content)
+        self.assertNotIn(b"ephemeral-trial-test", content)
+        salt = content.split(b"$")[2]
+        expected = subprocess.check_output(["openssl", "passwd", "-6", "-salt", salt, "-stdin"],
+                                           input=b"ephemeral-trial-test\n").strip()
+        self.assertEqual(content.split(b":")[1], expected)
+        public = (overlay / "dropbear/authorized_keys").read_bytes()
+        identity.provision()
+        self.assertEqual((overlay / "dropbear/authorized_keys").read_bytes(), public)
+
+    def test_bad_trial_secret_does_not_create_credentials(self):
+        for value in ("", "prefix\nextra", "x" * 257):
+            with self.subTest(size=len(value)), self.assertRaises(ValueError):
+                os.environ["RG500L_TRIAL_SECRET"] = value
+                identity.provision()
+        self.assertFalse(self.private.exists())
+        self.assertFalse((self.temp / "openwrt/files/etc/shadow").exists())
+
+
 class Network(unittest.TestCase):
     def test_apn_and_address_validation(self):
         src=SESSION.read_text()
@@ -88,7 +133,7 @@ class Network(unittest.TestCase):
         stub="""
 cat() { echo ready; }
 call() { echo "$SIM"; }
-timeout() { echo "MIPC_NW_REGISTER_STATE_$NW"; }
+check_network() { echo "MIPC_NW_REGISTER_STATE_$NW"; }
 work=test
 roaming=$3
 registered && echo ONLINE || echo "$reason"

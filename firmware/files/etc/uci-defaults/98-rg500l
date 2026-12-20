@@ -18,17 +18,26 @@ set dhcp.usb.dhcpv4='server'
 set dhcp.usb.start='100'
 set dhcp.usb.limit='25'
 set dhcp.usb.leasetime='10m'
-add_list dhcp.usb.dhcp_option='3'
-add_list dhcp.usb.dhcp_option='6'
 set firewall.usb=zone
 set firewall.usb.name='usb'
 set firewall.usb.input='ACCEPT'
 set firewall.usb.output='ACCEPT'
 set firewall.usb.forward='REJECT'
 add_list firewall.usb.network='usb'
-set dropbear.@dropbear[0].PasswordAuth='off'
-set dropbear.@dropbear[0].RootPasswordAuth='off'
 UCI
+if [ ! -e /rom/etc/rg500l/model ]; then
+	uci -q delete dropbear.@dropbear[0].DirectInterface
+	uci -q delete dropbear.@dropbear[0].Interface
+	uci set dropbear.@dropbear[0].PasswordAuth='on'
+	uci set dropbear.@dropbear[0].RootPasswordAuth='on'
+	uci set dropbear.@dropbear[0].RootLogin='on'
+	uci -q delete firewall.rg_no_lan_web
+	uci set firewall.rg_no_wan_management=rule
+	uci set firewall.rg_no_wan_management.src='wan'
+	uci set firewall.rg_no_wan_management.proto='tcp'
+	uci set firewall.rg_no_wan_management.dest_port='22 80 443'
+	uci set firewall.rg_no_wan_management.target='DROP'
+fi
 uci -q delete network.wan6
 uci -q delete network.wan
 if [ -x /lib/netifd/proto/rg500l.sh ]; then
@@ -36,8 +45,25 @@ if [ -x /lib/netifd/proto/rg500l.sh ]; then
 	uci set network.wan.proto='rg500l'
 	uci set network.wan.iptype='3'
 	uci set network.wan.roaming='0'
-	[ -x /opt/rg500l/vendor/usr/bin/ql_datacall ] || uci set network.wan.auto='0'
 fi
+if [ -x /opt/rg500l/vendor/usr/bin/ql_datacall ] && [ "$(uci -q get network.wan.proto)" = rg500l ]; then
+	# Keep USB separate from LAN. Follow the WAN zone across modem redials.
+	uci -q batch <<'UCI'
+add_list dhcp.usb.dhcp_option='3,192.168.77.1'
+add_list dhcp.usb.dhcp_option='6,192.168.77.1'
+set firewall.usb_wan=forwarding
+set firewall.usb_wan.src='usb'
+set firewall.usb_wan.dest='wan'
+set firewall.usb_wan.family='ipv4'
+UCI
+else
+	# A management-only image must not take over the host's default route.
+	uci -q get network.wan >/dev/null && uci set network.wan.auto='0'
+	uci add_list dhcp.usb.dhcp_option='3'
+	uci add_list dhcp.usb.dhcp_option='6'
+fi
+# The model profile resolves device identity after the restore transaction.
+[ ! -e /rom/etc/rg500l/model ] || exit 0
 for p in eth0 eth1; do
 	[ -r /etc/rg500l/"$p" ] || continue
 	uci set network."$p"=device

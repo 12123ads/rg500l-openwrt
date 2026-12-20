@@ -18,6 +18,15 @@ KERNEL=WORK/"installed-kernel"
 def compile_kernel(volume, rootfs):
     kdir=image.kernel_dir()
     native=kdir/"linux-6.18.67"
+    data = (native / "arch/arm64/boot/Image").read_bytes()
+    require(image.USB_FFS.issubset(image.image_config(data)), "missing development USB support")
+    require(image.RESTART_LAB not in data, "RAM-only normal restart kernel")
+    require(image.SIM_PROPERTY not in data, "RAM-only SIM metadata build")
+    require(image.USB3_LAB not in data, "RAM-only USB3 build cannot supply the NAND kernel")
+    require(b"mt6890_ppe_xmit" not in data,
+            "RAM-only PPE build cannot supply the NAND kernel")
+    require(b"rg500l,radio-thermal-lab" not in data,
+            "RAM-only radio thermal build cannot supply the NAND kernel")
     (compiler,)=tuple((TREE/"staging_dir").glob("toolchain-aarch64_*/bin/aarch64-openwrt-linux-gcc"))
     digest=hashlib.sha256(volume).hexdigest()
     user=TREE/"staging_dir/target-aarch64_cortex-a53_musl/usr"
@@ -89,7 +98,7 @@ def build():
     require((rootfs/"opt/rg500l/vendor/usr/bin/ql_datacall").is_file(),"cellular root required")
     require((rootfs/"etc/rg500l-trial").is_file(),"trial guard missing")
     kernel=compile_kernel(volume,rootfs)
-    tree=image.device_tree()
+    tree=image.nand_tree(image.device_tree())
     boot=image.sign(kernel,tree)
     require(image.validated(boot,tree)==kernel,"early kernel mismatch")
     require(root.verify(raw,sig)==digest,"rootfs volume mismatch")

@@ -334,6 +334,9 @@ struct dpmaif_rx_queue {
 #endif
 
 	unsigned int  cur_chn_idx:8;
+#if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
+	unsigned int compact_rx:1;
+#endif
 	unsigned int check_sum:2;
 	int skb_idx;
 
@@ -341,6 +344,19 @@ struct dpmaif_rx_queue {
 	// @mt6297 {
 	unsigned int pit_dp;
 	// @mt6297 }
+#if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
+	/* Bounded compact-PIT diagnostics: counters plus last skipped PIT. */
+	struct {
+		unsigned int compact_cnt;
+		unsigned int bad_index_cnt;
+		unsigned int id_eq_rd_cnt;
+		unsigned int btable0_cnt;
+		unsigned int skb_null_cnt;
+		unsigned int last_pit[4];
+		unsigned int last_id;
+		unsigned int last_rd;
+	} compact_diag;
+#endif
 };
 
 /****************************************************************************

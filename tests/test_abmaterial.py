@@ -49,6 +49,8 @@ int main(int argc, char **argv)
         r->mtd = 27+i*13+j-12;
         strcpy(r->sha256, argv[j-8]);
     }
+    if (!strcmp(argv[7], "active"))
+        return ab_check_active_root(&s, open("installed", O_RDONLY)) ? 1 : 0;
     if (!strcmp(argv[7], "installed"))
         return ab_check_installed(&s, open("installed", O_RDONLY)) ? 1 : 0;
     if (ab_check_payloads(&s, &f, i)) return 1;
@@ -121,7 +123,7 @@ class Material(unittest.TestCase):
         self.r, self.volume = r, volume
         return raw
 
-    def check(self, raw, *, valid=False, installed=False, change=None):
+    def check(self, raw, *, valid=False, installed=False, change=None, active=False):
         d = self.d
         (d / "template").write_bytes(raw)
         hashes = [sha(self.volume), sha(b"offline boot"), sha(b"s"*3680), sha(raw)]
@@ -130,11 +132,11 @@ class Material(unittest.TestCase):
         out = d / "out"
         out.unlink(missing_ok=True)
         result = subprocess.run(["qemu-aarch64", "./check", str(self.r % 2), str(self.r),
-                                 *hashes, "installed" if installed else d / "seed"],
+                                 *hashes, "active" if active else "installed" if installed else d / "seed"],
                                 cwd=d, stdout=subprocess.PIPE, timeout=60)
         self.assertEqual(result.returncode, 0 if valid else 1)
         self.assertFalse(list(d.glob("rg-ab-media.*")))
-        if not valid or installed:
+        if not valid or installed or active:
             self.assertFalse(out.exists())
             return
         image = out.read_bytes()
@@ -167,6 +169,33 @@ class Material(unittest.TestCase):
             stream.seek(2*PEB+2*PAGE)
             stream.write(b"x")
         self.check(raw, installed=True)
+
+    def test_active_root(self):
+        raw = self.template(24)
+        # Keep only one configuration mapping, marked as a UBI copy.
+        image = raw[:27*PEB]
+        vid = 26*PEB+PAGE
+        image[vid+6] = 1
+        struct.pack_into(">I", image, vid+20, PAGE)
+        struct.pack_into(">I", image, vid+32, crc(image[vid+PAGE:vid+2*PAGE]))
+        struct.pack_into(">Q", image, vid+40, 3)
+        struct.pack_into(">I", image, vid+60, crc(image[vid:vid+60]))
+        with (self.d / "installed").open("wb") as stream:
+            stream.write(image)
+            for _ in range(27, 1024):
+                stream.write(pc.ERASED_PEB)
+        self.check(raw, active=True, valid=True)
+        with (self.d / "installed").open("r+b", buffering=0) as stream:
+            for pos in (2*PAGE, 2*PEB+2*PAGE, vid+PAGE, vid+60):
+                stream.seek(pos)
+                stream.write(bytes([image[pos] ^ 1]))
+                self.check(raw, active=True)
+                stream.seek(pos)
+                stream.write(image[pos:pos+1])
+            stream.seek(len(image)+2*PAGE)
+            stream.write(b"x")
+            self.check(raw, active=True, valid=True)
+            self.check(raw, installed=True)
 
     def test_real_tools(self):
         for r in (24, 25, 32):

@@ -1,0 +1,82 @@
+#!/bin/sh
+exec >/dev/console 2>&1
+set -eu
+trap 'echo RG-NATIVE-STOP; poweroff -f' EXIT
+[ "$(cat /proc/1/comm)" = procd ]
+test -f /tmp/rg500l/management-ready
+cmp /rom/etc/rg500l/model /etc/rg500l/model
+test ! -e /sbin/rgfull
+. /rom/lib/rg500l/config.sh
+rg_macs_ok "$RG_MACS"
+cp "$RG_MACS" /tmp/macs
+rg_identity
+cmp "$RG_MACS" /tmp/macs
+echo RG-NATIVE-IDENTITY
+[ "$(uci get network.usb.device)" = usb0 ]
+[ "$(uci get network.wan.proto)" = rg500l ]
+[ -z "$(uci -q get dropbear.@dropbear[0].DirectInterface)" ]
+[ -z "$(uci -q get dropbear.@dropbear[0].Interface)" ]
+[ "$(uci get dropbear.@dropbear[0].PasswordAuth)" = on ]
+[ "$(uci get dropbear.@dropbear[0].RootPasswordAuth)" = on ]
+[ "$(uci get dropbear.@dropbear[0].RootLogin)" = on ]
+[ -z "$(uci -q get firewall.rg_no_lan_web)" ]
+rules=$(nft -n list chain inet rg_management input)
+echo "$rules" | grep -Fq 'iifname "usb0" accept'
+echo "$rules" | grep -Fq 'iifname "br-lan" accept'
+echo "$rules" | grep -Fq 'tcp dport { 22, 80, 443 } drop'
+ubus -v list system | grep -q reboot_download
+ubus call system reboot_download && exit 1
+ubus call system sysupgrade '{}' && exit 1
+/sbin/sysupgrade -F /dev/null && exit 1
+test ! -e /tmp/rg500l-download-started
+if [ -e /rom/etc/rg500l/peer ]; then
+    [ "$(cat /rom/etc/rg500l/peer)" = trial-b ]
+    test ! -e /rom/lib/rg500l/download-check
+    test ! -e /usr/sbin/rg-abhealth
+else
+    usign -V -q -p /rom/etc/rg500l/maintenance.pub -m /usr/sbin/rg-abhealth -x /etc/rg500l/abhealth.sig
+    /usr/sbin/rg-abhealth "$(cat /proc/sys/kernel/random/boot_id)" --reserve-download && exit 1
+    test ! -e /tmp/rg500l-download-started
+fi
+# Older, independently pinned candidates predate the slots page.
+if [ -e /rom/www/luci-static/resources/view/rg500l/slots.js ]; then
+    test -x /rom/usr/libexec/rpcd/rgslots
+    test -s /rom/usr/share/rpcd/acl.d/rgslots.json
+    test -s /rom/usr/share/luci/menu.d/rg500l-slots.json
+    ubus -t 10 wait_for rgslots
+    reply=$(ubus call rgslots status)
+    [ "$(jsonfilter -s "$reply" -e '@.online_upgrade')" = false ]
+    [ "$(jsonfilter -s "$reply" -e '@.result')" != ok ]
+    if ubus call rgslots upgrade; then exit 1; fi
+    echo RG-NATIVE-SLOTS
+fi
+echo RG-NATIVE-GUARD
+for i in $(seq 1 30); do
+    # Wait for wildcard IPv4 listeners on SSH, HTTP and HTTPS.
+    if pidof dropbear >/dev/null && pidof uhttpd >/dev/null &&
+       grep -q ' 00000000:0016 00000000:0000 0A ' /proc/net/tcp &&
+       grep -q ' 00000000:0050 00000000:0000 0A ' /proc/net/tcp &&
+       grep -q ' 00000000:01BB 00000000:0000 0A ' /proc/net/tcp; then
+        listening=yes
+        break
+    fi
+    sleep 1
+done
+[ "${listening:-}" = yes ]
+ubus call network.interface.usb status | grep -q '192.168.77.1'
+test -s /www/luci-static/resources/view/system/flash.js
+if grep -qw rgtest=timer /proc/cmdline; then
+    state=$(cat /tmp/rg500l-resident-state)
+    if [ "$state" = pending ]; then
+        test ! -e /tmp/rg500l-abhealth-started
+        echo RG-NATIVE-TIMER-PENDING
+        trap - EXIT
+        exit 0
+    fi
+    [ "$state" = recovery ]
+    test ! -e /tmp/rg500l-abhealth-started
+    echo RG-NATIVE-RECOVERY
+fi
+echo RG-NATIVE-PASS
+trap - EXIT
+poweroff -f

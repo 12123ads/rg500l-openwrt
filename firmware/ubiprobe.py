@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -26,6 +27,28 @@ NAND = "/nfi@11005000/nand@0"
 PARTITIONS = NAND + "/partitions"
 ENABLED = b"lab kernel: guarded rootfs_a UBI writes enabled"
 RESIDENT_ENABLED = b"RG-RESIDENT factory MTD policy"
+
+# Field-tested ppe-forward boot 24a6c84ce0c28f918fad541f07b3170728a05959ab83a9ccdf485068bce07c5e.
+# Keep its accounting ABI and netfilter hooks together. Serials 8–12 predate PPE.
+PPE_SERIAL = 13
+PPE_PROPERTY = "rg500l,ppe-forward"
+PPE_CONFIG = {"CONFIG_NF_CONNTRACK=m", "CONFIG_NF_FLOW_TABLE=m", "CONFIG_NF_FLOW_TABLE_INET=m",
+              "CONFIG_NFT_FLOW_OFFLOAD=m", "CONFIG_BRIDGE=y"}
+PPE_IMAGE_SHA256 = "6a9298a7e1ecf6cfe87bfbf68de10041811d9923f9405573f9477b0681751788"
+PPE_SOURCE_SHA256 = "86f119232023388b141e44f9f1423fcdb6d0204501320bcd515fa126277ac416"
+PPE_SOURCES = (
+    "drivers/net/ethernet/mediatek/Makefile", "drivers/net/ethernet/mediatek/mtk_eth_soc.c",
+    "drivers/net/ethernet/mediatek/mtk_eth_soc.h", "drivers/net/ethernet/mediatek/mt6890_ppe.c",
+    "drivers/net/ethernet/mediatek/mt6890_foe.h", "drivers/net/ethernet/mediatek/mt6890_probe.h",
+    "drivers/misc/mediatek/ccmni/ccmni.c", "include/linux/mt6890_ppe.h", "include/linux/skbuff.h",
+    "include/net/netfilter/nf_conntrack.h", "net/netfilter/nf_conntrack_core.c",
+    "net/netfilter/nf_flow_table_core.c", "net/netfilter/nf_flow_table_ip.c",
+    "drivers/mtd/nand/raw/mtk_nand.c", "drivers/mtd/nand/ecc-mtk.c",
+)
+PPE_MODULE_SHA256 = {
+    "nf_conntrack.ko": "30debe2bdfabff2999792d40fd2c033903d3bf31ce5522315bd0424d2c5a5b50",
+    "nf_flow_table.ko": "957c1cd02d58d4dccb3fa914dfefd1eac2e73b9ad59868fdb77138a01f868f84",
+}
 
 
 def fixed_volume(raw):
@@ -115,7 +138,7 @@ def tree(phase, *, policy=None, kernel_sha256=None):
         for index, path in enumerate(paths):
             props = fields(["-p"], path)
             require(("read-only" not in props) == entries[index][3], f"bad protection on mtd{index}")
-        return dtb.read_bytes()
+        return image.nand_tree(dtb.read_bytes())
 
 
 def toolchain():
@@ -146,8 +169,12 @@ def initramfs(folder, volume, *, simulated):
     return gzip.compress(archive, mtime=0)
 
 
-def check_kernel(kernel, ramdisk, *, policy=None):
+def _check_base(kernel):
     image.check_kernel(kernel)
+    require(b"rg500l,radio-thermal-lab" not in kernel, "RAM-only MD thermal kernel cannot be used for NAND")
+    require(image.RESTART_LAB not in kernel, "RAM-only normal restart kernel")
+    require(image.SIM_PROPERTY not in kernel, "RAM-only SIM metadata kernel")
+    require(image.USB3_LAB not in kernel, "RAM-only USB3 kernel cannot be used for NAND")
     config = set(image.image_config(kernel))
     required = {"CONFIG_INITRAMFS_FORCE=y", "CONFIG_WATCHDOG_SYSFS=y", "CONFIG_UBIFS_FS=y",
                 "CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y", "CONFIG_WATCHDOG_OPEN_TIMEOUT=60",
@@ -155,10 +182,53 @@ def check_kernel(kernel, ramdisk, *, policy=None):
     forbidden = {"CONFIG_MTD_CMDLINE_PARTS=y", "CONFIG_MTD_PARTITIONED_MASTER=y",
                  "CONFIG_MTD_UBI_FASTMAP=y", "CONFIG_MTD_NAND_NANDSIM=y", "CONFIG_CMDLINE_FORCE=y"}
     require(required <= config and not forbidden & config, "wrong lab kernel configuration")
+    return config
+
+
+def check_release_kernel(kernel, ramdisk, slot, *, serial=8, rollback=False):
+    require(not rollback or serial == 8, "rollback is restricted to release 8")
+    _check_boot(kernel, ramdisk, mtdpolicy.release_action(slot, rollback), serial=serial)
+
+
+def check_bridge_kernel(kernel, ramdisk):
+    _check_boot(kernel, ramdisk, "ab-bridge")
+
+
+def _check_ppe(kernel, enabled):
+    resident = PPE_PROPERTY.encode() + b"\0"
+    if enabled:
+        require(all(tag in kernel for tag in (resident, b"mt6890_ppe_xmit", b"mt6890_ppe_forget"))
+                and not any(tag in kernel for tag in (b"rg500l,ppe-learn-lab", b"rg_ppe_probe_store",
+                                                       b"rg_ppe_verify_show")),
+                "expected resident PPE forwarding without the RAM probe")
+    else:
+        require(resident not in kernel and b"mt6890_ppe_xmit" not in kernel,
+                "RAM-only PPE or resident PPE is not allowed in this NAND profile")
+
+
+def _check_boot(kernel, ramdisk, action, *, serial=8):
+    ppe = serial >= PPE_SERIAL and action in ("ab-a", "ab-b")
+    _check_ppe(kernel, ppe)
+    config = _check_base(kernel)
+    features = image.USB_FFS | PPE_CONFIG if ppe else image.USB_FFS
+    require(features <= config and ramdisk and kernel.count(ramdisk) == 1
+            and kernel.count(b"RG-AB policy ") == 1
+            and b"RG-AB policy " + action.encode() + b"\n" in kernel
+            and not any(tag in kernel for tag in (ENABLED, RESIDENT_ENABLED,
+                        b"RG-PEER read-only A and misc", image.ADB_LAB, image.FORWARD_LAB,
+                        image.SIM_LAB, b"rg500l,ppe-learn-lab")),
+            "wrong release kernel, NAND policy or initramfs")
+
+
+def check_kernel(kernel, ramdisk, *, policy=None, peer=False):
+    _check_ppe(kernel, False)
+    _check_base(kernel)
+    require(not peer or policy is not None, "missing B policy")
     if policy is not None:
-        mtdpolicy.validate(policy)
+        mtdpolicy.build_policy(policy, peer=peer)
     require(kernel.count(ramdisk) == 1 and (ENABLED in kernel) == (policy is None)
-            and (RESIDENT_ENABLED in kernel) == (policy is not None),
+            and (b"RG-PEER read-only A and misc" in kernel) == peer
+            and (RESIDENT_ENABLED in kernel) == (policy is not None and not peer),
             "wrong UBI driver or initramfs")
 
 
@@ -181,28 +251,160 @@ def load_pair(key, parts):
     return pair
 
 
-def link_kernel(folder, ramdisk, *, policy=None):
+def release_ppe_modules():
+    """Supply the stripped flow and conntrack modules from the qualified OpenWrt root."""
+    directory = image.kernel_dir().parent / "root-mediatek/lib/modules/6.18.67"
+    modules = {}
+    for name, pin in PPE_MODULE_SHA256.items():
+        data = upgrade.read(directory / name, 1 << 20)
+        require(hashlib.sha256(data).hexdigest() == pin, f"wrong qualified PPE module: {name}")
+        modules[name] = data
+    return modules
+
+
+def _prepare_release_ppe(linux):
+    # Check the private copy. A stale Image alone does not authenticate
+    # subsequent edits to the Ethernet, netfilter or raw NAND sources.
+    with upgrade.regular(linux / "arch/arm64/boot/Image", image.DT_ADDR - image.LOAD_ADDR) as f:
+        require(hashlib.file_digest(f, "sha256").hexdigest() == PPE_IMAGE_SHA256,
+                "need the field-tested tagged PPE forwarding kernel build")
+    sources = hashlib.sha256()
+    for name in PPE_SOURCES:
+        raw = upgrade.read(linux / name, 512 << 10)
+        sources.update(name.encode() + b"\0" + hashlib.sha256(raw).digest())
+    require(sources.hexdigest() == PPE_SOURCE_SHA256, "qualified PPE kernel sources changed")
+    driver = Path("drivers/net/ethernet/mediatek/mt6890_ppe.c")
+    shutil.copyfile(TOP / "kernel/src" / driver, linux / driver)
+    with (linux / driver.parent / "Makefile").open("a") as out:
+        out.write("\nCFLAGS_mt6890_ppe.o += -DRG500L_PPE_RESIDENT=1\n")
+
+
+def _ppe_environment(cc, env, source):
+    # Use the exact OpenWrt cross command and Kbuild flags that produced the
+    # qualified objects. Kbuild can then reuse all unaffected dependencies.
+    target = source.parent.parent
+    staging = image.TREE / "staging_dir"
+    chain = cc.parents[1]
+    maps = " ".join(f"-fmacro-prefix-map={path}={dest}" for path, dest in (
+        (target, target.name), (staging / target.name, f"staging_dir/{target.name}"),
+        (chain, f"staging_dir/{chain.name}")))
+    return dict(env, CROSS_COMPILE="aarch64-openwrt-linux-musl-", PATH=f"{cc.parent}:{env['PATH']}",
+                KCFLAGS=maps + " -fno-caller-saves", KAFLAGS=maps)
+
+
+def _check_linked_modules(linux, env):
+    # Rebuild these two against the resident config and apply the same final
+    # packaging transform as OpenWrt. A vermagic match alone misses skb ABI changes.
+    names = ["net/netfilter/" + name for name in PPE_MODULE_SHA256]
+    deps = ("net/ipv4/netfilter/nf_defrag_ipv4.ko", "net/ipv6/netfilter/nf_defrag_ipv6.ko",
+            "net/netfilter/nfnetlink.ko", "net/netfilter/nf_tables.ko")
+    subprocess.run(["make", "-j" + os.environ.get("JOBS", "8"), *deps, *names],
+                   cwd=linux, env=env, check=True)
+    strip_env = dict(env, CROSS=env["CROSS_COMPILE"], NO_RENAME="1", KEEP_SYMBOLS="", KEEP_BUILD_ID="")
+    for path in names:
+        module = linux / path
+        subprocess.run([image.TREE / "scripts/strip-kmod.sh", module], env=strip_env, check=True)
+        require(hashlib.sha256(module.read_bytes()).hexdigest() == PPE_MODULE_SHA256[module.name],
+                f"resident kernel and qualified module differ: {module.name}")
+
+
+def refresh_resident_drivers(linux):
+    """Refresh the power and modem drivers shared by the resident profiles."""
+    for name in ("drivers/soc/mediatek/mtk-dvfsrc-mt6890.c",
+                 "drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c",
+                 "drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.h",
+                 "drivers/misc/mediatek/eccci/port/port_cfg.c",
+                 "drivers/misc/mediatek/eccci/port/port_rpc.c",
+                 "drivers/misc/mediatek/eccci/port/port_proxy.c",
+                 "drivers/misc/mediatek/eccci/mt6890/ap_md_reg_dump.c"):
+        source = TOP / "kernel/src" / name
+        target = linux / name
+        require(target.resolve() == target and target.is_file(), f"bad kernel base: {name}")
+        shutil.copyfile(source, target)
+        # Invalidate a reused object even if the cached timestamp is in the future.
+        target.with_suffix(".o").unlink(missing_ok=True)
+
+
+def link_kernel(folder, ramdisk, *, policy=None, model_kernel=None, peer=False, dev_usb=False):
     """Build a private kernel with the matching NAND driver and initramfs."""
+    return _link(folder, ramdisk, policy, model_kernel, peer, dev_usb, None)
+
+
+def link_release_kernel(folder, ramdisk, model_kernel, slot, *, serial=8, rollback=False):
+    require(not rollback or serial == 8, "rollback is restricted to release 8")
+    action = mtdpolicy.release_action(slot, rollback)
+    return _link(folder, ramdisk, None, model_kernel, False, True, action, serial=serial)
+
+
+def link_bridge_kernel(folder, ramdisk, model_kernel):
+    return _link(folder, ramdisk, None, model_kernel, False, True, "ab-bridge")
+
+
+def _link(folder, ramdisk, policy, model_kernel, peer, dev_usb, action, *, serial=8):
+    header = None
     patches = ["mt6880-pio.patch", "mt6880-ubi.patch"]
-    if policy is not None:
-        header = mtdpolicy.header(policy)
+    if action:
+        require(model_kernel is not None, "missing release baseline")
+        header = mtdpolicy.boot_header(action, serial=serial)
+        patches.extend(("mt6880-resident.patch", "mt6880-ab.patch"))
+    elif policy is not None:
+        header = mtdpolicy.header(policy, peer=peer)
         patches.append("mt6880-resident.patch")
+        if peer:
+            require(model_kernel is not None, "missing B baseline")
+            patches.append("mt6880-peer.patch")
+    ppe = serial >= PPE_SERIAL and action in ("ab-a", "ab-b")
+    source = image.kernel_dir() / "linux-6.18.67" if ppe else disk.KERNEL
     linux = folder / "linux"
-    subprocess.run(["cp", "-a", "--reflink=auto", disk.KERNEL, linux], check=True)
+    subprocess.run(["cp", "-a", "--reflink=auto", source, linux], check=True)
+    cc, env = toolchain()
+    if ppe:
+        env = _ppe_environment(cc, env, source)
+        _prepare_release_ppe(linux)
     for patch in patches:
         subprocess.run(["patch", "-p1", "--batch", "--fuzz=0", "-i", SRC / patch],
                        cwd=linux, check=True)
-    if policy is not None:
+    if header is not None:
         with (linux / "drivers/mtd/nand/raw/rg500l-parts.h").open("x") as stream:
             stream.write(header)
+    if model_kernel is not None:
+        require(header is not None, "model trial requires resident policy")
+        config = image.image_config(model_kernel)
+        if ppe:
+            # Both commands are aliases of the same compiler. Keep the
+            # compiler version check when matching the approved configuration.
+            config = [line.replace('"aarch64-openwrt-linux-gcc ', '"aarch64-openwrt-linux-musl-gcc ')
+                      if line.startswith("CONFIG_CC_VERSION_TEXT=") else line for line in config]
+        if dev_usb:
+            # Keep the approved model 6 rebuild unchanged.
+            # USB_F_FS selects DMA_SHARED_BUFFER. With PAGE_POOL the
+            # 6.18 NET_DEVMEM symbol is an implicit def_bool y.
+            features = set(image.USB_FFS)
+            if "CONFIG_PAGE_POOL=y" in config:
+                features.add("CONFIG_NET_DEVMEM=y")
+            disabled = {"# " + item[:-2] + " is not set" for item in features}
+            config = [line for line in config if line not in disabled]
+            config.extend(sorted(features.difference(config)))
+        (linux / ".config").write_text("\n".join(config) + "\n")
+        refresh_resident_drivers(linux)
     (linux / INITRD).write_bytes(ramdisk)
     nandprobe.configure_probe(linux, INITRD)
-    _, env = toolchain()
     for target in ("olddefconfig", "Image"):
         subprocess.run(["make", "-j" + os.environ.get("JOBS", "8"), target],
                        cwd=linux, env=env, check=True)
     kernel = (linux / "arch/arm64/boot/Image").read_bytes()
-    check_kernel(kernel, ramdisk, policy=policy)
+    if action:
+        _check_boot(kernel, ramdisk, action, serial=serial)
+    else:
+        check_kernel(kernel, ramdisk, policy=policy, peer=peer)
+    if model_kernel is not None:
+        def settings(lines):
+            return {line for line in lines if line.startswith("CONFIG_")
+                    and not line.startswith("CONFIG_INITRAMFS_SOURCE=")}
+        require(settings(image.image_config(kernel)) == settings(config),
+                "model kernel configuration changed")
+    if ppe:
+        _check_linked_modules(linux, env)
     return kernel
 
 
