@@ -583,37 +583,22 @@ class IndexSource(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=WORK)))
         self.work = self.folder / "work"
-        self.private = self.folder / "private"
 
     def feed(self):
         return self.work / "luci/modules/luci-base/root" / luci_root.INDEX
 
-    def archive(self):
-        return self.private / "reference-500l-6.18.55/rootfs-src" / luci_root.INDEX
-
     def test_fixed_feed_is_preferred(self):
         full.put(self.feed(), NATIVE_INDEX)
-        full.put(self.archive(), b"other\n")
-        with patch.object(luci_root, "WORK", self.work), \
-                patch.object(luci_root, "PRIVATE", self.private):
+        with patch.object(luci_root, "WORK", self.work):
             self.assertEqual(luci_root.package_index(), NATIVE_INDEX)
 
-    def test_archive_is_the_fallback(self):
-        full.put(self.archive(), NATIVE_INDEX)
-        with patch.object(luci_root, "WORK", self.work), \
-                patch.object(luci_root, "PRIVATE", self.private):
+    def test_built_in_homepage_is_the_fallback(self):
+        with patch.object(luci_root, "WORK", self.work):
             self.assertEqual(luci_root.package_index(), NATIVE_INDEX)
-
-    def test_missing_sources_are_rejected(self):
-        with patch.object(luci_root, "WORK", self.work), \
-                patch.object(luci_root, "PRIVATE", self.private):
-            with self.assertRaisesRegex(ValueError, "missing packaged LuCI homepage"):
-                luci_root.package_index()
 
     def test_wrong_feed_digest_is_rejected(self):
         full.put(self.feed(), b"other\n")
-        with patch.object(luci_root, "WORK", self.work), \
-                patch.object(luci_root, "PRIVATE", self.private):
+        with patch.object(luci_root, "WORK", self.work):
             with self.assertRaisesRegex(ValueError, "unexpected packaged homepage"):
                 luci_root.package_index()
 

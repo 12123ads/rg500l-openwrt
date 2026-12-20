@@ -9,7 +9,7 @@ import shutil
 import stat
 
 from kernel.mtk import require
-from . import HERE, PRIVATE, WORK, upgrade
+from . import HERE, WORK, upgrade
 from .full import install as full
 from .prepare import TREE
 
@@ -166,20 +166,41 @@ def packages(tree):
         require(f"CONFIG_PACKAGE_{name}=y" in config, f"missing package: {name}")
 
 
+NATIVE_INDEX = b"""<!DOCTYPE html>
+<html>
+\t<head>
+\t\t<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+\t\t<meta http-equiv="Pragma" content="no-cache" />
+\t\t<meta http-equiv="Expires" content="0" />
+\t\t<meta http-equiv="Expires" content="Thu, 01 Jan 1970 00:00:00 GMT" />
+\t\t<meta http-equiv="refresh" content="0; URL=cgi-bin/luci/" />
+\t\t<style>
+\t\t\tbody { background: white; font-family: arial, helvetica, sans-serif; }
+\t\t\ta { color: black; }
+
+\t\t\t@media (prefers-color-scheme: dark) {
+\t\t\t\tbody { background: black; }
+\t\t\t\ta { color: white; }
+\t\t\t}
+\t\t</style>
+\t</head>
+\t<body>
+\t\t<a href="cgi-bin/luci/">LuCI - Lua Configuration Interface</a>
+\t</body>
+</html>
+"""
+assert _digest(NATIVE_INDEX) == NATIVE_INDEX_DIGEST
+
+
 def package_index():
     """Read the fixed LuCI homepage that must replace the retired panel page."""
-    for path in (WORK / "luci/modules/luci-base/root" / INDEX,
-                 PRIVATE / "reference-500l-6.18.55/rootfs-src" / INDEX):
-        if not path.parent.is_dir():
-            continue
-        try:
-            data = upgrade.read(path, LIMIT)
-        except FileNotFoundError:
-            continue
-        require(_digest(data) == NATIVE_INDEX_DIGEST,
-                f"unexpected packaged homepage: {path}")
-        return data
-    raise ValueError("missing packaged LuCI homepage")
+    path = WORK / "luci/modules/luci-base/root" / INDEX
+    try:
+        data = upgrade.read(path, LIMIT)
+    except FileNotFoundError:
+        data = NATIVE_INDEX
+    require(_digest(data) == NATIVE_INDEX_DIGEST, f"unexpected packaged homepage: {path}")
+    return data
 
 
 def remove_legacy_panel(root: Path, *, package_index: bytes | None) -> None:

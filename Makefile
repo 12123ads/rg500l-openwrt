@@ -7,17 +7,12 @@ export PYTHONDONTWRITEBYTECODE := 1
 .PHONY: firmware-install-image firmware-persist-image firmware-resident-image
 .PHONY: firmware-sim firmware-sim-med firmware-sim-flows firmware-sim-board firmware-sim-cycle firmware-replay firmware-persistent firmware-migration firmware-ubiprobe
 
-all: firmware-stock618-verify
-
-.PHONY: firmware-stock618-verify
-firmware-stock618-verify:
-	python3 -B -m firmware.stock618 verify
+all: kernel-probe
 
 help:
 	@printf '%s\n' \
 	  'RG500L-EU | MT6890 | Linux 6.18.67 + OpenWrt' \
-	  '所有目标只在主机上运行。直接 make 只读核验 500L 6.18.55 原包，不编译内核。' \
-	  '  make firmware-stock618-verify 固定 OTA、内核、根签名、模块和 LuCI 来源核验' \
+	  '所有目标只在主机上运行。直接 make 构建 22-clean 诊断镜像。' \
 	  '' \
 	  '原生 OpenWrt（默认 FW_PROFILE=management，FW_JOBS=12）' \
 	  '  当前 AB256 双槽不支持在线升级。主机工具不操作设备。' \
