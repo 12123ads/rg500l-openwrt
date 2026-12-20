@@ -569,14 +569,13 @@ class Commands(Root):
         with self.assertRaisesRegex(ValueError, "resident tree must be absolute"):
             luci_root.main(["resident", "relative/tree"])
 
-    def test_resident_missing_index_does_not_modify(self):
+    def test_resident_without_feed_uses_built_in_homepage(self):
         self.install_legacy()
-        before = snapshot(self.root)
-        with patch.object(luci_root, "WORK", self.folder / "missing-work"), \
-                patch.object(luci_root, "PRIVATE", self.folder / "missing-private"):
-            with self.assertRaisesRegex(ValueError, "missing packaged LuCI homepage"):
-                luci_root.resident(self.root)
-        self.assertEqual(snapshot(self.root), before)
+        with patch.object(luci_root, "WORK", self.folder / "missing-work"):
+            luci_root.main(["resident", str(self.root)])
+        self.assertEqual((self.root / luci_root.INDEX).read_bytes(), NATIVE_INDEX)
+        self.assertFalse((self.root / luci_root.TEMPLATE).exists())
+        self.retained()
 
 
 class IndexSource(unittest.TestCase):

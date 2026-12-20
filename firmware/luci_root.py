@@ -195,10 +195,7 @@ assert _digest(NATIVE_INDEX) == NATIVE_INDEX_DIGEST
 def package_index():
     """Read the fixed LuCI homepage that must replace the retired panel page."""
     path = WORK / "luci/modules/luci-base/root" / INDEX
-    try:
-        data = upgrade.read(path, LIMIT)
-    except FileNotFoundError:
-        data = NATIVE_INDEX
+    data = upgrade.read(path, LIMIT) if path.is_file() else NATIVE_INDEX
     require(_digest(data) == NATIVE_INDEX_DIGEST, f"unexpected packaged homepage: {path}")
     return data
 
