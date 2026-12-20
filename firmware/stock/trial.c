@@ -82,7 +82,7 @@ static void stock_test_read(image_t image);
 #define STARTED STOCK_STARTED
 #define BOOT_STATE() ((void)0)
 #define MUTATE_SLOT stock_copy_target
-#include "../nand/slotio.h"
+#include "slotio.h"
 
 static void stock_read_misc(image_t image)
 {

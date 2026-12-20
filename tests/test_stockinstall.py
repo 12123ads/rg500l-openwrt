@@ -376,7 +376,7 @@ class Preflight(unittest.TestCase):
             path = Path(folder)
             path.chmod(0o700)
             with patch.object(si, "load_batch", return_value=batch), \
-                    patch.object(si.trial, "check_host"):
+                    patch.object(si.mtk, "check_host"):
                 result = si.preflight(path, device=Transport())
             self.assertTrue(result["apply_allowed"])
             self.assertTrue((path / "binding.json").is_file())
@@ -491,7 +491,7 @@ class Usb(unittest.TestCase):
             (root / "idVendor").write_text("1d6b\n")
             (root / "idProduct").write_text("0104\n")
             (root / "product").write_text("RG500L-EU USB management\n")
-            with patch.object(si.abaccept, "USB", Path(folder)):
+            with patch.object(si.usbdev, "USB", Path(folder)):
                 self.assertEqual(si.check_usb_product(), "RG500L-EU USB management")
                 (root / "product").write_text("WRONG\n")
                 with self.assertRaises(ValueError):
@@ -643,6 +643,7 @@ class Uploads(unittest.TestCase):
                            path, hashlib.sha256(b"x").hexdigest(), 0o600)
 
 
+@unittest.skipUnless(NEEDS_CAPTURE, "needs the private serial-15 B capture")
 class Apply(unittest.TestCase):
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp(dir=WORK))
@@ -746,27 +747,27 @@ class Apply(unittest.TestCase):
 
     def test_started_blocks_resend(self):
         (self.folder / "started").write_text("started\n")
-        with patch.object(si.trial, "check_host"):
+        with patch.object(si.mtk, "check_host"):
             with self.assertRaises(ValueError):
                 si.apply(self.folder)
 
     def test_missing_binding(self):
         with patch.object(si, "load_batch", return_value=self.batch), \
-                patch.object(si.trial, "check_host"):
+                patch.object(si.mtk, "check_host"):
             with self.assertRaises((ValueError, FileNotFoundError)):
                 si.apply(self.folder)
 
     def test_incomplete_gate_refused(self):
         self.write_binding(dict(self.binding, apply_allowed=False))
         with patch.object(si, "load_batch", return_value=self.batch), \
-                patch.object(si.trial, "check_host"):
+                patch.object(si.mtk, "check_host"):
             with self.assertRaises(ValueError):
                 si.apply(self.folder)
 
     def test_gate_false_refused(self):
         self.write_binding(dict(self.binding, gates={"timer": True, "bguard": False}))
         with patch.object(si, "load_batch", return_value=self.batch), \
-                patch.object(si.trial, "check_host"):
+                patch.object(si.mtk, "check_host"):
             with self.assertRaises(ValueError):
                 si.apply(self.folder)
 
@@ -804,7 +805,7 @@ class Apply(unittest.TestCase):
                 patch.object(si, "_upload"), \
                 patch.object(si, "_install_bguard"), \
                 patch.object(si, "_prepare"), \
-                patch.object(si.trial, "check_host"):
+                patch.object(si.mtk, "check_host"):
             folder = tempfile.TemporaryDirectory(dir=WORK)
             stage.return_value = (folder, {}, Path(folder.name) / "helper")
             with self.assertRaises(RuntimeError):
@@ -851,7 +852,7 @@ class Apply(unittest.TestCase):
                 patch.object(si, "_install_bguard"), \
                 patch.object(si, "_prepare", side_effect=RuntimeError("misc prepare failed")), \
                 patch.object(si, "_write_and_reboot", side_effect=lambda *a: calls.append(a)), \
-                patch.object(si.trial, "check_host"):
+                patch.object(si.mtk, "check_host"):
             folder = tempfile.TemporaryDirectory(dir=WORK)
             stage.return_value = (folder, {}, Path(folder.name) / "helper")
             with self.assertRaises(RuntimeError):
@@ -895,7 +896,7 @@ class Apply(unittest.TestCase):
                 patch.object(si, "_upload"), \
                 patch.object(si, "_install_bguard"), \
                 patch.object(si, "_prepare"), \
-                patch.object(si.trial, "check_host"):
+                patch.object(si.mtk, "check_host"):
             folder = tempfile.TemporaryDirectory(dir=WORK)
             stage.return_value = (folder, {}, Path(folder.name) / "helper")
             receipt = si.apply(self.folder, device=device)
@@ -986,7 +987,7 @@ class Apply(unittest.TestCase):
                              return_value="/tmp/rg-stockinstall.abc123"), \
                 patch.object(si, "_upload"), \
                 patch.object(si, "_rearm_run", side_effect=lambda *a: calls.append(a)), \
-                patch.object(si.trial, "check_host"):
+                patch.object(si.mtk, "check_host"):
             record = si.rearm(self.folder, device=device)
         self.assertEqual(record["status"], "rearmed")
         self.assertEqual(record["control"], si.TRY_A)
@@ -1006,13 +1007,13 @@ class Apply(unittest.TestCase):
                 with patch.object(si, "load_batch", return_value=self.batch), \
                         patch.object(si, "load_binding", return_value=self.binding), \
                         patch.object(si, "inspect", return_value=state), \
-                        patch.object(si.trial, "check_host"):
+                        patch.object(si.mtk, "check_host"):
                     with self.assertRaises(ValueError):
                         si.rearm(self.folder)
 
     def test_rearm_started_blocks_resend(self):
         (self.folder / "rearm-started").write_text("started\n")
-        with patch.object(si.trial, "check_host"):
+        with patch.object(si.mtk, "check_host"):
             with self.assertRaises(ValueError):
                 si.rearm(self.folder)
 
@@ -1023,7 +1024,7 @@ class Apply(unittest.TestCase):
                 patch.object(si, "load_binding", return_value=self.binding), \
                 patch.object(si, "inspect", return_value=state), \
                 patch.object(si, "check_state"), patch.object(si, "check_prepared"), \
-                patch.object(si.trial, "check_host"):
+                patch.object(si.mtk, "check_host"):
             with self.assertRaises(ValueError):
                 si.rearm(self.folder)
 

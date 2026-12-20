@@ -11,6 +11,10 @@ Only the read-only rootfs logical volume is compared byte for byte.  The
 rootfs_data volume is checked for UBI structure, not for UBIFS health.  Any
 unknown or conflicting state is rejected; nothing is repaired.
 """
+import hashlib
+import struct
+from zlib import crc32
+
 from kernel.mtk import align, require
 from . import squash, ubi
 

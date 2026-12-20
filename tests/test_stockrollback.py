@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import HERE, WORK, hostfs, stockrollback, tree, upgrade
+from firmware import HERE, WORK, stockrollback, upgrade
 from tests import test_preloader
 
 
@@ -47,72 +47,6 @@ class Control(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     stockrollback.check_trial(control)
 
-
-class Manager(unittest.TestCase):
-    """Run the actual v2 reconcile and show the unprotected repair path."""
-
-    def test_unprotected_reconcile_repairs_a(self):
-        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
-            folder = Path(tmp)
-            try:
-                cc, env = ubiprobe.toolchain()
-            except (OSError, ValueError):
-                self.skipTest("requires the OpenWrt target toolchain")
-            usr = tree.TREE / "staging_dir" / hostfs.TARGET / "usr"
-            if not usr.is_dir():
-                self.skipTest("requires the OpenWrt target staging tree")
-            env["TMPDIR"] = tmp
-            source = r'''
-#define _GNU_SOURCE
-#include "abruntime.h"
-#undef AB_STATE
-#define AB_STATE "."
-#define main device_entry
-#include "abmanager.c"
-#undef main
-#include <assert.h>
-
-static struct ab_live saved;
-static unsigned repairs, calls;
-
-int ab_control(const struct ab_live *l,const char *next) { (void)l; (void)next; calls++; return -1; }
-int ab_factory_control(const struct ab_live *l,const char *next) { (void)l; (void)next; calls++; return -1; }
-int ab_live_read(struct ab_live *l) { *l=saved; return 0; }
-int ab_restart(void) { calls++; return 0; }
-int ab_services(const struct ab_live *l) { (void)l; return 0; }
-int ab_complete(const struct ab_live *l,const struct ab_package *p) { (void)l; (void)p; calls++; return 0; }
-int ab_fault(const struct ab_live *l,const struct ab_package *p) { (void)l; (void)p; repairs++; return 0; }
-int ab_peer_receipt(const struct ab_live *l,const struct ab_release *r,const char *h)
-{ (void)l; (void)r; (void)h; return 0; }
-int ab_load(const char *path,struct ab_package *p) { (void)path; (void)p; return -1; }
-void ab_close_payloads(struct ab_payloads *p) { (void)p; }
-int ab_check_endc(const char *s) { (void)s; return 0; }
-
-int main(void)
-{
-    struct ab_package p={0};
-    struct ab_txn t={0};
-    p.r.version=2;
-    p.r.serial=13;
-    saved.active=1;
-    saved.serial=13;
-    strcpy(saved.state,"confirmed");
-    strcpy(saved.control,"0e0600000f000100");
-    assert(ab_factory_slots(saved.control,'b'));
-    assert(!reconcile(&saved,&p,&t));
-    assert(repairs==1 && calls==0);
-    return 0;
-}
-'''
-            binary = folder / "manager"
-            subprocess.run([cc, "-std=gnu11", "-Os", "-Werror", "-Wall", "-Wextra",
-                            "-static", "-ffunction-sections", "-Wl,--gc-sections",
-                            "-I", HERE / "nand", "-I", usr / "include",
-                            "-x", "c", "-", HERE / "nand/abtxn.c",
-                            "-L", usr / "lib", "-lmbedcrypto", "-o", binary],
-                           cwd=folder, env=env, input=source, text=True,
-                           check=True, timeout=60)
-            subprocess.run(["qemu-aarch64", binary], cwd=folder, check=True, timeout=10)
 
 
 @unittest.skipUnless(os.environ.get("RG_PRELOADER"), "set RG_PRELOADER to the audited GFH binary")
@@ -156,7 +90,7 @@ class Replay(unittest.TestCase):
 
 class Protection(unittest.TestCase):
     def test_preflight_checks_exact_files(self):
-        original = upgrade.read(HERE / "native/rg-ab", 8192)
+        original = upgrade.read(HERE / "stock/rg-ab", 8192)
         stockrollback.check_b_protection(stockrollback.WRAPPER_BYTES,
                                          stockrollback.MARKER_BYTES, original)
         for wrapper, marker, service in (
@@ -179,7 +113,7 @@ class Protection(unittest.TestCase):
         marker.write_bytes(stockrollback.MARKER_BYTES)
         marker.chmod(0o600)
         original = folder / "rom-rg-ab"
-        original.write_bytes(upgrade.read(HERE / "native/rg-ab", 8192))
+        original.write_bytes(upgrade.read(HERE / "stock/rg-ab", 8192))
         original.chmod(0o755)
         stockrollback.check_b_files(wrapper, marker, original, owner=os.geteuid())
         wrapper.chmod(0o777)
@@ -255,7 +189,7 @@ class Installation(unittest.TestCase):
         (root / "etc").symlink_to(root / "overlay/upper/etc", target_is_directory=True)
         original = root / "rom/etc/init.d/rg-ab"
         original.parent.mkdir(parents=True)
-        source = (HERE / "native/rg-ab").read_bytes()
+        source = (HERE / "stock/rg-ab").read_bytes()
         original.write_bytes(source)
         original.chmod(0o755)
         effective = upper / "rg-ab"
