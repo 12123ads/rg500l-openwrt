@@ -1,0 +1,542 @@
+--- a/drivers/pci/controller/pcie-mediatek-gen3.c
++++ b/drivers/pci/controller/pcie-mediatek-gen3.c
+@@ -6,6 +6,7 @@
+  * Author: Jianjun Wang <jianjun.wang@mediatek.com>
+  */
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
+@@ -23,11 +24,13 @@
+ #include <linux/of_pci.h>
+ #include <linux/pci.h>
+ #include <linux/phy/phy.h>
++#include <linux/pinctrl/mt6880.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/soc/mediatek/mtk_sip_svc.h>
+ 
+ #include "../pci.h"
+ 
+@@ -86,6 +89,10 @@
+ #define PCIE_MSI_SET_ENABLE_REG		0x190
+ #define PCIE_MSI_SET_ENABLE		GENMASK(PCIE_MSI_SET_NUM - 1, 0)
+ 
++#define PCIE_LOW_POWER_CTRL_REG		0x194
++#define PCIE_DIS_LOWPWR_MASK		GENMASK(3, 0)
++#define PCIE_FORCE_DIS_LOWPWR		GENMASK(11, 8)
++
+ #define PCIE_PIPE4_PIE8_REG		0x338
+ #define PCIE_K_FINETUNE_MAX		GENMASK(5, 0)
+ #define PCIE_K_FINETUNE_ERR		GENMASK(7, 6)
+@@ -146,6 +153,7 @@
+ 				   * probing or suspend/resume phase to
+ 				   * avoid hw bugs/issues.
+ 				   */
++	MT6880_POWER_SEQUENCE = BIT(1),
+ };
+ 
+ /**
+@@ -182,6 +190,7 @@
+  * @dev: pointer to PCIe device
+  * @base: IO mapped register base
+  * @reg_base: physical register base
++ * @mode_pins: pin controller supplying the shared MT6880 port 0 PHY role
+  * @mac_reset: MAC reset control
+  * @phy_resets: PHY reset controllers
+  * @phy: PHY controller block
+@@ -203,6 +212,7 @@
+ 	struct device *dev;
+ 	void __iomem *base;
+ 	phys_addr_t reg_base;
++	struct device_link *mode_pins;
+ 	struct reset_control *mac_reset;
+ 	struct reset_control_bulk_data phy_resets[MAX_NUM_PHY_RESETS];
+ 	struct phy *phy;
+@@ -403,17 +413,82 @@
+ 	writel_relaxed(val, pcie->base + PCIE_INT_ENABLE_REG);
+ }
+ 
++/* The factory MT6890 ATF accepts the physical port and a voltage level:
++ * 0 for Gen1/2 (550 mV), 1 for Gen3 (600 mV). Both original DTs assign
++ * linux,pci-domain 0..3 in physical MAC order.
++ */
++static int mt6880_pcie_validate_link(struct mtk_gen3_pcie *pcie)
++{
++	int port = of_get_pci_domain_nr(pcie->dev->of_node);
++	u32 speeds = readl_relaxed(pcie->base + PCIE_BASE_CFG_REG);
++
++	if (port < 0 || port > 3 || !pcie->max_link_speed ||
++	    pcie->max_link_speed > 3 ||
++	    !(FIELD_GET(PCIE_BASE_CFG_SPEED, speeds) & BIT(pcie->max_link_speed - 1)))
++		return dev_err_probe(pcie->dev, -EINVAL, "invalid PCIe port or speed\n");
++
++	return port;
++}
++
++static int mt6880_pcie_set_vcore(struct mtk_gen3_pcie *pcie, int port)
++{
++	struct arm_smccc_res res;
++
++	if (!IS_ENABLED(CONFIG_HAVE_ARM_SMCCC))
++		return -EOPNOTSUPP;
++
++	dev_info(pcie->dev, "P%d PHY and MAC clocks ready, requesting Gen%u VCORE\n",
++		 port, pcie->max_link_speed);
++	arm_smccc_smc(MTK_SIP_PCIE_CONTROL, port, pcie->max_link_speed == 3,
++		      0, 0, 0, 0, 0, &res);
++	if ((u32)res.a0)
++		return dev_err_probe(pcie->dev, -EIO, "PCIe VCORE request returned %#x\n",
++				     (u32)res.a0);
++	dev_info(pcie->dev, "P%d VCORE accepted\n", port);
++	return 0;
++}
++
++static void mtk_pcie_set_class(struct mtk_gen3_pcie *pcie)
++{
++	u32 val = readl_relaxed(pcie->base + PCIE_PCI_IDS_1);
++
++	val &= ~GENMASK(31, 8);
++	val |= PCI_CLASS(PCI_CLASS_BRIDGE_PCI_NORMAL);
++	writel_relaxed(val, pcie->base + PCIE_PCI_IDS_1);
++}
++
+ static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
+ {
+ 	struct resource_entry *entry;
+ 	struct pci_host_bridge *host = pci_host_bridge_from_priv(pcie);
+ 	unsigned int table_index = 0;
+-	int err;
++	bool mt6880 = pcie->soc->flags & MT6880_POWER_SEQUENCE;
++	int err, port = 0;
+ 	u32 val;
+ 
+ 	/* Set as RC mode and set controller PCIe Gen speed restriction, if any */
+ 	val = readl_relaxed(pcie->base + PCIE_SETTING_REG);
+ 	val |= PCIE_RC_MODE;
++	if (mt6880) {
++		writel(val, pcie->base + PCIE_SETTING_REG);
++		mtk_pcie_set_class(pcie);
++
++		/* All four hosts require port 0's shared PHY role to select RC. */
++		err = mt6880_pinctrl_select_pcie_rc(pcie->dev, &pcie->mode_pins);
++		if (err)
++			return dev_err_probe(pcie->dev, err, "failed to select PCIe RC role\n");
++
++		/* Factory masks for L0s, L1, L1.1 and L1.2, before link training. */
++		val = readl(pcie->base + PCIE_LOW_POWER_CTRL_REG);
++		val &= ~PCIE_FORCE_DIS_LOWPWR;
++		val |= PCIE_DIS_LOWPWR_MASK;
++		writel(val, pcie->base + PCIE_LOW_POWER_CTRL_REG);
++
++		port = mt6880_pcie_validate_link(pcie);
++		if (port < 0)
++			return port;
++		val = readl_relaxed(pcie->base + PCIE_SETTING_REG);
++	}
+ 	if (pcie->max_link_speed) {
+ 		val &= ~PCIE_SETTING_GEN_SUPPORT;
+ 
+@@ -448,21 +520,24 @@
+ 		writel_relaxed(val, pcie->base + PCIE_RESOURCE_CTRL_REG);
+ 	}
+ 
+-	/* Set class code */
+-	val = readl_relaxed(pcie->base + PCIE_PCI_IDS_1);
+-	val &= ~GENMASK(31, 8);
+-	val |= PCI_CLASS(PCI_CLASS_BRIDGE_PCI_NORMAL);
+-	writel_relaxed(val, pcie->base + PCIE_PCI_IDS_1);
++	if (!mt6880)
++		mtk_pcie_set_class(pcie);
+ 
+ 	/* Mask all INTx interrupts */
+ 	val = readl_relaxed(pcie->base + PCIE_INT_ENABLE_REG);
+ 	val &= ~PCIE_INTX_ENABLE;
+ 	writel_relaxed(val, pcie->base + PCIE_INT_ENABLE_REG);
+ 
+-	/* Disable DVFSRC voltage request */
+-	val = readl_relaxed(pcie->base + PCIE_MISC_CTRL_REG);
+-	val |= PCIE_DISABLE_DVFSRC_VLT_REQ;
+-	writel_relaxed(val, pcie->base + PCIE_MISC_CTRL_REG);
++	if (mt6880) {
++		err = mt6880_pcie_set_vcore(pcie, port);
++		if (err)
++			return err;
++	} else {
++		/* Disable DVFSRC voltage request */
++		val = readl_relaxed(pcie->base + PCIE_MISC_CTRL_REG);
++		val |= PCIE_DISABLE_DVFSRC_VLT_REQ;
++		writel_relaxed(val, pcie->base + PCIE_MISC_CTRL_REG);
++	}
+ 
+ 	/*
+ 	 * Airoha EN7581 has a hw bug asserting/releasing PCIE_PE_RSTB signal
+@@ -478,6 +553,12 @@
+ 		       PCIE_PE_RSTB;
+ 		writel_relaxed(val, pcie->base + PCIE_RST_CTRL_REG);
+ 
++		if (mt6880) {
++			/* Start the internal clocks while keeping the endpoint in reset. */
++			val &= ~(PCIE_MAC_RSTB | PCIE_PHY_RSTB | PCIE_BRG_RSTB);
++			writel_relaxed(val, pcie->base + PCIE_RST_CTRL_REG);
++		}
++
+ 		/*
+ 		 * Described in PCIe CEM specification revision 6.0.
+ 		 *
+@@ -493,6 +577,9 @@
+ 		val &= ~(PCIE_MAC_RSTB | PCIE_PHY_RSTB | PCIE_BRG_RSTB |
+ 			 PCIE_PE_RSTB);
+ 		writel_relaxed(val, pcie->base + PCIE_RST_CTRL_REG);
++		if (mt6880)
++			dev_info(pcie->dev, "training, reset bits %#lx\n",
++				 readl(pcie->base + PCIE_RST_CTRL_REG) & GENMASK(3, 0));
+ 	}
+ 
+ 	/* Check if the link is up or not */
+@@ -902,7 +983,10 @@
+ 		return ret;
+ 	}
+ 
+-	pcie->phy = devm_phy_optional_get(dev, "pcie-phy");
++	if (pcie->soc->flags & MT6880_POWER_SEQUENCE)
++		pcie->phy = devm_phy_get(dev, "pcie-phy");
++	else
++		pcie->phy = devm_phy_optional_get(dev, "pcie-phy");
+ 	if (IS_ERR(pcie->phy)) {
+ 		ret = PTR_ERR(pcie->phy);
+ 		if (ret != -EPROBE_DEFER)
+@@ -1076,10 +1160,14 @@
+ 	}
+ 
+ 	/* MAC power on and enable transaction layer clocks */
+-	reset_control_deassert(pcie->mac_reset);
++	err = reset_control_deassert(pcie->mac_reset);
++	if (err)
++		goto err_mac_reset;
+ 
+ 	pm_runtime_enable(dev);
+-	pm_runtime_get_sync(dev);
++	err = pm_runtime_resume_and_get(dev);
++	if (err)
++		goto err_pm;
+ 
+ 	err = clk_bulk_prepare_enable(pcie->num_clks, pcie->clks);
+ 	if (err) {
+@@ -1091,8 +1179,10 @@
+ 
+ err_clk_init:
+ 	pm_runtime_put_sync(dev);
++err_pm:
+ 	pm_runtime_disable(dev);
+ 	reset_control_assert(pcie->mac_reset);
++err_mac_reset:
+ 	phy_power_off(pcie->phy);
+ err_phy_on:
+ 	phy_exit(pcie->phy);
+@@ -1105,6 +1195,15 @@
+ 
+ static void mtk_pcie_power_down(struct mtk_gen3_pcie *pcie)
+ {
++	if (pcie->soc->flags & MT6880_POWER_SEQUENCE) {
++		u32 val = readl_relaxed(pcie->base + PCIE_RST_CTRL_REG);
++
++		/* Hold the endpoint in reset before its clocks or PHY disappear. */
++		writel(val | PCIE_PE_RSTB, pcie->base + PCIE_RST_CTRL_REG);
++		dev_info(pcie->dev, "power down, reset bits %#lx before clock release\n",
++			 readl(pcie->base + PCIE_RST_CTRL_REG) & GENMASK(3, 0));
++	}
++
+ 	clk_bulk_disable_unprepare(pcie->num_clks, pcie->clks);
+ 
+ 	pm_runtime_put_sync(pcie->dev);
+@@ -1150,12 +1247,12 @@
+ 		return err;
+ 
+ 	err = of_pci_get_max_link_speed(pcie->dev->of_node);
+-	if (err) {
++	if (err > 0) {
+ 		/* Get the maximum speed supported by the controller */
+ 		max_speed = mtk_pcie_get_controller_max_link_speed(pcie);
+ 
+ 		/* Set max_link_speed only if the controller supports it */
+-		if (max_speed >= 0 && max_speed <= err) {
++		if (max_speed >= err) {
+ 			pcie->max_link_speed = err;
+ 			dev_info(pcie->dev,
+ 				 "maximum controller link speed Gen%d, overriding to Gen%u",
+@@ -1332,6 +1429,11 @@
+ 				  mtk_pcie_resume_noirq)
+ };
+ 
++static const struct mtk_gen3_pcie_pdata mtk_pcie_soc_mt6880 = {
++	.power_up = mtk_pcie_power_up,
++	.flags = MT6880_POWER_SEQUENCE,
++};
++
+ static const struct mtk_gen3_pcie_pdata mtk_pcie_soc_mt8192 = {
+ 	.power_up = mtk_pcie_power_up,
+ 	.phy_resets = {
+@@ -1362,6 +1464,7 @@
+ 
+ static const struct of_device_id mtk_pcie_of_match[] = {
+ 	{ .compatible = "airoha,en7581-pcie", .data = &mtk_pcie_soc_en7581 },
++	{ .compatible = "mediatek,mt6880-pcie", .data = &mtk_pcie_soc_mt6880 },
+ 	{ .compatible = "mediatek,mt8192-pcie", .data = &mtk_pcie_soc_mt8192 },
+ 	{ .compatible = "mediatek,mt8196-pcie", .data = &mtk_pcie_soc_mt8196 },
+ 	{},
+--- a/drivers/phy/mediatek/phy-mtk-pcie.c
++++ b/drivers/phy/mediatek/phy-mtk-pcie.c
+@@ -5,12 +5,15 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/clk.h>
+ #include <linux/module.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/of.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/slab.h>
++#include <linux/unaligned.h>
+ 
+ #include "phy-mtk-io.h"
+ 
+@@ -46,14 +49,22 @@
+ 	bool lane_efuse_supported;
+ };
+ 
++struct mtk_pcie_phy;
++
+ /**
+  * struct mtk_pcie_phy_data - phy data for each SoC
+  * @num_lanes: supported lane numbers
+  * @sw_efuse_supported: support software to load eFuse data
++ * @sif: name of the SIF register resource
++ * @ops: PHY operations
++ * @setup: optional SoC-specific resource setup
+  */
+ struct mtk_pcie_phy_data {
+ 	int num_lanes;
+ 	bool sw_efuse_supported;
++	const char *sif;
++	const struct phy_ops *ops;
++	int (*setup)(struct platform_device *pdev, struct mtk_pcie_phy *pcie_phy);
+ };
+ 
+ /**
+@@ -65,6 +76,7 @@
+  * @sw_efuse_en: software eFuse enable status
+  * @efuse_glb_intr: internal resistor selection of TX bias current data
+  * @efuse: pointer to eFuse data for each lane
++ * @mt6880: MT6880 CKM and LK calibration data
+  */
+ struct mtk_pcie_phy {
+ 	struct device *dev;
+@@ -75,8 +87,11 @@
+ 	bool sw_efuse_en;
+ 	u32 efuse_glb_intr;
+ 	struct mtk_pcie_lane_efuse *efuse;
++	struct mt6880_pcie_phy *mt6880;
+ };
+ 
++#include "phy-mtk-pcie-mt6880.h"
++
+ static void mtk_pcie_efuse_set_lane(struct mtk_pcie_phy *pcie_phy,
+ 				    unsigned int lane)
+ {
+@@ -206,21 +221,27 @@
+ 	if (!pcie_phy)
+ 		return -ENOMEM;
+ 
+-	pcie_phy->sif_base = devm_platform_ioremap_resource_byname(pdev, "sif");
++	pcie_phy->dev = dev;
++	pcie_phy->data = of_device_get_match_data(dev);
++	if (!pcie_phy->data)
++		return -EINVAL;
++
++	pcie_phy->sif_base = devm_platform_ioremap_resource_byname(pdev, pcie_phy->data->sif);
+ 	if (IS_ERR(pcie_phy->sif_base))
+ 		return dev_err_probe(dev, PTR_ERR(pcie_phy->sif_base),
+ 				     "Failed to map phy-sif base\n");
+ 
+-	pcie_phy->phy = devm_phy_create(dev, dev->of_node, &mtk_pcie_phy_ops);
++	if (pcie_phy->data->setup) {
++		ret = pcie_phy->data->setup(pdev, pcie_phy);
++		if (ret)
++			return ret;
++	}
++
++	pcie_phy->phy = devm_phy_create(dev, dev->of_node, pcie_phy->data->ops);
+ 	if (IS_ERR(pcie_phy->phy))
+ 		return dev_err_probe(dev, PTR_ERR(pcie_phy->phy),
+ 				     "Failed to create PCIe phy\n");
+ 
+-	pcie_phy->dev = dev;
+-	pcie_phy->data = of_device_get_match_data(dev);
+-	if (!pcie_phy->data)
+-		return dev_err_probe(dev, -EINVAL, "Failed to get phy data\n");
+-
+ 	if (pcie_phy->data->sw_efuse_supported) {
+ 		/*
+ 		 * Failed to read the efuse data is not a fatal problem,
+@@ -241,12 +262,21 @@
+ 	return 0;
+ }
+ 
++static const struct mtk_pcie_phy_data mt6880_data = {
++	.sif = "phy-sif",
++	.ops = &mt6880_pcie_phy_ops,
++	.setup = mt6880_pcie_phy_setup,
++};
++
+ static const struct mtk_pcie_phy_data mt8195_data = {
+ 	.num_lanes = 2,
+ 	.sw_efuse_supported = true,
++	.sif = "sif",
++	.ops = &mtk_pcie_phy_ops,
+ };
+ 
+ static const struct of_device_id mtk_pcie_phy_of_match[] = {
++	{ .compatible = "mediatek,mt6880-pcie-phy", .data = &mt6880_data },
+ 	{ .compatible = "mediatek,mt8195-pcie-phy", .data = &mt8195_data },
+ 	{ },
+ };
+--- a/Documentation/devicetree/bindings/pci/mediatek-pcie-gen3.yaml
++++ b/Documentation/devicetree/bindings/pci/mediatek-pcie-gen3.yaml
+@@ -56,6 +56,7 @@
+           - enum:
+               - mediatek,mt6991-pcie
+           - const: mediatek,mt8196-pcie
++      - const: mediatek,mt6880-pcie
+       - const: mediatek,mt8192-pcie
+       - const: mediatek,mt8196-pcie
+       - const: airoha,en7581-pcie
+@@ -114,6 +115,10 @@
+   power-domains:
+     maxItems: 1
+ 
++  mediatek,pcie-mode:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: MT6880 pin controller containing the shared port 0 PHY role selector.
++
+   mediatek,pbus-csr:
+     $ref: /schemas/types.yaml#/definitions/phandle-array
+     items:
+@@ -161,6 +166,39 @@
+   - if:
+       properties:
+         compatible:
++          const: mediatek,mt6880-pcie
++    then:
++      properties:
++        linux,pci-domain:
++          maximum: 3
++        max-link-speed:
++          maximum: 3
++        clocks:
++          minItems: 5
++          maxItems: 5
++        clock-names:
++          uniqueItems: true
++          items:
++            - const: tl_26m
++            - const: tl_96m
++            - const: tl_32k
++            - enum: [ peri_26m, top_133m ]
++            - enum: [ peri_26m, top_133m ]
++        mediatek,pbus-csr: false
++      required:
++        - linux,pci-domain
++        - max-link-speed
++        - mediatek,pcie-mode
++        - phys
++        - phy-names
++        - power-domains
++    else:
++      properties:
++        mediatek,pcie-mode: false
++
++  - if:
++      properties:
++        compatible:
+           const: mediatek,mt8192-pcie
+     then:
+       properties:
+--- a/Documentation/devicetree/bindings/phy/mediatek,pcie-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/mediatek,pcie-phy.yaml
+@@ -14,15 +14,29 @@
+ 
+ properties:
+   compatible:
+-    const: mediatek,mt8195-pcie-phy
++    enum:
++      - mediatek,mt6880-pcie-phy
++      - mediatek,mt8195-pcie-phy
+ 
+   reg:
+-    maxItems: 1
++    minItems: 1
++    maxItems: 2
+ 
+   reg-names:
+-    items:
+-      - const: sif
++    minItems: 1
++    maxItems: 2
+ 
++  clocks:
++    maxItems: 1
++
++  clock-names:
++    const: pipe_clk
++
++  mediatek,port-id:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Physical MT6880 port selecting its calibration in LK devinfo.
++    maximum: 3
++
+   "#phy-cells":
+     const: 0
+ 
+@@ -51,6 +65,35 @@
+   - reg-names
+   - "#phy-cells"
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          const: mediatek,mt6880-pcie-phy
++    then:
++      properties:
++        reg:
++          minItems: 2
++        reg-names:
++          items:
++            - const: phy-sif
++            - const: phy-ckm
++        nvmem-cells: false
++        nvmem-cell-names: false
++      required:
++        - mediatek,port-id
++        - power-domains
++    else:
++      properties:
++        reg:
++          maxItems: 1
++        reg-names:
++          items:
++            - const: sif
++        clocks: false
++        clock-names: false
++        mediatek,port-id: false
++
+ additionalProperties: false
+ 
+ examples:

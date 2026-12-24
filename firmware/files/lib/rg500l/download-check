@@ -1,0 +1,15 @@
+#!/rom/bin/sh
+set -eu
+umask 077
+export PATH=/rom/bin:/rom/sbin:/rom/usr/bin:/rom/usr/sbin
+[ "$PPID" = 1 ]
+program=/rom/usr/sbin/rg-ab
+case "$#:$*" in
+    0:)
+        changes=$(uci changes)
+        [ -z "$changes" ]
+        exec "$program" reserve-download ;;
+    1:--after-boot) ;;
+    *) exit 1 ;;
+esac
+exec "$program" reconcile

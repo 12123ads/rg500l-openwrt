@@ -6,25 +6,17 @@ rg_ab_state() {
 		b) peer="${2%????????}" active="${2#????????}" ;;
 		*) return 1 ;;
 	esac
-	if [ "${3:-8}" -ge 10 ]; then
-		case "$active:$peer" in
-			0f0[0-6]0000:0e0[0-6]0100) echo pending ;;
-			0f0[0-6]0100:0e0[0-6]0100) echo confirmed ;;
-			0f0[0-6]010[02]:0e0[0-6]0000) echo recovery ;;
-			*) return 1 ;;
-		esac
-		return 0
-	fi
+	[ "${3:-0}" -ge 10 ] || return 1
 	case "$active:$peer" in
-		0f0[56]0000:0e000100) echo pending ;;
+		0f0[0-6]0000:0e0[0-6]0100) echo pending ;;
 		0f0[0-6]0100:0e0[0-6]0100) echo confirmed ;;
-		0f0[0-6]0100:0e060000) echo recovery ;;
+		0f0[0-6]010[02]:0e0[0-6]0000) echo recovery ;;
 		*) return 1 ;;
 	esac
 }
 
 rg_ab_begin() {
-	local first copy block attr value control state boot serial
+	local first copy block attr value control state serial
 	flock -x 9 || return 1
 	awk '{ for (i=1; i<=NF; i++) if ($i ~ /^bootslot=/) {
 		slots++; if ($i == "bootslot=@SLOT@") correct++
@@ -45,44 +37,21 @@ rg_ab_begin() {
 	control="${control#????????????????}"
 	read -r serial < /etc/rg500l/release || return 1
 	state="$(rg_ab_state @SLOT@ "$control" "$serial")" || return 1
-	[ '@ACTION@' != ab-rollback ] || [ "$state" = pending ] || return 1
-	read -r boot < /proc/sys/kernel/random/boot_id || return 1
 	printf '%s\n' "$state" > /tmp/rg500l-resident-state.$$ &&
 		mv /tmp/rg500l-resident-state.$$ /tmp/rg500l-resident-state || return 1
-	[ "$serial" -ge 10 ] || [ "$state" != pending ] || printf '%s %s\n' "$boot" "$control"
-}
-
-# /proc/uptime includes suspend time. Recheck after waking and round up.
-rg_ab_timer() {
-	local up idle
-	while read -r up idle < /proc/uptime; do
-		up="${up%%.*}"
-		case "$up" in ''|*[!0-9]*) return 1 ;; esac
-		if [ "$up" -ge 300 ]; then
-			exec /proc/self/fd/6/usr/sbin/rg-ab timeout "$1" "$2"
-		fi
-		/proc/self/fd/6/lib/libc.so --library-path /proc/self/fd/6/lib \
-			/proc/self/fd/6/bin/busybox sleep "$((300 - up))" || return 1
-	done
-	return 1
 }
 
 # procd continues to normal init when preinit exits, even on failure.
-# Keep the parent alive without advancing to S10/S99. The timer has its
-# own process and retains the signed root even if the pivot fails.
+# Keep the parent alive without advancing to S10/S99.
 rg_ab_hold() {
 	while :; do kill -STOP "$$"; done
 }
 
 rg_ab_preinit() {
-	local pending
 	pi_preinit_no_failsafe=y
-	pending="$(umask 077; rg_ab_begin 9>>/tmp/rg500l-slot.lock)" || {
+	(umask 077 && rg_ab_begin 9>>/tmp/rg500l-slot.lock) || {
 		echo 'RG-AB rejected boot state' >/dev/kmsg
 		rg_ab_hold
 	}
-	[ -n "$pending" ] || return 0
-	( rg_ab_timer "${pending% *}" "${pending#* }" || echo 'RG-AB timeout stopped' >/dev/kmsg ) \
-		6</ </dev/null >/dev/null 2>&1 &
 }
 boot_hook_add preinit_main rg_ab_preinit

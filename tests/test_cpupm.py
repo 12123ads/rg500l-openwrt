@@ -164,11 +164,12 @@ class Controller(unittest.TestCase):
 #include <assert.h>
 #define __iomem
 #define readl(p) (*(unsigned *)(p))
-static unsigned regs[0x120 / 4], writes;
+static unsigned regs[0x120 / 4], writes, refuse_index;
 static void write_index(unsigned v, void *p) {
-    assert(p==regs+0x88/4);
+    assert(p==regs+0x88/4 || p==regs+0x84/4);
     writes++;
-    *(unsigned *)p=v;
+    if (p!=regs+0x88/4 || !refuse_index)
+        *(unsigned *)p=v;
 }
 #define writel write_index
 #include "frequency.h"
@@ -199,6 +200,24 @@ int main(void)
         assert(!rg_select(regs,i));
         assert(regs[0x88/4]==i && writes==i+1);
     }
+    struct rg_freq_state power;
+    assert(rg_freq_capture(regs,&power)==-EBUSY);
+    regs[0x84/4]=0;
+    regs[0x88/4]=16;
+    assert(rg_freq_capture(regs,&power)==-EINVAL);
+    regs[0x88/4]=7;
+    assert(!rg_freq_capture(regs,&power));
+    regs[0x84/4]=1;
+    regs[0x8c/4]=1;
+    assert(!rg_freq_restore(regs,&power) && !regs[0x84/4] && regs[0x88/4]==7);
+    regs[0x84/4]=1;
+    regs[0x8c/4]=3;
+    assert(!rg_select(regs,15));
+    assert(!rg_freq_restore(regs,&power) && !regs[0x84/4] && regs[0x88/4]==7);
+    regs[0x84/4]=1;
+    assert(!rg_select(regs,15));
+    refuse_index=1;
+    assert(rg_freq_restore(regs,&power)==-EIO && !regs[0x84/4]);
     assert(!rg_limit(0,0,94999));
     assert(rg_limit(0,0,95000));
     assert(rg_limit(1,0,93000));

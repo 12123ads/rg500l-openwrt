@@ -239,16 +239,15 @@ static inline void proxy_set_critical_user(struct port_proxy *proxy_p,
 	int user_id, int enabled)
 {
 	if (enabled)
-		proxy_p->critical_user_active |= (1 << user_id);
+		set_bit(user_id, &proxy_p->critical_user_active);
 	else
-		proxy_p->critical_user_active &= ~(1 << user_id);
+		clear_bit(user_id, &proxy_p->critical_user_active);
 }
 
 static inline int proxy_get_critical_user(struct port_proxy *proxy_p,
 	int user_id)
 {
-	return ((proxy_p->critical_user_active &
-		(1 << user_id)) >> user_id);
+	return test_bit(user_id, &proxy_p->critical_user_active);
 }
 
 /****************************************************************************/
@@ -257,43 +256,25 @@ static inline int proxy_get_critical_user(struct port_proxy *proxy_p,
  ***************************************************************************/
 int port_dev_open(struct inode *inode, struct file *file)
 {
-	int md_id;
-	int major = imajor(inode);
-	int minor = iminor(inode);
-	struct port_t *port;
+	struct port_t *port = port_get_by_node(imajor(inode), iminor(inode));
+	unsigned long flags;
 
-	port = port_get_by_node(major, minor);
+	spin_lock_irqsave(&port->rx_skb_list.lock, flags);
 	if (port->rx_ch != CCCI_CCB_CTRL && atomic_read(&port->usage_cnt)) {
+		char owner[sizeof(port->current_common)];
+		int pid = port->current_pid;
+
+		strscpy(owner, port->current_common);
+		spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
 		CCCI_ERROR_LOG(port->md_id, CHAR,
-			"port %s open fail with EBUSY  pid=%d\n", port->name,current->pid);
-		/*BEGIN mipc port debug,add by haowei.cheng*/
-		CCCI_ERROR_LOG(port->md_id, CHAR,
-			"port %s has been opened by %s pid=%d,usage_cnt=%d\n",
-			port->name,
-			port->current_common,
-			port->current_pid,
-			atomic_read(&port->usage_cnt));
-		/*END mipc port debug,add by haowei.cheng*/
+			"port %s busy, owner %s pid=%d\n", port->name, owner, pid);
 		return -EBUSY;
 	}
-	md_id = port->md_id;
-	CCCI_DEBUG_LOG(md_id, CHAR,
-		"port %s open with flag %X by %s\n", port->name, file->f_flags,
-		current->comm);
 	atomic_inc(&port->usage_cnt);
-	/*BEGIN mipc port debug,add by haowei.cheng*/
-	{
-		int len=0;
-		port->current_pid = current->pid;
-		len = strlen(current->comm);
-		if(len >= sizeof(port->current_common)){
-			memset(port->current_common,0,sizeof(port->current_common));
-			memcpy(port->current_common,current->comm,(sizeof(port->current_common)-2));
-		}else{
-			memcpy(port->current_common,current->comm,len);
-		}
-	}
-	/*END mipc port debug,add by haowei.cheng*/
+	port->current_pid = current->pid;
+	strscpy(port->current_common, current->comm);
+	spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
+
 	file->private_data = port;
 	nonseekable_open(inode, file);
 	port_user_register(port);
@@ -303,49 +284,31 @@ int port_dev_open(struct inode *inode, struct file *file)
 int port_dev_close(struct inode *inode, struct file *file)
 {
 	struct port_t *port = file->private_data;
-	struct sk_buff *skb = NULL;
+	struct sk_buff_head discard;
+	struct sk_buff *skb;
 	unsigned long flags;
-	int clear_cnt = 0;
-	int md_id = port->md_id;
+	unsigned int cleared, drops;
 
-	/* 0. decrease usage count, so when we ask more,
-	 * the packet can be dropped in recv_request
+	/* On exclusive ports, unregister while this file still owns the port.
+	 * CCB_CTRL permits multiple opens and has no critical-user bit.
 	 */
-	atomic_dec(&port->usage_cnt);
-
-	/*BEGIN mipc port debug,add by haowei.cheng*/
-	{
-		port->current_pid = 0;
-		memset(port->current_common,0,sizeof(port->current_common));
-		strcpy(port->current_common,"");
-		CCCI_DEBUG_LOG(port->md_id, CHAR,"port %s close by %s,pid=%d,usage_cnt=%d\n",
-			port->name,current->comm,current->pid,atomic_read(&port->usage_cnt));
-	}
-	/*END mipc port debug,add by haowei.cheng*/
-
-	/* 1. purge Rx request list */
+	port_user_unregister(port);
+	__skb_queue_head_init(&discard);
 	spin_lock_irqsave(&port->rx_skb_list.lock, flags);
-	while ((skb = __skb_dequeue(&port->rx_skb_list)) != NULL) {
-		ccci_free_skb(skb);
-		clear_cnt++;
-	}
-	port->rx_drop_cnt += clear_cnt;
-	/*  flush Rx */
+	atomic_dec(&port->usage_cnt);
+	port->current_pid = 0;
+	port->current_common[0] = '\0';
+	skb_queue_splice_init(&port->rx_skb_list, &discard);
+	cleared = discard.qlen;
+	port->rx_drop_cnt += cleared;
+	drops = port->rx_drop_cnt;
 	port_ask_more_req_to_md(port);
 	spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
-	CCCI_DEBUG_LOG(md_id, CHAR,
-		"port %s close rx_len=%d empty=%d, clear_cnt=%d, drop=%d\n",
-		port->name, port->rx_skb_list.qlen,
-		skb_queue_empty(&port->rx_skb_list),
-		clear_cnt, port->rx_drop_cnt);
-	ccci_event_log(
-		"md%d: port %s close rx_len=%d empty=%d, clear_cnt=%d, drop=%d\n",
-		md_id, port->name,
-		port->rx_skb_list.qlen,
-		skb_queue_empty(&port->rx_skb_list),
-		clear_cnt, port->rx_drop_cnt);
-	port_user_unregister(port);
 
+	while ((skb = __skb_dequeue(&discard)))
+		ccci_free_skb(skb);
+	ccci_event_log("md%d: port %s close clear_cnt=%u, drop=%u\n",
+		port->md_id, port->name, cleared, drops);
 	return 0;
 }
 
@@ -831,48 +794,47 @@ int port_recv_skb(struct port_t *port, struct sk_buff *skb)
 {
 	unsigned long flags;
 	struct ccci_header *ccci_h = (struct ccci_header *)skb->data;
+	struct sk_buff *evicted = NULL;
 
 	spin_lock_irqsave(&port->rx_skb_list.lock, flags);
 	CCCI_DEBUG_LOG(port->md_id, TAG,
 		"recv on %s, len=%d\n", port->name,
 		port->rx_skb_list.qlen);
-	if (port->rx_skb_list.qlen < port->rx_length_th) {
-		port->flags &= ~PORT_F_RX_FULLED;
-		if (port->flags & PORT_F_ADJUST_HEADER)
-			port_adjust_skb(port, skb);
-		if (ccci_h->channel == CCCI_STATUS_RX)
-			port->skb_handler(port, skb);
-		else
-			__skb_queue_tail(&port->rx_skb_list, skb);
-		/* set udc status */
-		if (ccci_h->channel == CCCI_UDC_RX)
-			set_udc_status(skb);
-		port->rx_pkg_cnt++;
-		spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
-		__pm_wakeup_event(port->rx_wakelock, jiffies_to_msecs(HZ/2));
-		spin_lock_irqsave(&port->rx_wq.lock, flags);
-		wake_up_all_locked(&port->rx_wq);
-		spin_unlock_irqrestore(&port->rx_wq.lock, flags);
+	if (port->rx_skb_list.qlen >= port->rx_length_th) {
+		if (port->rx_ch == CCCI_UART2_RX && !atomic_read(&port->usage_cnt)) {
+			/* Keep the most recent packets until ttyC0 is opened. */
+			evicted = __skb_dequeue(&port->rx_skb_list);
+			port->rx_drop_cnt++;
+		} else {
+			int ret = -CCCI_ERR_PORT_RX_FULL;
 
-		return 0;
+			port->flags |= PORT_F_RX_FULLED;
+			if (port->flags & PORT_F_ALLOW_DROP) {
+				port->rx_drop_cnt++;
+				ret = -CCCI_ERR_DROP_PACKET;
+			}
+			spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
+			return ret;
+		}
 	}
-	port->flags |= PORT_F_RX_FULLED;
+	port->flags &= ~PORT_F_RX_FULLED;
+	if (port->flags & PORT_F_ADJUST_HEADER)
+		port_adjust_skb(port, skb);
+	if (ccci_h->channel == CCCI_STATUS_RX)
+		port->skb_handler(port, skb);
+	else
+		__skb_queue_tail(&port->rx_skb_list, skb);
+	if (ccci_h->channel == CCCI_UDC_RX)
+		set_udc_status(skb);
+	port->rx_pkg_cnt++;
 	spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
-	if (port->flags & PORT_F_ALLOW_DROP) {
-		CCCI_NORMAL_LOG(port->md_id, TAG,
-			"port %s Rx full, drop packet\n",
-			port->name);
-		goto drop;
-	} else
-		return -CCCI_ERR_PORT_RX_FULL;
-
- drop:
-	/* only return drop and caller do drop */
-	CCCI_NORMAL_LOG(port->md_id, TAG,
-		"drop on %s, len=%d\n", port->name,
-		port->rx_skb_list.qlen);
-	port->rx_drop_cnt++;
-	return -CCCI_ERR_DROP_PACKET;
+	if (evicted)
+		ccci_free_skb(evicted);
+	__pm_wakeup_event(port->rx_wakelock, jiffies_to_msecs(HZ/2));
+	spin_lock_irqsave(&port->rx_wq.lock, flags);
+	wake_up_all_locked(&port->rx_wq);
+	spin_unlock_irqrestore(&port->rx_wq.lock, flags);
+	return 0;
 }
 
 int port_kthread_handler(void *arg)
@@ -984,10 +946,10 @@ int port_user_unregister(struct port_t *port)
 	if (rx_ch == CCCI_UART1_RX)
 		proxy_set_critical_user(proxy_p, CRIT_USR_META, 0);
 
-	CCCI_DEBUG_LOG(md_id, TAG, "critical user check: 0x%x\n",
-		proxy_p->critical_user_active);
-	ccci_event_log("md%d: critical user check: 0x%x\n",
-		md_id, proxy_p->critical_user_active);
+	CCCI_DEBUG_LOG(md_id, TAG, "critical user check: 0x%lx\n",
+		READ_ONCE(proxy_p->critical_user_active));
+	ccci_event_log("md%d: critical user check: 0x%lx\n",
+		md_id, READ_ONCE(proxy_p->critical_user_active));
 	return 0;
 }
 

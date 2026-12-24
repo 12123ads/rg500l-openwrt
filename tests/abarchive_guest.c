@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 
+#define FOREIGN_DIR "/tmp/rg-ab/incoming"
 #define HTTP "http://ota.test:18080/"
 #define HTTPS "https://ota.test:18443/"
 static struct ab_live live={.serial=10,.state="confirmed",.control="0f0001000e000100",
@@ -52,17 +53,13 @@ int ab_plan(const struct ab_live *l,const struct ab_package *p,const struct ab_p
            next->r.serial==11 && l->control[8*l->active+5]=='1');
     int fd=open("/tmp/test-commits",O_CREAT|O_EXCL|O_WRONLY,0600);
     assert(fd>=0 && write(fd,"x",1)==1 && !close(fd));
-    return ab_incoming(next);
+    struct ab_release received;
+    return ab_verify(next->source,AB_KEY,&received) || received.serial!=11 ||
+           strcmp(received.endc,"ENDC_211028") || strcmp(received.manifest_sha256,next->r.manifest_sha256);
 }
-int ab_control(const struct ab_live *l,const char *word) { (void)l; (void)word; abort(); }
-int ab_factory_control(const struct ab_live *l,const char *word) { return ab_control(l,word); }
+int ab_factory_control(const struct ab_live *l,const char *word) { (void)l; (void)word; abort(); }
 int ab_services(const struct ab_live *l) { (void)l; abort(); }
 int ab_download_ready(const struct ab_live *l) { return ab_services(l); }
-int ab_restart(void) { abort(); }
-int ab_complete(const struct ab_live *l,const struct ab_package *p) { (void)l; (void)p; abort(); }
-int ab_fault(const struct ab_live *l,const struct ab_package *p) { return ab_complete(l,p); }
-int ab_resume(const struct ab_live *l,const struct ab_package *p,const char *batch)
-{ (void)batch; return ab_complete(l,p); }
 
 static void absent(const char *name)
 {
@@ -109,9 +106,13 @@ static pid_t start_cli(const char *op,const char *path)
     assert(pid>=0);
     if (!pid) {
         if (!strcmp(op,"check-archive"))
-            execl("/sbin/sysupgrade","sysupgrade","-T",path,(char *)NULL);
-        else
-            execl("/sbin/sysupgrade","sysupgrade",path,(char *)NULL);
+            execl("/rom/usr/sbin/rg-ab","/rom/usr/sbin/rg-ab",op,path,(char *)NULL);
+        else {
+            /* procd validates with services alive immediately before stage2. */
+            char *check[]={"/rom/usr/sbin/rg-ab","check-archive",(char *)path,NULL};
+            if (device_manager(3,check)) _exit(1);
+            execl("/rom/usr/sbin/rg-ab","/rom/usr/sbin/rg-ab",op,path,"reset",(char *)NULL);
+        }
         _exit(127);
     }
     return pid;
@@ -183,7 +184,7 @@ static void interrupted_download(void)
     assert(dprintf(conn,"HTTP/1.1 200 OK\r\nContent-Length: %ld\r\n\r\n",(long)st.st_size)>0 &&
            write(conn,part,sizeof(part))==sizeof(part) && !close(source));
     assert(intake_lock()<0);
-    int lock=slot_lock(WRITER,0,0);
+    int lock=slot_lock(WRITER,0);
     assert(lock>=0 && !close(lock));
     int status;
     assert(!kill(pid,SIGKILL) && waitpid(pid,&status,0)==pid &&
@@ -194,8 +195,8 @@ static void interrupted_download(void)
     close(listener);
     lock=intake_lock();
     assert(lock>=0 && !close(lock));
-    absent(AB_NEW);
-    assert(!access(AB_DROP "/keep",F_OK));
+    absent(AB_STATE "/incoming");
+    assert(!access(FOREIGN_DIR "/keep",F_OK));
 }
 
 static void prior(void)
@@ -227,8 +228,8 @@ int main(int argc,char **argv)
     umask(077);
     assert(!mount("tmpfs","/tmp","tmpfs",0,"size=16m") &&
            !mount("/overlay","/overlay",NULL,MS_BIND,NULL));
-    assert(!mkdir("/tmp/rg500l",0700) && !mkdir("/tmp/rg-ab",0700) && !mkdir(AB_DROP,0700));
-    put(AB_DROP "/keep","");
+    assert(!mkdir("/tmp/rg500l",0700) && !mkdir("/tmp/rg-ab",0700) && !mkdir(FOREIGN_DIR,0700));
+    put(FOREIGN_DIR "/keep","");
     put(AB_LOCK,"");
     put("/modemroot/archive-test-modem","");
     put("/tmp/rg500l/at.lock","");
@@ -251,12 +252,13 @@ int main(int argc,char **argv)
      * with read-only state. No planner or configuration export can run. */
     strcpy(live.state,"pending");
     live.control[5]='0';
-    const char *good[]={"/raw","/ota",HTTP "ota",HTTPS "ota"};
+    const char *good[]={"/raw","/ota",HTTP "ota",HTTPS "ota","container:/container"};
+    const long verified=sizeof(good)/sizeof(*good);
     for (size_t i=0;i<sizeof(good)/sizeof(*good);i++) {
         put("/modemroot/reply",i==1?"ENDC_211028\r\nOK\r\n":matching);
         assert(!run("check-archive",good[i]) && queries()==(long)i+1 && !commits);
     }
-    absent(AB_NEW);
+    absent(AB_STATE "/incoming");
     const char *ca="/rom/etc/ssl/certs/ca-certificates.crt";
     assert(!rename(ca,"/saved-ca") && run("check-archive",HTTPS "ota") && !rename("/saved-ca",ca));
     const char *remote_bad[]={HTTP "missing",HTTPS "changed","https://wrong.test:18443/ota",
@@ -269,26 +271,26 @@ int main(int argc,char **argv)
         if (access(bad,F_OK)) break;
         assert(run("check-archive",bad));
     }
-    assert(queries()==4 && !commits);
+    assert(queries()==verified && !commits);
     absent("/escaped");
     assert(!symlink("/ota","/tmp/link") && run("check-archive","/tmp/link"));
     assert(!mkfifo("/tmp/fifo",0600) && run("check-archive","/tmp/fifo"));
     assert(!link("/ota","/hard") && run("check-archive","/ota") && !unlink("/hard"));
     assert(!chmod("/ota",0666) && run("check-archive","/ota") && !chmod("/ota",0600));
-    assert(run("check-archive",AB_DROP) && queries()==4);
+    assert(run("check-archive",FOREIGN_DIR) && queries()==verified);
     live.serial=9;
-    assert(run("check-archive","/ota") && queries()==4);
+    assert(run("check-archive","/ota") && queries()==verified);
     live.serial=10;
 
     assert(!mount(NULL,"/overlay",NULL,MS_REMOUNT|MS_BIND|MS_NOATIME,NULL) && readonly_preflight());
     prior();
-    assert(run("apply-archive",HTTP "ota") && !commits && queries()==5);
+    assert(run("apply-archive",HTTP "ota") && !commits && queries()==verified+1);
     live.control[5]='1';
     strcpy(live.state,"confirmed");
     /* A past -T never authorizes another file, another HTTP response, or
      * the same image after the running modem reports a different ENDC. */
     assert(!rename("/ota","/original") && !rename("/changed","/ota"));
-    assert(run("apply-archive","/ota") && !commits && queries()==5);
+    assert(run("apply-archive","/ota") && !commits && queries()==verified+1);
     assert(!rename("/ota","/changed") && !rename("/original","/ota"));
     const char *invalid[]={"+QKENDC: ENDC_999999\r\nOK\r\n","AT+QKENDC\r\nOK\r\n",
                            "+QKENDC: ENDC_211028\r\n+QKENDC: ENDC_211028\r\n",
@@ -300,11 +302,10 @@ int main(int argc,char **argv)
     put("/modemroot/reply",matching);
     put("/modemroot/fail","");
     assert(run("apply-archive",HTTPS "ota") && !commits && !unlink("/modemroot/fail"));
-    absent(AB_NEW);
+    absent(AB_STATE "/incoming");
     assert(!run("apply-archive",HTTPS "ota") && commits==1);
-    struct ab_release frozen;
-    assert(!ab_verify(AB_NEW,AB_KEY,&frozen) && frozen.serial==11 &&
-           !strcmp(frozen.endc,"ENDC_211028") && !access(AB_DROP "/keep",F_OK));
+    absent(AB_STATE "/incoming");
+    assert(!access(FOREIGN_DIR "/keep",F_OK));
     assert(!kill(server,SIGTERM) && waitpid(server,NULL,0)==server);
     puts("AB archive guest PASS");
     fflush(stdout);

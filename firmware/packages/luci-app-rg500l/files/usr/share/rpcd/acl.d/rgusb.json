@@ -1,0 +1,7 @@
+{
+  "rgusb": {
+    "description": "RG500L USB network and read-only serial port",
+    "read": { "ubus": { "rgusb": ["status"] }, "uci": ["rg_ports"] },
+    "write": { "uci": ["rg_ports"] }
+  }
+}

@@ -1,0 +1,17 @@
+--- a/etc/init.d/sysfixtime
++++ b/etc/init.d/sysfixtime
+@@ -26,10 +26,14 @@
+ }
+ 
+ hwclock_load() {
++	# The board service validates two advancing samples before networking.
++	[ ! -x /rom/etc/init.d/rg-rtc ] || return 0
+ 	[ -e "$RTC_DEV" ] && [ -e "$HWCLOCK" ] && $HWCLOCK -s -u -f $RTC_DEV
+ }
+ 
+ hwclock_save(){
++	# Filesystem mtimes and an arbitrary shutdown clock cannot calibrate the PMIC.
++	[ ! -x /rom/etc/init.d/rg-rtc ] || return 0
+ 	[ -e "$RTC_DEV" ] && [ -e "$HWCLOCK" ] && $HWCLOCK -w -u -f $RTC_DEV && \
+ 		logger -t sysfixtime "saved '$(date)' to $RTC_DEV"
+ }

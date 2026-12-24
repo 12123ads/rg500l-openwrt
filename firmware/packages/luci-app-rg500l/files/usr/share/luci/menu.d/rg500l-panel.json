@@ -1,0 +1,8 @@
+{
+  "admin/system/rg500l-panel": {
+    "title": "面板按键与指示灯",
+    "order": 68,
+    "action": { "type": "view", "path": "rg500l/panel" },
+    "depends": { "acl": ["rgpanel"], "fs": { "/usr/libexec/rg-panel": "executable" } }
+  }
+}

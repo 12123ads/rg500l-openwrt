@@ -1,6 +1,6 @@
 #!/bin/sh
-# One procd writer. Keep the hour of detail in RAM. Only dirty totals
-# reach overlay, every six hours and on orderly shutdown.
+# One procd writer. Keep 12 hours of detail in RAM. Only dirty totals
+# reach the history checkpoint, every six hours and on orderly shutdown.
 umask 077
 mkdir -p /tmp/rg-history && cd /tmp/rg-history || exit 1
 checkpoint=/etc/rgstats
@@ -9,16 +9,20 @@ uptime_s() { cut -d. -f1 /proc/uptime; }
 saved=
 last=$(uptime_s)
 persistent=0
+tick=0
+stopping=0
 if [ -e "$checkpoint" ]; then
 	saved=$(awk -v action=restore -f "$program" "$checkpoint") || exit 1
 	persistent=1
 fi
 flush() {
+	local record
 	[ -s state ] || return
-	total=$(cut -d' ' -f1,2 < state | head -n1)
-	[ "$saved" != "$total" ] || return
-	if echo "$total" > "$checkpoint.new" && mv "$checkpoint.new" "$checkpoint"; then
-		saved=$total
+	record=$(awk -v action=persist -f "$program" state) || return 1
+	[ -n "$record" ] || return 1
+	[ "$saved" != "$record" ] || return
+	if echo "$record" > "$checkpoint.new" && mv "$checkpoint.new" "$checkpoint"; then
+		saved=$record
 		persistent=1
 	else
 		persistent=0
@@ -26,15 +30,54 @@ flush() {
 		echo 'rg-history: checkpoint failed' >&2
 	fi
 }
-trap 'flush; exit 0' TERM INT
-while :; do
-	device=-
-	idx=-
-	up=-
-	rx=-
-	tx=-
+field() { jsonfilter -s "$wan" -e "@.$1" 2>/dev/null; }
+signal() { jsonfilter -s "$radio" -e "@.$1" 2>/dev/null; }
+billing_day() {
+	local b
+	b=$(uci -q get rg500l.stats.billing_day 2>/dev/null)
+	case "$b" in ''|*[!0-9]*) b=1;; esac
+	[ "$b" -ge 1 ] && [ "$b" -le 31 ] || b=1
+	echo "$b"
+}
+# Two /proc/stat reads give whole-device utilisation. No baseline, a restarted
+# sampler or an implausible delta yields null. Only the latest counters stay in
+# RAM; the persistent checkpoint keeps its totals-only format.
+cpu_percent() {
+	local tag u n s i w irq sirq steal rest total busy pt ptotal pbusy dt dtotal dbusy
+	read -r tag u n s i w irq sirq steal rest < /proc/stat 2>/dev/null || return 0
+	[ "$tag" = cpu ] || return 0
+	case "$u$n$s$i$w$irq$sirq$steal" in ''|*[!0-9]*) return 0;; esac
+	total=$((u+n+s+i+w+irq+sirq+steal))
+	busy=$((total-i-w))
+	if [ -s cpu.prev ]; then
+		read -r pt ptotal pbusy < cpu.prev
+		case "$pt$ptotal$pbusy" in ''|*[!0-9]*) ;; *)
+			dt=$(($1-pt)); dtotal=$((total-ptotal)); dbusy=$((busy-pbusy))
+			if [ "$dt" -ge 20 ] && [ "$dt" -le 90 ] && [ "$dtotal" -gt 0 ] &&
+			   [ "$dbusy" -ge 0 ] && [ "$dbusy" -le "$dtotal" ]; then
+				printf '%s\n' "$(((dbusy*100 + dtotal/2) / dtotal))"
+			fi;;
+		esac
+	fi
+	printf '%s %s %s\n' "$1" "$total" "$busy" > cpu.prev
+}
+# One sample per loop plus one final sample on TERM. The only active modem
+# query is a read-only detail snapshot every tenth tick (five minutes).
+sample_once() {
+	tick=$((tick+1))
+	local detail cells carriers wan radio stamp csq rat billing day wall now source base
+	local prevline prevdev previdx prevrx prevt lastrx lasttx oldidx oldrx oldtx
+	device=- idx=- up=- rx=- tx=-
+	cells= carriers=
+	prevdev= previdx= prevrx= prevt= lastrx= lasttx=
+	if [ -s state ]; then
+		prevline=$(awk 'NR==1 {print $4, $5, $7, $8}' state 2>/dev/null)
+		set -- $prevline
+		if [ $# -eq 4 ]; then
+			prevdev=$1; previdx=$2; prevrx=$3; prevt=$4
+		fi
+	fi
 	wan=$(ubus -t 3 call network.interface.wan status 2>/dev/null)
-	field() { jsonfilter -s "$wan" -e "@.$1" 2>/dev/null; }
 	if [ "$(field up)" = true ] && [ "$(field proto)" = rg500l ]; then
 		device=$(field l3_device)
 		case "$device" in
@@ -48,28 +91,71 @@ while :; do
 			*) device=-;;
 		esac
 	fi
-	csq=
-	rat=
+	if [ -n "$prevdev" ] && [ "$prevdev" != "-" ] && [ "$previdx" != "-" ] &&
+	   [ "$prevrx" != "-" ] && [ "$prevt" != "-" ] &&
+	   { [ "$device" != "$prevdev" ] || [ "$idx" != "$previdx" ]; }; then
+		oldidx=$(cat "/sys/class/net/$prevdev/ifindex" 2>/dev/null)
+		if [ "$oldidx" = "$previdx" ]; then
+			oldrx=$(cat "/sys/class/net/$prevdev/statistics/rx_bytes" 2>/dev/null)
+			oldtx=$(cat "/sys/class/net/$prevdev/statistics/tx_bytes" 2>/dev/null)
+			oldidx=$(cat "/sys/class/net/$prevdev/ifindex" 2>/dev/null)
+			[ "$oldidx" = "$previdx" ] || { oldrx=; oldtx=; }
+			case "$oldrx" in ''|*[!0-9]*) ;; *) lastrx=$oldrx;; esac
+			case "$oldtx" in ''|*[!0-9]*) ;; *) lasttx=$oldtx;; esac
+		fi
+	fi
+	csq= rat= stamp=
 	if [ "$(cat /tmp/rg500l/modem 2>/dev/null)" = ready ]; then
 		radio=$(cat /tmp/rg500l/radio 2>/dev/null)
-		signal() { jsonfilter -s "$radio" -e "@.$1" 2>/dev/null; }
 		stamp=$(signal time)
 		csq=$(signal csq)
 		rat=$(signal rat)
-	else
-		stamp=
 	fi
+	billing=$(billing_day)
+	day=$(date +%Y-%m-%d 2>/dev/null)
+	wall=$(date +%s 2>/dev/null)
 	now=$(uptime_s)
+	cpu=$(cpu_percent "$now")
+	temps=$("/usr/libexec/rg500l/sensors" 2>/dev/null)
+	soc=$(jsonfilter -s "$temps" -e '@.soc_mc' 2>/dev/null)
+	md=$(jsonfilter -s "$temps" -e '@.md_5g_mc' 2>/dev/null)
+	# Metering instant is now: counters, uptime and now are read together.
+	# The read-only detail query may take up to its 20 s timeout and must not
+	# move the counter/uptime sample it is attached to.
+	if [ "$stopping" -eq 0 ] && [ $((tick % 10)) -eq 1 ] &&
+	   [ "$device" != "-" ] && [ -x /modemroot/usr/bin/rg-ril ] &&
+	   [ "$(cat /tmp/rg500l/modem 2>/dev/null)" = ready ]; then
+		detail=$(ubus -t 20 call rg500l.mobile detail 2>/dev/null)
+		cells=$(jsonfilter -s "$detail" -e '@.cells' 2>/dev/null)
+		carriers=$(jsonfilter -s "$detail" -e '@.carriers' 2>/dev/null)
+		case "$cells" in \[*\]) ;; *) cells=;; esac
+		case "$carriers" in \[*\]) ;; *) carriers=;; esac
+		[ -n "$cells" ] || [ -z "$carriers" ] || cells='[]'
+	fi
 	source=/dev/null
 	[ ! -s state ] || source=state
 	awk -v action=sample -v saved="$saved" -v persistent="$persistent" \
-		-v wall="$(date +%s)" -v now="$now" -v stamp="$stamp" -v csq="$csq" -v rat="$rat" \
+		-v wall="$wall" -v day="$day" -v billing="$billing" \
+		-v cells="$cells" -v carriers="$carriers" \
+		-v now="$now" -v stamp="$stamp" -v csq="$csq" -v rat="$rat" \
+		-v cpu="$cpu" -v soc="$soc" -v md="$md" \
 		-v device="$device" -v idx="$idx" -v up="$up" -v rx="$rx" -v tx="$tx" \
+		-v lastrx="$lastrx" -v lasttx="$lasttx" \
 		-f "$program" "$source" > state.new && mv state.new state || exit 1
 	if [ $((now-last)) -ge 21600 ]; then
 		flush
 		last=$now
 	fi
-	sleep 30 &
-	wait $!
+	/usr/libexec/rg500l/quota sample "$day" "$now" "$stopping" >/dev/null
+}
+trap 'stopping=1; sample_once; flush; exit 0' TERM INT
+while :; do
+	start=$(uptime_s)
+	sample_once
+	end=$(uptime_s)
+	delay=$((30 - (end - start)))
+	if [ "$delay" -gt 0 ]; then
+		sleep "$delay" &
+		wait $!
+	fi
 done

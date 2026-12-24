@@ -1,0 +1,54 @@
+.metrics-page.bands-page { max-width: 62rem; width: 100%; margin-inline: auto; }
+.band-groups { display: grid; gap: 1.75rem; }
+.band-group { min-width: 0; margin: 0; padding: 0; border: 0; }
+.band-group-header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: .75rem; }
+.band-group-header h3 { margin: 0; color: var(--text); font-size:var(--font-base); font-weight: 650; line-height: 1.6; }
+.band-group-header .app-button { flex-shrink: 0; border-radius: var(--control-radius, .75rem); white-space: nowrap; }
+.band-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: .625rem; }
+.band-option { display: flex; justify-content: space-between; align-items: center; gap: .75rem; min-height: 3.5rem; padding: .375rem .75rem; border: 1px solid var(--border); border-radius: var(--card-inner-radius, .75rem); background: var(--surface-subtle); }
+.band-option > span { font-family: var(--font); font-variant-numeric: lining-nums tabular-nums; font-size: var(--font-md); font-weight: var(--weight-semibold); }
+.band-placeholder { min-height: 3.5rem; color: var(--text-secondary); display: grid; align-items: center; }
+.band-feedback { margin-top: 1rem; font-size: .875rem; font-weight: 500; color: var(--text); line-height: 1.6; }
+@media (max-width: 32rem) { .band-options { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Keep the settings and access-tab primitives shared with the other FWA pages. */
+.bands-page .lock-tabs { margin-top: 0; }
+.lock-tabs button, .cell-locks, .lock-form { overflow-wrap: anywhere; }
+.cell-locks, .lock-form { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--space-5); min-width:0; }
+.cell-locks .band-group-header, .bands-page .band-group-header { align-items:center; min-height:2.75rem; }
+.lock-controls > .settings-row:first-child { padding-top:0; }
+.cell-groups .band-group + .band-group { border-top:1px solid var(--divider); padding-top:var(--space-5); }
+.lock-actions, .lock-choices { display:flex; flex-wrap:wrap; align-items:center; gap:.625rem; }
+.lock-choices .app-button { padding-inline:.875rem; }
+.lock-choices [aria-pressed=true] { color:var(--accent-text); background:var(--accent-soft); border-color:var(--accent); }
+.lock-scan-actions { justify-content:flex-end; }
+.lock-list { list-style:none; margin:0; padding:0; }
+.lock-line { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.75rem 1rem; padding-block:1rem; }
+.lock-list > .lock-line + .lock-line { border-top:1px solid var(--divider); }
+.lock-list > .lock-line:first-child { padding-top:.25rem; }
+.lock-data { display:grid; gap:.25rem; flex:1 1 11rem; min-width:0; }
+.lock-data strong { font-size:var(--font-md); font-weight:var(--weight-semibold); }
+.lock-note, .lock-data span, .lock-alert { color:var(--text-secondary); font-size:var(--font-sm); line-height:var(--leading); }
+.lock-match { text-align:end; font-variant-numeric:tabular-nums; }
+.lock-line .lock-actions { margin-inline-start:auto; }
+.lock-line .access-delete { padding-inline:.875rem; color:var(--danger-text); }
+.lock-note { margin:0; }
+.cell-groups .lock-note { margin-bottom:.75rem; }
+.lock-error { color:var(--danger-text); }
+.lock-legacy { border-bottom:1px solid var(--divider); padding-top:0; }
+.lock-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }
+.lock-results, .lock-scan-actions + .lock-note { margin-top:var(--space-4); }
+.lock-results .metrics-viewport { block-size:auto; max-block-size:min(22rem,60svh); overscroll-behavior:contain; }
+.lock-results .lock-list { padding:.375rem; }
+@media (max-width:32rem) {
+  .lock-tabs { gap:.125rem; }
+  .lock-tabs button { font-size:var(--font-sm); padding-inline:.25rem; }
+  .lock-scan-actions { justify-content:stretch; }
+  .lock-scan-actions .app-button { flex:1 1 auto; }
+  .cell-groups .band-group-header { flex-wrap:wrap; }
+  .band-option { padding-inline:.5rem; gap:.25rem; }
+}
+@media (max-width:24rem) {
+  .lock-pair { grid-template-columns:minmax(0,1fr); }
+  .lock-line .lock-actions { margin-inline-start:0; }
+}

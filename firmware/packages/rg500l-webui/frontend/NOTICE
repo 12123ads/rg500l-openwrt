@@ -1,0 +1,40 @@
+Third-party notices for the RG500L WebUI frontend
+=================================================
+
+39Wrt FWA WebUI (MIT)
+---------------------
+The visual source under src/ (templates, styles, navigation and components)
+comes from
+https://github.com/Sankyu-3399/39Wrt-SoftwarePackage.git
+branch fwa-ui, commit 170d51478c16e746088ed9b096011626b566e1dc
+(FWA UI 1.2.3-r1), Copyright (c) 2026 Sankyu, MIT.
+The board adaptation maps data, permissions and actions to OpenWrt. Native
+binding differences cover unavailable samples, retention and SMS capabilities.
+
+Verbatim upstream license text: licenses/39WRT-FWA-LICENSE.txt
+Upstream icon notes: licenses/SF-SYMBOLS.md
+Presentation source verification and SHA-256 manifest:
+work/firmware/log/webui-original-170d514/
+
+Apple SF Symbols
+----------------
+The upstream project owner exported 60 Apple SF Symbols through their SDK
+for this device's local, non-published, self-use interface. The MIT license
+covers the original project code. Apple retains the rights to the artwork,
+which the public Git tree and source archive omit.
+See licenses/SF-SYMBOLS.md and the third-party notice in
+licenses/39WRT-FWA-LICENSE.txt.
+
+A fresh checkout or source archive requires an authorized local copy of
+src/assets/symbols.json from the upstream revision identified above before
+type-checking the UI or building the frontend or firmware. Place the
+unchanged 50,932-byte file at that path relative to this NOTICE. Verify it
+from this directory before building.
+
+    printf '%s  %s\n' 03dfeb488dbad45538490d1e3fd838c2d33dbd0b04366d4dd7b7b91306790a10 src/assets/symbols.json | sha256sum -c -
+
+Bundled third-party code
+------------------------
+Vue, Vue Router, xterm, xterm-addon-fit, markdown-it and its runtime
+dependencies retain their respective notices in licenses/. The upstream
+source notices for minimp3 and the SMS helper are also preserved.

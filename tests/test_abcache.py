@@ -1,98 +1,100 @@
 """Exercise the ARM64 cache with ephemeral signed files in a private tree."""
 import os
+import hashlib
+import io
+import tarfile
 import shutil
+import shlex
 import subprocess
 import unittest
 
-from firmware import HERE, abbuild
+from firmware import HERE, abbuild, image
 from tests import test_abmanifest as fixtures
 
 
 HARNESS = r"""
+#include <dirent.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #include "abruntime.h"
 #undef AB_STATE
 #undef AB_DROP
 #undef AB_KEY
-#undef AB_CONFIG
 #define AB_STATE "state"
 #define AB_DROP "release"
 #define AB_KEY "key.pub"
-#define AB_CONFIG "./export"
+#define AB_SYSUPGRADE "./export"
+#define AB_TAR "./tar"
 #include "abcache.c"
 
 int main(int argc,char **argv)
 {
     if (argc!=2) return 2;
     char hash[65],batch[33];
+    atexit(ab_config_end);
     if (!strcmp(argv[1],"capture")) return ab_capture(hash)!=0;
-    if (!strcmp(argv[1],"marker")) return ab_applied(batch,hash)!=0;
-    if (!strcmp(argv[1],"freeze")) {
-        struct ab_package p={.source=AB_DROP};
-        if (ab_verify_open(AB_DROP,AB_KEY,&p.r,&p.f)) return 2;
-        int rc=ab_incoming(&p);
-        ab_close_payloads(&p.f);
-        return rc!=0;
+    if (!strcmp(argv[1],"lifetime")) {
+        char again[65],dir[128],path[320];
+        struct dirent *entry;
+        struct stat st;
+        DIR *scan;
+        int found=0,fd;
+        unsigned char byte;
+        if (ab_capture(hash)) return 2;
+        /* The export stays runnable, but its source is now a different valid
+         * archive. Reuse must return the first hash, not re-run the export. */
+        if (rename("config2.tgz","config.tgz")) return 3;
+        if (ab_capture(again) || strcmp(hash,again)) return 4;
+        if (mkdir("upper",0755) || config_restore("upper",hash)) return 5;
+        scan=opendir(".");
+        while (scan && (entry=readdir(scan)))
+            if (!strncmp(entry->d_name,"rg-ab-cache.",12) &&
+                snprintf(path,sizeof(path),"%s/config.tgz",entry->d_name) < (int)sizeof(path) &&
+                snprintf(dir,sizeof(dir),"%s",entry->d_name) >= 0 &&
+                !stat(dir,&st) && st.st_mode==(S_IFDIR|0700) &&
+                !stat(path,&st) && st.st_mode==(S_IFREG|0600)) {
+                found=1;
+                break;
+            }
+        if (scan) closedir(scan);
+        if (!found) return 6;
+        fd=open(path,O_RDWR);
+        if (fd<0 || pread(fd,&byte,1,0)!=1) return 7;
+        byte^=1;
+        if (pwrite(fd,&byte,1,0)!=1 || close(fd)) return 8;
+        return config_restore("upper",hash)==0;
     }
-    struct ab_release r={.serial=8};
-    memset(r.batch,'b',32);
-    memset(r.manifest_sha256,'d',64);
-    memset(hash,'c',64);
-    hash[64]=0;
-    struct ab_live l={.serial=8,.id="11111111-0000-4abc-8888-000000000000",
-                      .state="recovery",.control="0f0001000e060000"};
-    strcpy(l.batch,r.batch);
-    struct ab_txn t={.serial=8,.purpose="repair",.phase="complete",
-                     .source='a',.target='b',.control="0e0001000f000100"};
-    strcpy(t.batch,r.batch);
-    strcpy(t.manifest_sha256,r.manifest_sha256);
-    strcpy(t.config_sha256,hash);
-    strcpy(t.boot_id,l.id);
-    int upgrade=!strcmp(argv[1],"upgrade-seed");
-    if (upgrade || !strcmp(argv[1],"seed") || !strcmp(argv[1],"standby")) {
+    if (!strcmp(argv[1],"marker")) return ab_applied(batch,hash)!=0;
+    struct ab_txn t={.purpose="repair",.source='a',.target='b',
+                     .boot_id="11111111-0000-4abc-8888-000000000000"};
+    int reset=!strcmp(argv[1],"reset-seed");
+    int upgrade=!strcmp(argv[1],"upgrade-seed") || reset;
+    if (reset && ab_config_source("reset")) return 2;
+    if (upgrade || !strcmp(argv[1],"standby")) {
         struct ab_package p={.source=upgrade?AB_DROP:AB_CURRENT};
         struct ab_release previous;
         if (ab_verify_open(p.source,AB_KEY,&p.r,&p.f) ||
             ab_verify_cached_manifest(AB_CURRENT,AB_KEY,&previous)) return 2;
-        strcpy(l.batch,p.r.batch);
         strcpy(t.batch,p.r.batch);
         strcpy(t.manifest_sha256,p.r.manifest_sha256);
-        int factory=p.r.version==2;
-        l.serial=t.serial=p.r.serial;
+        t.serial=p.r.serial;
         if (upgrade) {
             strcpy(t.purpose,"upgrade");
             strcpy(t.phase,"pending");
             strcpy(t.control,"0e0201000f030000");
         } else {
-            strcpy(t.phase,factory?"standby":"pending");
-            strcpy(t.control,factory?"0f0001000e000000":"0e0001000f050000");
+            strcpy(t.phase,"standby");
+            strcpy(t.control,"0f0001000e000000");
         }
-        int rc=(!factory && ab_receipt(&l,&p.r,hash)) || seed_package("state/seed",&p,&previous,&t);
+        if (ab_capture(hash)) return 2;
+        strcpy(t.config_sha256,hash);
+        int rc=seed_package("state/seed",&p,&previous,&t);
         char state[2];
         if (!rc && (readlink("state/seed/.fs_state",state,2)!=1 || state[0]!='2')) rc=1;
         ab_close_payloads(&p.f);
         return rc;
     }
-    if (!strcmp(argv[1],"source"))
-        return ab_receipt(&l,&r,hash) || ab_txn_write(AB_STATE,&t);
-    if (!strncmp(argv[1],"old-",4)) {
-        strcpy(l.state,"confirmed");
-        strcpy(l.control,"0f0101000e000100");
-        if (strcmp(argv[1],"old-replay")) l.id[35]='1';
-        if (!strcmp(argv[1],"old-unconfirmed")) l.control[13]='0';
-        if (!strncmp(argv[1],"old-trial",9)) {
-            strcpy(l.state,"pending");
-            strcpy(l.control,"0f0600000e000100");
-            if (!strcmp(argv[1],"old-trial-bad")) l.control[11]='1';
-        }
-        if (!strcmp(argv[1],"old-replace") && ab_receipt(&l,&r,hash)) return 2;
-        return ab_peer_receipt(&l,&r,hash)!=0;
-    }
-    l.active=1;
-    strcpy(l.state,"confirmed");
-    strcpy(l.control,t.control);
-    if (strcmp(argv[1],"replay")) l.id[35]='1';
-    if (!strcmp(argv[1],"replace") && ab_receipt(&l,&r,hash)) return 2;
-    return ab_peer_receipt(&l,&r,hash)!=0;
+    return 2;
 }
 """
 
@@ -110,6 +112,12 @@ class Cache(unittest.TestCase):
         source = (HERE / "nand/abcache.c").read_text().replace('"/tmp/', f'"{cls.d}/')
         (cls.d / "abcache.c").write_text(source)
         (cls.d / "cache.c").write_text(HARNESS)
+        root = image.TREE / "build_dir/target-aarch64_cortex-a53_musl/root-mediatek"
+        command = [shutil.which("qemu-aarch64"), "-L", str(root), "-E",
+                   f"LD_LIBRARY_PATH={root}/usr/lib:{root}/lib", str(root / "bin/busybox"), "tar"]
+        wrapper = cls.d / "tar"
+        wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
+        wrapper.chmod(0o700)
         abbuild.program(cls.d, "cache", [cls.d / "cache.c", "abtxn.c", "abmanifest.c"],
                         flags=[f'-DAB_TEST_USIGN="{cls.d}/verify"'])
 
@@ -123,26 +131,55 @@ class Cache(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if success else 1)
         self.assertFalse(list(self.d.glob("rg-ab-cache.*")))
 
-    def test_freeze(self):
-        fixtures.Manifest.setUp(self)
-        self.check("freeze")
-        self.check("freeze", False)
-        dest = self.state / "incoming"
-        for leaf in self.tree.rglob("*"):
-            if leaf.is_file():
-                copy = dest / leaf.relative_to(self.tree)
-                self.assertFalse(os.path.samefile(leaf, copy))
-                self.assertEqual(leaf.read_bytes(), copy.read_bytes())
-        self.assertEqual(list(self.state.iterdir()), [dest])
-
     def seed_export(self):
         seed = self.state / "seed"
         seed.mkdir(0o700)
         command = self.d / "export"
-        command.write_text('#!/bin/sh\nset -e\nif [ "$1" = export ]; then '
-                           '/bin/mkdir -m 700 "$2"; fi\necho ' + "c"*64 + "\n")
+        with tarfile.open(self.d / "config.tgz", "w:gz") as archive:
+            item = tarfile.TarInfo("etc/config/network")
+            data = b"config interface 'wan'\n option apn 'saved.apn'\n"
+            item.size = len(data)
+            archive.addfile(item, io.BytesIO(data))
+            item = tarfile.TarInfo("etc/dropbear/private")
+            item.mode = 0o600
+            item.size = 4
+            archive.addfile(item, io.BytesIO(b"test"))
+            item = tarfile.TarInfo("etc/network-link")
+            item.type, item.linkname = tarfile.SYMTYPE, "config/network"
+            archive.addfile(item)
+        (self.d / "config.tgz").chmod(0o600)
+        # A second, different valid archive the guest swaps in after capture.
+        with tarfile.open(self.d / "config2.tgz", "w:gz") as archive:
+            item = tarfile.TarInfo("etc/config/network")
+            data = b"config interface 'wan'\n option apn 'mutated.apn'\n"
+            item.size = len(data)
+            archive.addfile(item, io.BytesIO(data))
+        (self.d / "config2.tgz").chmod(0o600)
+        command.write_text('#!/bin/sh\nset -e\n[ "$1" = -q ] && [ "$2" = -b ]\n'
+                           'exec /bin/cp config.tgz "$3"\n')
         command.chmod(0o700)
         return seed
+
+    def test_owned_config_archive(self):
+        """One private archive per operation; later live changes cannot matter."""
+        self.seed_export()
+        global_name = self.d / "rg-ab-config.tgz"
+        sentinel = self.d / "sentinel"
+        sentinel.write_bytes(b"pre-existing")
+        global_name.symlink_to("sentinel")
+        # The guest replaces the export source with a different valid archive
+        # after capture; reuse must still restore the first tree and reject a
+        # corrupted retained archive. check() also proves the private
+        # rg-ab-cache.* workspace is gone.
+        self.check("lifetime")
+        upper = self.d / "upper"
+        self.assertIn(b"saved.apn", (upper / "etc/config/network").read_bytes())
+        self.assertNotIn(b"mutated.apn", (upper / "etc/config/network").read_bytes())
+        self.assertEqual(os.readlink(upper / "etc/network-link"), "config/network")
+        self.assertEqual((upper / "etc").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((upper / "etc/dropbear/private").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(os.readlink(global_name), "sentinel")
+        self.assertEqual(sentinel.read_bytes(), b"pre-existing")
 
     def test_factory_cache_and_seed(self):
         fixtures.Manifest.setUp(self)
@@ -158,16 +195,27 @@ class Cache(unittest.TestCase):
         for leaf, blob in files.items():
             fixtures.put(self.tree / "payload" / leaf, blob)
         self.sign(produce(type(self), serial=12, payloads=files))
-        self.check("freeze")
-        incoming = self.state / "incoming"
-        self.assertEqual((incoming / "vendor_info").read_bytes(), vendor)
-        shutil.rmtree(incoming)
         seed = self.seed_export()
         self.check("upgrade-seed")
         target = seed / "rg-ab"
         self.assertEqual((target / "previous/manifest.json").read_bytes(), previous)
         self.assertFalse((target / "previous/vendor_info").exists())
         self.assertEqual((target / "current/vendor_info").read_bytes(), vendor)
+        self.assertIn(b"saved.apn", (seed / "upper/etc/config/network").read_bytes())
+        self.assertEqual(os.readlink(seed / "upper/etc/network-link"), "config/network")
+        self.assertEqual((seed / "upper/etc").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((seed / "upper/etc/dropbear/private").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((target / "current/manifest.sig").stat().st_mode & 0o777, 0o600)
+        self.assertFalse((target / "config").exists())
+        self.assertTrue((target / "applied").is_file())
+        # Reset keeps the signed firmware cache but carries no user configuration.
+        shutil.rmtree(seed)
+        seed = self.seed_export()
+        self.check("reset-seed")
+        target = seed / "rg-ab"
+        self.assertEqual(list((seed / "upper").iterdir()), [])
+        self.assertTrue((target / "applied").read_text().endswith(
+            hashlib.sha256(b"reset\n").hexdigest() + "\n"))
         # Boot the provisioned target and build the standby without the OTA.
         shutil.rmtree(self.tree / "payload")
         shutil.rmtree(current)
@@ -187,63 +235,6 @@ class Cache(unittest.TestCase):
             self.assertEqual((cached / "payload" / leaf).read_bytes(), blob)
             self.assertFalse(os.path.samefile(cached / "payload" / leaf, current / "payload" / leaf))
 
-    def test_repair_seed(self):
-        fixtures.Manifest.setUp(self)
-        current = self.state / "current"
-        shutil.copytree(self.tree, current)
-        seed = self.seed_export()
-        self.check("seed")
-        state = seed / "rg-ab"
-        self.assertEqual((state / "peer").read_bytes(), (self.state / "receipt").read_bytes())
-        self.assertEqual({f.name for f in (state / "previous").iterdir()},
-                         {"manifest.json", "manifest.sig"})
-        self.assertEqual((state / "current/manifest.json").read_bytes(),
-                         (current / "manifest.json").read_bytes())
-        self.assertEqual((seed / "upper").stat().st_mode & 0o777, 0o755)
-        self.assertFalse((state / "applied").exists())
-
-    def test_restarted_source(self):
-        self.check("source")
-        self.check("old-replay", False)
-        self.check("old-unconfirmed", False)
-        self.check("old-confirmed")
-        txn = self.state / "transaction.json"
-        raw = txn.read_bytes()
-        fixtures.put(txn, raw.replace(b'"complete"', b'"pending"'))
-        self.check("old-confirmed")
-        fixtures.put(txn, raw.replace(b'"complete"', b'"failed"'))
-        self.check("old-confirmed", False)
-        fixtures.put(txn, raw)
-        self.check("old-replace")
-        self.check("old-confirmed")
-        (self.state / "receipt.previous").unlink()
-        self.check("old-confirmed", False)
-
-    def test_trial_receipt(self):
-        self.check("source")
-        self.check("old-trial", False)
-        txn = self.state / "transaction.json"
-        raw = txn.read_bytes()
-        fixtures.put(txn, raw.replace(b"0e0001000f000100", b"0f0001000e000100"))
-        self.check("old-trial")
-        self.check("old-trial-bad", False)
-        fixtures.put(txn, raw.replace(b'"complete"', b'"pending"').replace(
-            b"0e0001000f000100", b"0e0001000f050000"))
-        self.check("old-trial")
-        (self.state / "receipt").unlink()
-        self.check("old-trial", False)
-
-    def test_receipts(self):
-        self.check("source")
-        peer = self.state / "peer"
-        (self.state / "receipt").rename(peer)
-        self.check("replay", False)
-        self.check("replace")
-        raw = peer.read_bytes()
-        for n in (0, 2, 39, 72, 137, 201):
-            fixtures.put(peer, raw[:n] + b"f" + raw[n+1:])
-            self.check("peer", False)
-
     def test_marker(self):
         marker = self.state / "applied"
         valid = b"b"*32 + b" " + b"c"*64 + b"\n"
@@ -254,9 +245,9 @@ class Cache(unittest.TestCase):
         self.check("marker", False)
 
     def test_export(self):
+        self.seed_export()
         command = self.d / "export"
-        for extra in ("", "echo", "exit 1"):
-            command.write_text('#!/bin/sh\n/bin/mkdir -m 700 "$2" || exit 1\necho ' +
-                               "b"*64 + "\n" + extra + "\n")
+        for code in (0, 1):
+            command.write_text('#!/bin/sh\n/bin/cp config.tgz "$3"\nexit ' + str(code) + '\n')
             command.chmod(0o700)
-            self.check("capture", not extra)
+            self.check("capture", code == 0)

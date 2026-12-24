@@ -1,0 +1,12 @@
+#!/bin/sh
+# Preserve odhcpd's advertised prefixes across cellular prefix changes and reboot.
+old=/tmp/odhcpd-piodir
+new=/etc/odhcpd-piodir
+[ "$(uci -q get dhcp.odhcpd.piodir)" = "$old" ] || exit 0
+
+mkdir -p "$new" || exit 1
+for entry in "$old"/odhcpd.pio.*; do
+	[ -f "$entry" ] && [ ! -L "$entry" ] || continue
+	cp -p "$entry" "$new/" || exit 1
+done
+uci set dhcp.odhcpd.piodir="$new" && uci commit dhcp

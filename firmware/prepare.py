@@ -1,5 +1,6 @@
 """Fetch an immutable OpenWrt checkout and local feed trees, separate from device data."""
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -16,10 +17,16 @@ SOURCES = {
     "luci": ("140badcef72924e8bfa895c74525d79575462520",
              "4003806675bba9df3b7f2a1f3ce68c31fff001e5b67a3ad47fd9a9a59d35f4b9"),
 }
+THEMES = {
+    "luci-theme-argon": ("jerrykuku", "ffddd4c3c27c55031881c7e7906f649206c4ee04",
+                         "d39c7dbdcedbeb4a53fff6a7436f5f86564b5162705a5a1b69477e1405968250"),
+    "luci-theme-glass": ("rchen14b", "d3207f55c7a9f52c1bf59e02fdd484fc8453620f",
+                         "62d70cdc502f9cbcf2a97e7fd14c25451cbbb6f410642d7bd3d9374821831b46"),
+}
 TREE = WORK / "openwrt"
 
 
-def fetch(name, revision, digest):
+def fetch(name, revision, digest, owner="openwrt"):
     pins = WORK / "pins"
     pins.mkdir(parents=True, exist_ok=True)
     path = pins / (name + ".tar.gz")
@@ -31,7 +38,7 @@ def fetch(name, revision, digest):
             subprocess.run(["curl", "-fLSs", "--proto", "=https", "--retry", "3",
                             "--connect-timeout", "15", "--max-time", "600",
                             "-o", tmp / "download",
-                            f"https://codeload.github.com/openwrt/{name}/tar.gz/{revision}"],
+                            f"https://codeload.github.com/{owner}/{name}/tar.gz/{revision}"],
                            check=True)
             check(tmp / "download", digest)
             (tmp / "download").replace(path)
@@ -46,6 +53,66 @@ def fetch(name, revision, digest):
         stamp.write_text(digest + "\n")
 
 
+def board_package(source, feed="packages"):
+    """Stage the board's native package variants without changing the pinned feed."""
+    board = WORK / "board-packages" / source.name
+    entry = TREE / "package/feeds" / feed / source.name
+    if not entry.is_symlink() or entry.resolve() not in (source, board):
+        raise RuntimeError("unexpected feed package path: " + source.name)
+    if board.exists():
+        shutil.rmtree(board)
+    shutil.copytree(source, board, symlinks=True)
+    if entry.resolve() != board:
+        entry.unlink()
+        entry.symlink_to(board)
+    return board
+
+
+def stage_lan_speed():
+    source = WORK / "packages/net/librespeed-go"
+    board = board_package(source)
+    recipe = (source / "Makefile").read_text()
+    if "PKG_RELEASE:=5\n" not in recipe or "include ../../lang/golang/golang-package.mk" not in recipe:
+        raise RuntimeError("unexpected native librespeed-go recipe")
+    (board / "Makefile").write_text(recipe.replace("PKG_RELEASE:=5\n", "PKG_RELEASE:=6\n")
+                                    .replace("include ../../lang/golang/", "include $(TOPDIR)/feeds/packages/lang/golang/"))
+    (board / "patches").mkdir(exist_ok=True)
+    shutil.copyfile(HERE / "target/librespeed-lan-abort.patch", board / "patches/980-rg500l-abort.patch")
+    shutil.copyfile(HERE / "files/etc/config/librespeed-go", board / "files/librespeed-go.config")
+
+
+def stage_terminal():
+    board = board_package(WORK / "packages/utils/ttyd")
+    subprocess.run(["patch", "-s", "-p1", "--batch", "--fuzz=0", "-i", HERE / "target/ttyd-native.patch"],
+                   cwd=board, check=True)
+    shutil.copyfile(HERE / "files/etc/config/ttyd", board / "files/ttyd.config")
+    shutil.copyfile(HERE / "target/ttyd-tls.sh", board / "files/rg-ttyd-tls")
+
+
+def stage_themes():
+    for name, (owner, revision, digest) in THEMES.items():
+        fetch(name, revision, digest, owner)
+        source = WORK / name
+        dest = TREE / "package" / name
+        dest.mkdir(exist_ok=True)
+        for file in ("Makefile", "LICENSE"):
+            shutil.copyfile(source / file, dest / file)
+        for directory in ("htdocs", "less", "po", "root", "ucode"):
+            if (source / directory).is_dir():
+                shutil.copytree(source / directory, dest / directory, dirs_exist_ok=True)
+    bootstrap = board_package(WORK / "luci/themes/luci-theme-bootstrap", "luci")
+    for theme in (bootstrap, TREE / "package/luci-theme-argon"):
+        subprocess.run(["patch", "-s", "-p1", "--batch", "--fuzz=0",
+                        "-i", HERE / "target" / (theme.name + "-home.patch")],
+                       cwd=theme, check=True)
+    glass = TREE / "package/luci-theme-glass"
+    # Keep the board's existing package trust and pin the separate translation.
+    for path in ("root/etc/apk/keys/glass-apk.rsa.pub", "root/etc/opkg/keys/ef97c468af77cea1"):
+        (glass / path).unlink(missing_ok=True)
+    recipe = glass / "Makefile"
+    recipe.write_text(recipe.read_text().replace("PKG_RELEASE:=1\n", "PKG_RELEASE:=1\nPKG_PO_VERSION:=1.2.0-r1\n"))
+
+
 def prepare():
     if os.environ.get("RG_FULL_PROFILE") or os.environ.get("RG_MODEL_BASE", "0") != "0":
         raise RuntimeError("unsupported legacy build profile")
@@ -56,8 +123,12 @@ def prepare():
     feeds = "".join(f"src-link {name} {WORK/name}\n" for name in ("packages", "luci"))
     (TREE / "feeds.conf").write_text(feeds)
     subprocess.run(["bash", HERE/"board.sh"], check=True)
-    for args in (("update", "-a"), ("install", "-a", "-p", "luci"), ("install", "cgi-io")):
+    for args in (("update", "-a"), ("install", "-a", "-p", "luci"),
+                 ("install", "cgi-io", "librespeed-cli", "librespeed-go", "ttyd", "wget", "coreutils")):
         subprocess.run(["./scripts/feeds", *args], cwd=TREE, check=True)
+    stage_lan_speed()
+    stage_terminal()
+    stage_themes()
     subprocess.run(["make", "-j1", "defconfig"], cwd=TREE, check=True)
     config = (TREE / ".config").read_text().splitlines()
     for setting in ('CONFIG_TARGET_PROFILE="DEVICE_quectel_rg500l-eu"',

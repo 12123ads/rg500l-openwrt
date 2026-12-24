@@ -7,17 +7,12 @@
 #include <sys/wait.h>
 #include "abruntime.h"
 #include "abparts.h"
-#include "abrefs.h"
 
 enum { PAGE=4096, BLOCK=262144, COPIES=4, HEAD=2048, BOOT=12, SIG=13, ROOT=14 };
 typedef unsigned char image_t[COPIES][BLOCK];
 static unsigned char replacement[8];
 #define MUTATE_SLOT(block) memcpy((block)+HEAD+8,replacement,8)
 #define SLOT_TAG "RG-AB IO"
-#define PREINIT "/rom/lib/preinit/02_default_set_state"
-#define PREINIT_SIZE 2331
-#define STARTED "/tmp/rg-ab-started"
-#define BOOT_STATE() ((void)0)
 /* slotio fails closed by exiting. Confine that behaviour to a child while
  * the manager retains its exclusive lock and can record a failed attempt. */
 #define exit _exit
@@ -34,50 +29,9 @@ static int result(pid_t pid)
     return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -1;
 }
 
-static int isolated(const struct ab_live *l)
-{
-    return (!strcmp(l->state,"recovery") || !strcmp(l->state,"confirmed")) &&
-        !strcmp(l->control,l->active?"0e0600000f000100":"0f0001000e060000");
-}
-
-static int transition(const struct ab_live *l,const char *next)
-{
-    if (l->active>1 || strlen(next)!=16 || strlen(l->control)!=16 ||
-        !strcmp(next,l->control))
-        return 0;
-    unsigned i=8*l->active;
-    const char *a=l->control+i, *b=l->control+8-i;
-    const char *x=next+i, *y=next+8-i;
-    if (!strcmp(l->state,"pending"))
-        return (!memcmp(a,"0f050000",8) || !memcmp(a,"0f060000",8)) &&
-            !memcmp(b,"0e000100",8) &&
-            ((!memcmp(y,b,8) &&
-              ((!l->rollback && l->uptime<240 && !memcmp(x,"0f000100",8)) ||
-               (l->uptime>=300 && !memcmp(x,"0f060000",8)))) ||
-             (l->uptime>=300 && !memcmp(x,"0e060000",8) && !memcmp(y,"0f000100",8)));
-    if (l->rollback)
-        return 0;
-    if (memcmp(a,"0f0",3) || a[3]<'0' || a[3]>'6' || memcmp(a+4,"0100",4))
-        return 0;
-    /* A reboot between syncing and selection may increment the healthy
-     * source count. The pending commit resets that count in the same block. */
-    if (isolated(l) || (!strcmp(l->state,"recovery") && !memcmp(b,"0e060000",8) &&
-                        !memcmp(x,"0e000100",8)))
-        return !memcmp(x,"0e000100",8) && !memcmp(y,"0f050000",8);
-    if (memcmp(x,"0f000100",8))
-        return 0;
-    if (!strcmp(l->state,"recovery"))
-        return !memcmp(b,"0e060000",8) && !memcmp(y,b,8);
-    if (strcmp(l->state,"confirmed") || memcmp(b,"0e0",3) ||
-        b[3]<'0' || b[3]>'6' || memcmp(b+4,"0100",4))
-        return 0;
-    return !memcmp(y,"0e060000",8) ||
-        (a[3]!='0' && b[3]<='3' && !memcmp(y,b,8));
-}
-
 static int factory_live(const struct ab_live *l)
 {
-    if (l->active>1 || l->rollback || l->serial<10 || !ab_factory_slots(l->control,'a'+l->active))
+    if (l->active>1 || l->serial<10 || !ab_factory_slots(l->control,'a'+l->active))
         return 0;
     return l->control[8*l->active+5]=='0' ? !strcmp(l->state,"pending") :
         (!strcmp(l->state,"confirmed") || !strcmp(l->state,"recovery"));
@@ -117,25 +71,31 @@ static int factory_transition(const struct ab_live *l,const char *next)
  * Use the model-8 probe, never the resident-only boot/mount/lock policy. */
 static struct ab_live fresh(const struct ab_live *l)
 {
-    (void)check_boot;
-    (void)lock_slot;
     struct ab_live now;
     CHECK(!ab_live_read(&now) && now.active<2 && now.active==l->active &&
-          now.serial==l->serial && now.rollback==l->rollback && ab_uuid(now.id) &&
+          now.serial==l->serial && ab_uuid(now.id) &&
           !strcmp(now.id,l->id) && !strcmp(now.control,l->control) &&
           !strcmp(now.batch,l->batch) && !strcmp(now.state,l->state));
     return now;
 }
 
-static int commit_control(const struct ab_live *l,const char *next,
-                          int (*allowed)(const struct ab_live *,const char *))
+/* A maintenance visit only swaps priorities. Keep the OTA transition policy
+ * separate: neither entry can manufacture the other's success or retry bits. */
+static int visit_transition(const struct ab_live *l,const char *next)
+{
+    static const char *const settled[]={"0f0001000e000100","0e0001000f000100"};
+    return l->active<2 && !strcmp(l->state,"confirmed") &&
+           !strcmp(l->control,settled[l->active]) && !strcmp(next,settled[1-l->active]);
+}
+
+static int commit_control(const struct ab_live *l,const char *next,int visit)
 {
     pid_t pid=fork();
     if (pid)
         return result(pid);
     static image_t image;
     struct ab_live now=fresh(l);
-    CHECK(allowed(&now,next));
+    CHECK(visit ? visit_transition(&now,next) : factory_transition(&now,next));
     TEXT(ATTR "name","misc");
     int fd=open_misc(O_RDONLY);
     CHECK(pread(fd,image,sizeof(image),0)==sizeof(image));
@@ -152,23 +112,14 @@ static int commit_control(const struct ab_live *l,const char *next,
         replacement[j]=strtoul(pair,NULL,16);
     }
     CHECK(!strcmp(actual,l->control));
-    struct timespec ts;
-    CHECK(!clock_gettime(CLOCK_BOOTTIME,&ts));
-    now.uptime=ts.tv_sec;
-    CHECK(allowed(&now,next));
     for (int j=COPIES-1;j>=0;j--)
         commit_block(j,image);
     _exit(0);
 }
 
-int ab_control(const struct ab_live *l,const char *next)
-{
-    return commit_control(l,next,transition);
-}
-
 int ab_factory_control(const struct ab_live *l,const char *next)
 {
-    return commit_control(l,next,factory_transition);
+    return commit_control(l,next,0);
 }
 
 static void detached(unsigned slot)
@@ -213,8 +164,8 @@ static void detached(unsigned slot)
 static int nand_open(const struct ab_live *l,unsigned slot,int j,int mode)
 {
     CHECK(l->active<2 && slot<2 && j>=0 && j<16);
-    int writable=slot==l->active ? j==ROOT :
-        !l->rollback && (l->serial>=10 || (j>=BOOT && j<=ROOT));
+    CHECK(l->serial>=10);
+    int writable=slot!=l->active || j==ROOT;
     CHECK(mode==O_RDONLY || (mode==O_RDWR && slot!=l->active && writable));
     const struct ab_region *r=&ab_expected[slot][j];
     char path[80],value[48];
@@ -262,10 +213,10 @@ static void unchanged(const struct source *src)
 /* A raw clone has no filesystem size or ctime. The running kernel keeps
  * active raw rows read-only. Authenticate the entire region before erasing
  * any peer block, including erased padding after a signed payload. */
-static struct source clone_source(const struct ab_live *l,int j,const struct ab_region *r)
+static struct source raw_source(const struct ab_live *l,unsigned slot,int j,const struct ab_region *r)
 {
-    CHECK(r->capacity==ab_expected[l->active][j].capacity);
-    struct source src={.fd=nand_open(l,l->active,j,O_RDONLY),.clone=1,.length=r->capacity};
+    CHECK(r->capacity==ab_expected[slot][j].capacity);
+    struct source src={.fd=nand_open(l,slot,j,O_RDONLY),.clone=1,.length=r->capacity};
     char hash[65];
     CHECK(!ab_sha256_fd(src.fd,r->length,hash) && !strcmp(hash,r->sha256));
     for (unsigned off=r->length;off<r->capacity;) {
@@ -282,15 +233,11 @@ static void inspect(const struct ab_live *l,const struct ab_release *desired,
                     int sync_raw,struct source *sources)
 {
     fresh(l);
-    if (desired->version==1)
-        CHECK(!l->rollback && (!strcmp(l->state,"confirmed") || !strcmp(l->state,"recovery")));
-    else {
-        CHECK(desired->version==2 && factory_live(l));
-        if (sync_raw)
-            CHECK(l->serial==desired->serial && !strcmp(l->batch,desired->batch));
-        else
-            CHECK(l->control[8*l->active+5]=='1');
-    }
+    CHECK(desired->version==2 && factory_live(l));
+    if (sync_raw)
+        CHECK(l->serial==desired->serial && !strcmp(l->batch,desired->batch));
+    else
+        CHECK(l->control[8*l->active+5]=='1');
     unsigned slot=1-l->active;
     detached(slot);
     const struct ab_slot *s=&desired->slots[slot];
@@ -301,20 +248,55 @@ static void inspect(const struct ab_live *l,const struct ab_release *desired,
               !strcmp(r->label,base->label));
         if (j>=BOOT && j<=ROOT)
             CHECK(r->kind==AB_SYSTEM && !strcmp(r->name,base->name));
-        else if (desired->version==1)
-            CHECK(r->kind==AB_PINNED && !strcmp(r->name,base->name) &&
-                  r->length==base->length && !strcmp(r->sha256,base->sha256));
         else
             CHECK(r->kind==AB_PAYLOAD || (r->kind==AB_CLONE && r->length==r->capacity &&
                                           !strcmp(r->name,base->name)));
         int fd=nand_open(l,slot,j,O_RDONLY);
         CHECK(!close(fd));
         if (r->kind==AB_CLONE || (sync_raw && r->kind==AB_PAYLOAD)) {
-            struct source src=clone_source(l,j,r);
+            struct source src=raw_source(l,l->active,j,r);
             if (sources) sources[j]=src;
             else CHECK(!close(src.fd));
         }
     }
+}
+
+/* Check the bytes that will actually boot, including the logical squashfs
+ * and both UBI tables in the installed root. The writable configuration
+ * volume is independent. Never attach, mount or rewrite the inactive bank. */
+int ab_visit_media(const struct ab_live *l,const struct ab_release *r,const char *backup)
+{
+    const unsigned peer=1-l->active;
+    const char *next=peer ? "0e0001000f000100" : "0f0001000e000100";
+    if (r->version!=2 || r->serial!=l->serial || strcmp(r->batch,l->batch) ||
+        !visit_transition(l,next)) return -1;
+    pid_t pid=fork();
+    if (!pid) {
+        fresh(l);
+        detached(peer);
+        const struct ab_slot *s=&r->slots[peer];
+        for (int j=0;j<16;j++) {
+            if (j==ROOT) {
+                int fd=nand_open(l,peer,j,O_RDONLY);
+                CHECK(!ab_check_installed(s,fd));
+                check_ecc(fd);
+                CHECK(!close(fd));
+            } else {
+                struct source src=raw_source(l,peer,j,&s->regions[j]);
+                CHECK(!close(src.fd));
+            }
+        }
+        fresh(l);
+        _exit(0);
+    }
+    if (result(pid)) return -1;
+    if (!backup) return 0;
+    if (ab_visit_backup(backup)) return -1;
+    int fd=open("/overlay",O_DIRECTORY|O_RDONLY|SAFE);
+    if (fd<0) return -1;
+    int error=syncfs(fd);
+    if (close(fd) || error || commit_control(l,next,1)) return -1;
+    return ab_restart();
 }
 
 int ab_prepare_io(const struct ab_live *l,const struct ab_release *desired,int sync_peer,
@@ -371,34 +353,26 @@ static void program(int fd,const struct source *src,unsigned capacity)
 }
 
 static struct ab_txn writing(const struct ab_live *l,const struct ab_package *p,
-                             const struct ab_txn *intent,const struct ab_txn *expected)
+                             const struct ab_txn *intent)
 {
-    struct ab_txn t;
-    CHECK(l->active<2 && !l->rollback);
-    if (p->r.version==2) {
-        CHECK(intent && factory_live(l));
-        t=*intent;
-        const char *a=l->control+8*l->active,*b=l->control+8*(1-l->active);
-        CHECK(strspn(t.config_sha256,"0123456789abcdef")==64 && !t.config_sha256[64]);
-        if (!strcmp(t.purpose,"upgrade"))
-            CHECK(a[5]=='1' && a[7]=='2' && b[5]=='0' && b[7]=='0');
-        else {
-            CHECK(a[3]=='0');
-            if (!strcmp(t.purpose,"mirror"))
-                CHECK(a[5]=='0' && a[7]=='0');
-            else
-                CHECK(!strcmp(t.purpose,"repair") && a[5]=='1' && b[3]>'3');
-        }
-    } else
-        CHECK(p->r.version==1 && !intent && isolated(l) && !ab_txn_read(AB_STATE,&t));
+    CHECK(p->r.version==2 && intent && factory_live(l));
+    struct ab_txn t=*intent;
+    const char *a=l->control+8*l->active,*b=l->control+8*(1-l->active);
+    CHECK(strspn(t.config_sha256,"0123456789abcdef")==64 && !t.config_sha256[64]);
+    if (!strcmp(t.purpose,"upgrade"))
+        CHECK(a[5]=='1' && a[7]=='2' && b[5]=='0' && b[7]=='0');
+    else {
+        CHECK(a[3]=='0');
+        if (!strcmp(t.purpose,"mirror"))
+            CHECK(a[5]=='0' && a[7]=='0');
+        else
+            CHECK(!strcmp(t.purpose,"repair") && a[5]=='1' && b[3]>'3');
+    }
     CHECK(ab_txn_matches(&t,&p->r) && !strcmp(t.phase,"writing") &&
           t.source=='a'+l->active && t.target=='b'-l->active &&
           (!strcmp(t.purpose,"upgrade") || !strcmp(t.purpose,"mirror") ||
            !strcmp(t.purpose,"repair")) && !strcmp(t.boot_id,l->id) &&
           !strcmp(t.control,l->control));
-    if (expected)
-        CHECK(!strcmp(t.purpose,expected->purpose) &&
-              !strcmp(t.config_sha256,expected->config_sha256));
     return t;
 }
 
@@ -414,7 +388,7 @@ int ab_program(const struct ab_live *l,const struct ab_package *p,const char *me
     const char *suffix=media+sizeof(prefix)-1;
     CHECK(strspn(suffix,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==6 &&
           !strcmp(suffix+6,".ubi"));
-    struct ab_txn t=writing(l,p,intent,NULL);
+    struct ab_txn t=writing(l,p,intent);
     unsigned slot=1-l->active;
     const struct ab_slot *s=&p->r.slots[slot];
     struct source sources[16]={0};
@@ -442,8 +416,6 @@ int ab_program(const struct ab_live *l,const struct ab_package *p,const char *me
                 continue;
             fresh(l);
             detached(slot);
-            if (!intent)
-                writing(l,p,NULL,&t);
             unchanged(src);
             int fd=nand_open(l,slot,j,O_RDWR);
             program(fd,src,ab_expected[slot][j].capacity);

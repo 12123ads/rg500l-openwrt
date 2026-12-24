@@ -3,12 +3,13 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 
 from cryptography.exceptions import InvalidSignature
 
-from kernel import mtk, pack, trial
+from kernel import mtk, pack
 from kernel.mtk import require
-from . import mtdpolicy, residentusb, ubi, upgrade
+from . import fullimage, mtdpolicy, ubi, upgrade
 
 _LK_SHA = "f3db4a0f7aca2b2d2b24b6272fb2806a7c6d88d4721866c817bffdb0ddd8ef19"
 _LK = ("lk", "aee_lk", "lk_main_dtb")
@@ -59,21 +60,29 @@ def verify_medmcu(raw):
     return tuple(mtk.u32(header, 4) for header, _, _ in records)
 
 
+def decode_control(raw):
+    """Read both slots' eight control bytes from four matching preloader records."""
+    require(len(raw) == 4 * ubi.PEB, "misc read")
+    offset = 2048  # LK record offset in every eraseblock, independent of NAND page size.
+    head = raw[offset:offset + 16]
+    require(head[:8] == b"\x00AB0\xff\xff\xff\xff", "invalid boot control header")
+    # The preloader also copies the uninterpreted tail of the 32-byte record.
+    tail = raw[offset + 16:offset + 32]
+    for pos in range(ubi.PEB + offset, len(raw), ubi.PEB):
+        require(raw[pos:pos + 16] == head, "boot control mirrors differ")
+        require(raw[pos + 16:pos + 32] == tail, "boot control mirror tails differ")
+    return head[8:]
+
+
 def _control(raw):
-    ctrl = trial.decode_control(raw)
-    # The preloader copies the entire 32-byte record on mirror recovery.
-    # The trailing bytes have no interpreted fields in this project.
-    tail = raw[2048 + 16:2048 + 32]
-    require(all(raw[pos + 16:pos + 32] == tail for pos in range(262144 + 2048, len(raw), 262144)),
-            "boot control mirror tails differ")
-    require(residentusb.is_confirmed(dict(state="confirmed", ctrl=ctrl)),
-            "expected confirmed A")
+    ctrl = decode_control(raw).hex()
+    require(re.fullmatch(r"0f0[0-6]01000e000100", ctrl), "expected confirmed A")
     return ctrl
 
 
 def _verify_boot_b(raw):
     end = 6407808
-    require(mtk.sha(memoryview(raw)[:end]).hex() == trial.B_BOOT, "unexpected boot_b")
+    require(mtk.sha(memoryview(raw)[:end]).hex() == fullimage.B_BOOT, "unexpected boot_b")
     require(raw.count(b"\xff", end) == len(raw) - end, "boot_b trailer")
     page = pack.PAGE
     require(raw[:8] == b"ANDROID!" and mtk.u32(raw, 36) == page, "boot_b header")
@@ -111,7 +120,7 @@ def verify_backup(directory):
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             require(line == f"{digest}  mtd{i}", f"backup mismatch mtd{i}")
         if i == 49:
-            require(digest == trial.PMT, "unexpected PMT")
+            require(digest == fullimage.PMT, "unexpected PMT")
         elif i == 3:
             _control(data)
         elif i == 35:
@@ -120,8 +129,8 @@ def verify_backup(directory):
             _verify_boot_b(data)
         elif i == 42:
             volume = ubi.root_volume(data)
-            signature = ubi.verify_original(volume, snapshot[41], trial.B_VOLUME)
-            require(mtk.sha(signature).hex() == trial.B_SIGNATURE, "unexpected rootfs_sig_b")
+            signature = ubi.verify_original(volume, snapshot[41], fullimage.B_VOLUME)
+            require(mtk.sha(signature).hex() == fullimage.B_SIGNATURE, "unexpected rootfs_sig_b")
         elif i in retained:
             snapshot[i] = data
     require(snapshot[25] == snapshot[38], "LK copies differ")

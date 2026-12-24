@@ -6,8 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import HERE, TOP, PRIVATE, WORK, adb, dual, upgrade
-from firmware.full import inputs
+from firmware import HERE, TOP, PRIVATE, WORK, adb, disk, upgrade
 
 
 class ADB(unittest.TestCase):
@@ -36,7 +35,7 @@ class ADB(unittest.TestCase):
                 adb.verify({**files, adb.OBSOLETE[0]: b"old"})
 
     @unittest.skipUnless(all(os.environ.get(k) for k in
-                             ("RG_ADB_LINUX", "RG_CELLULAR_PACKAGE", "RG_ADB_CLIENT_ROOT")),
+                             ("RG_ADB_LINUX", "RG_ADB_CLIENT_ROOT")),
                          "requires dummy_hcd, the signed root and an ARM64 USB host client")
     def test_functionfs(self):
         linux = Path(os.environ["RG_ADB_LINUX"]).absolute()
@@ -45,19 +44,17 @@ class ADB(unittest.TestCase):
         for item in ("USB_DUMMY_HCD", "USB_CONFIGFS_F_FS", "USB_CONFIGFS_ECM",
                      "USB_CONFIGFS_ACM", "USB_NET_CDCETHER", "NET_NS"):
             self.assertIn(f"CONFIG_{item}=y", config)
-        _, squash, _ = dual.components(Path(os.environ["RG_CELLULAR_PACKAGE"]).absolute())
         with tempfile.TemporaryDirectory(dir=WORK) as name:
             folder = Path(name)
             root = folder / "guest"
             adb.stage(root)
             init = root / adb.INIT
             init.write_text(init.read_text().replace("11201000.usb", "dummy_udc.0"))
-            with upgrade.memory(squash) as fd:
-                for path in ("bin/busybox", "lib/libc.so", "lib/libgcc_s.so.1"):
-                    dest = root / path
-                    dest.parent.mkdir(exist_ok=True)
-                    dest.write_bytes(inputs._read(fd, path, 4 << 20))
-                    dest.chmod(0o755)
+            for path in ("bin/busybox", "lib/libc.so", "lib/libgcc_s.so.1"):
+                dest = root / path
+                dest.parent.mkdir(exist_ok=True)
+                dest.write_bytes(upgrade.read((disk.TARGET_ROOT / path).resolve(), 4 << 20))
+                dest.chmod(0o755)
             # The host client and its dependencies run in the guest only.
             for path in ("usr/bin/adb", "sbin/ip"):
                 self.assertTrue((client / path).is_file())

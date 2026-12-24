@@ -3,7 +3,7 @@ import json
 import unittest
 
 from firmware import abrelease, mtdpolicy
-from firmware.sim import abfactory, cycle
+from firmware.sim import abfactory, abcycle
 
 
 class FactoryEvidence(unittest.TestCase):
@@ -28,10 +28,10 @@ class FactoryEvidence(unittest.TestCase):
 
     def test_shared_partition_write_is_visible(self):
         class Medium:
-            bitmap = bytearray(cycle.PAGES // 8)
+            bitmap = bytearray(abcycle.PAGES // 8)
 
         snapshot = Medium()
-        misc = mtdpolicy.geometry()[3][1] // cycle.PAGE // 8
+        misc = mtdpolicy.geometry()[3][1] // abcycle.PAGE // 8
         snapshot.bitmap[misc:misc+32] = (b"\x01" + bytes(7))*4
         abfactory.check_unpaired(snapshot)
         for pos in (0, misc+1, len(snapshot.bitmap)-1):

@@ -1,7 +1,25 @@
 --- a/drivers/soc/mediatek/Makefile
 +++ b/drivers/soc/mediatek/Makefile
-@@ -9,3 +9,4 @@
+@@ -9,3 +9,5 @@
  obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
  obj-$(CONFIG_MTK_SVS) += mtk-svs.o
  obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 +obj-$(CONFIG_COMMON_CLK_MT6890) += mtk-dvfsrc-mt6890.o
++obj-$(CONFIG_RG500L_THERMAL) += rg500l-thermal/
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -89,4 +89,14 @@ config MTK_SOCINFO
+ 	  information about the SoC to the userspace including the
+ 	  manufacturer name, marketing name and soc name.
+ 
++config RG500L_THERMAL
++	bool "RG500L-EU calibrated temperature and shared CPU frequency policy"
++	depends on COMMON_CLK_MT6890 && THERMAL_OF && CPU_FREQ
++	depends on SPMI && IIO && RTC_CLASS && FW_LOADER
++	depends on ARM_MEDIATEK_CPUFREQ_HW=n
++	help
++	  Use the board LVTS calibration and firmware-controlled CPU domain.
++	  Read calibrated MT6330 temperatures and four board thermistors.
++	  The SoC temperature limits the maximum requested CPU frequency.
++
+ endmenu

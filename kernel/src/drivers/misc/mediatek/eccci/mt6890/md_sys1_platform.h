@@ -76,7 +76,6 @@ void md_cd_dump_md_bootup_status(struct ccci_modem *md);
 void md_cd_dump_debug_register(struct ccci_modem *md);
 void md_cd_get_md_bootup_status(struct ccci_modem *md, unsigned int *buff, int length);
 void md_cd_check_emi_state(struct ccci_modem *md, int polling);
-void md_cldma_hw_reset(unsigned char md_id);
 //int md_get_mdsys1_hw_info(struct platform_device *dev_ptr, struct ccci_dev_cfg *dev_cfg, struct ccci_modem *md);
 int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 	struct ccci_dev_cfg *dev_cfg, struct md_hw_info *hw_info);

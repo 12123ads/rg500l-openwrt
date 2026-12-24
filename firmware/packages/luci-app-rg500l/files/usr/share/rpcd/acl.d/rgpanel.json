@@ -1,0 +1,7 @@
+{
+  "rgpanel": {
+    "description": "Read registered LED levels and configure RG500L panel controls",
+    "read": { "ubus": { "luci": ["getLEDs"] }, "uci": ["rg_panel"] },
+    "write": { "uci": ["rg_panel"] }
+  }
+}

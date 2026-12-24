@@ -60,11 +60,7 @@
 
 /* 2048*/ /* 256, 100pkts*2*10ms=2000*12B=>24k */
 #define DPMAIF_DL_PIT_ENTRY_SIZE  (DPMAIF_DL_BAT_ENTRY_SIZE * 2)
-#if defined(_DPMAIF_MED_SUPPORT_)
-#define DPMAIF_UL_DRB_ENTRY_SIZE  8400 /* from 512 */
-#else
 #define DPMAIF_UL_DRB_ENTRY_SIZE  2048 /* from 512 */
-#endif
 
 #if defined(MT6297) || defined(_DPMAIF_GEN98_CODA_)
 #define DPMAIF_DL_PIT_BYTE_SIZE   16
@@ -327,14 +323,9 @@ struct dpmaif_rx_queue {
 	struct work_struct dpmaif_rxq0_work;
 	spinlock_t rx_lock;
 	atomic_t rx_processing;
-#if defined(_DPMAIF_MED_SUPPORT_)
-	/*for med case, pit in rx_queue means pit_nat*/
-	atomic_t ipi_processing;
-	atomic_t should_ipi_re_process;
-#endif
 
 	unsigned int  cur_chn_idx:8;
-#if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
+#if defined(_DPMAIF_GEN98_CODA_)
 	unsigned int compact_rx:1;
 #endif
 	unsigned int check_sum:2;
@@ -344,19 +335,6 @@ struct dpmaif_rx_queue {
 	// @mt6297 {
 	unsigned int pit_dp;
 	// @mt6297 }
-#if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
-	/* Bounded compact-PIT diagnostics: counters plus last skipped PIT. */
-	struct {
-		unsigned int compact_cnt;
-		unsigned int bad_index_cnt;
-		unsigned int id_eq_rd_cnt;
-		unsigned int btable0_cnt;
-		unsigned int skb_null_cnt;
-		unsigned int last_pit[4];
-		unsigned int last_id;
-		unsigned int last_rd;
-	} compact_diag;
-#endif
 };
 
 /****************************************************************************
@@ -426,7 +404,7 @@ struct dpmaif_tx_queue {
 	struct delayed_work dpmaif_tx_work;
 
 	spinlock_t tx_lock;
-	atomic_t tx_processing;
+	bool tx_full;
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
 	unsigned int busy_count;
 #endif
@@ -469,11 +447,6 @@ struct hif_dpmaif_ctrl {
 	void __iomem *dpmaif_ao_dl_sram_base;
 	void __iomem *dpmaif_ao_ul_sram_base;
 
-#if defined(_DPMAIF_MED_SUPPORT_)
-	void __iomem *dpmaif_naddr_medhw_ssr1_base;  //BASE_NADDR_MEDHW_SSR1
-	void __iomem *dpmaif_naddr_medhw_bmp_base;	//BASE_NADDR_MEDHW_BMP
-#endif
-
 	unsigned int dpmaif_irq_id;
 	unsigned long dpmaif_irq_flags;
 	atomic_t dpmaif_irq_enabled;
@@ -495,27 +468,7 @@ struct hif_dpmaif_ctrl {
 	//@module stand alone }
 	struct platform_device *plat_dev; /* maybe: no need. */
 
-#if defined(_DPMAIF_MED_SUPPORT_)
-	struct wakeup_source   *rx_wakelock;
-#endif
-
 };
-
-#if defined(_DPMAIF_MED_SUPPORT_)
-/*notify medmcu*/
-enum CCCI_DPMAIF_NOTIFY_EVENT {
-	CCCI_DPMAIF_EVENT_READY = 0,
-	CCCI_DPMAIF_EVENT_STOP,
-};
-
-/* scp notify event*/
-enum SCP_NOTIFY_EVENT {
-	SCP_EVENT_READY = 0,
-	SCP_EVENT_STOP,
-	SCP_EVENT_STOP_ACK, /*ccci needs to receive*/
-	SCP_EVENT_STOP_BY_WDT,
-};
-#endif
 
 #ifndef CCCI_KMODULE_ENABLE
 static inline int ccci_dpma_hif_send_skb(unsigned char hif_id, int tx_qno,

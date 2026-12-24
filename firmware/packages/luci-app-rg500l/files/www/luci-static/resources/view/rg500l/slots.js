@@ -3,6 +3,9 @@
 'require rpc';
 
 const readSlots = rpc.declare({ object: 'rgslots', method: 'status', expect: { '': {} } });
+const readModule = rpc.declare({ object: 'rgmodule', method: 'info', expect: { '': {} } });
+const readIdentifier = rpc.declare({ object: 'rgmodule', method: 'imei', expect: { '': {} } });
+const access = rpc.declare({ object: 'session', method: 'access', params: ['scope', 'object', 'function'], expect: { access: false } });
 const errors = {
 	ram: '当前为内存试用环境，未读取闪存。',
 	busy: '维护工具正在使用启动记录，稍后可刷新。',
@@ -174,6 +177,42 @@ function checker(data) {
 	return block;
 }
 
+function moduleInfo() {
+	const result = E('div', { 'aria-live':'polite', style:'overflow-wrap:anywhere' }), identifier = E('p', { 'aria-live':'polite' });
+	const info = E('button', { type:'button', class:'btn cbi-button' }, ['读取模块型号与版本']);
+	const id = E('button', { type:'button', class:'btn cbi-button' }, ['读取并显示 IMEI']);
+	const section = E('section', { class:'cbi-section' }, [
+		E('h3', {}, ['关于本机']),
+		E('a', { href:L.url('admin','status','overview') }, ['查看板型、内核和存储']),
+		E('p', {}, [info]), result, identifier
+	]);
+	info.addEventListener('click', async () => {
+		info.disabled = true;
+		try {
+			const d = await readModule();
+			if (d.ok) result.replaceChildren(E('p', {}, ['模块型号　' + (d.model || '未上报')]), E('p', {}, ['基带版本　' + (d.revision || '未上报')]));
+			else result.textContent = d.error === 'busy' ? '基带通道忙，尚未查询。' : '模块信息未上报。';
+		} catch { result.textContent = '模块信息读取失败。'; }
+		finally { info.disabled = false; }
+	});
+	id.addEventListener('click', async () => {
+		if (id.dataset.shown === 'yes') {
+			identifier.textContent = ''; id.textContent = '读取并显示 IMEI'; id.dataset.shown = 'no'; return;
+		}
+		id.disabled = true;
+		try {
+			const d = await readIdentifier();
+			if (d.ok && /^[0-9]{15}$/.test(d.imei)) {
+				identifier.textContent = 'IMEI：' + d.imei;
+				id.dataset.shown = 'yes'; id.textContent = '隐藏 IMEI';
+			} else identifier.textContent = d.error === 'busy' ? '基带通道忙，尚未查询。' : 'IMEI 未上报。';
+		} catch { identifier.textContent = 'IMEI 读取失败。'; }
+		finally { id.disabled = false; }
+	});
+	access('ubus', 'rgmodule', 'imei').then(ok => { if (ok) section.appendChild(id); }).catch(() => {});
+	return section;
+}
+
 return view.extend({
 	load: function() { return readSlots().catch(() => ({})); },
 	render: function(data) {
@@ -235,6 +274,7 @@ return view.extend({
 		page.appendChild(E('p', {}, ['AB256 · 此页只读，不能提交升级。']));
 		page.appendChild(refresh);
 		page.appendChild(content);
+		if (data?.model === 8) page.appendChild(moduleInfo());
 		draw(data);
 		return page;
 	},

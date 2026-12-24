@@ -1,22 +1,17 @@
-"""Offline RG500L-EU AB256 trial bundles. No extraction or device operations."""
-import argparse
+"""Private files, signatures and bounded USTAR members for AB256 releases."""
 import base64
 from contextlib import contextmanager
-import hashlib
-import json
 import os
 from pathlib import Path
-import resource
 import stat
-import struct
 import subprocess
 import tarfile
+import tempfile
 import zlib
 
-from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
-from kernel import mtk, pack
+from kernel import pack
 from kernel.mtk import require
-from . import HERE, WORK, disk, image, root, ubi
+from . import WORK, ubi
 
 HOST = WORK / "openwrt/staging_dir/host/bin"
 USIGN = HOST / "usign"
@@ -30,14 +25,21 @@ PARTS = {
     SIG: (28, "rootfs_sig_a", 0x13500000, 1 << 20),
     ROOT: (29, "rootfs_a", 0x13600000, ubi.ROOT_LIMIT),
 }
-FALLBACK = (
-    (40, "boot_b", 0x29B00000, pack.BOOT_SIZE),
-    (41, "rootfs_sig_b", 0x2BB00000, 1 << 20),
-    (42, "rootfs_b", 0x2BC00000, ubi.ROOT_LIMIT),
-)
 LIMITS = {"manifest.json": 4096, "manifest.sig": 256,
           **{name: spec[3] for name, spec in PARTS.items()}}
-MAX_PACKAGE = sum(512 + mtk.align(limit, 512) for limit in LIMITS.values()) + 1024
+
+
+def put(path, data, mode=0o644):
+    require(path.resolve() == path, "unsafe installation path")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        try:
+            out.write(data)
+            out.flush()
+            os.fchmod(out.fileno(), mode)
+            os.replace(out.name, path)
+        finally:
+            Path(out.name).unlink(missing_ok=True)
 
 
 def directory(path):
@@ -78,17 +80,6 @@ def proc(fd):
     return f"/proc/self/fd/{fd}"
 
 
-def manifest(parts):
-    items = {}
-    for name, (number, label, offset, capacity) in PARTS.items():
-        data = parts[name]
-        items[name] = dict(mtd=number, partition=label, offset=offset, capacity=capacity,
-                           length=len(data), sha256=hashlib.sha256(data).hexdigest())
-    record = dict(format="rg500l-upgrade-v1", board=BOARD, target=TARGET, layout="AB256",
-                  compat_version="1.0", version=VERSION, slot="a", mode="trial", files=items)
-    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
-
-
 def sign(message, secret):
     # Only usign consumes the explicitly supplied secret. No default signing key.
     with regular(secret, 4096) as key, memory(message) as fd:
@@ -125,77 +116,11 @@ def check_signature(message, signature, public):
         require(result.returncode == 0, "invalid release signature")
 
 
-def check_tree(tree):
-    base = "/nfi@11005000/nand@0/partitions"
-    with memory(tree) as fd:
-        def get(kind, *args):
-            return subprocess.check_output(["fdtget", "-t", kind, proc(fd), *args],
-                                           pass_fds=(fd,), timeout=10).decode().splitlines()
-
-        require(get("s", "/", "compatible")[0].split()[0] == BOARD, "wrong board")
-        nodes = subprocess.check_output(["fdtget", "-l", proc(fd), base],
-                                        pass_fds=(fd,), timeout=10).decode().splitlines()
-        for number, label, offset, size in (*PARTS.values(), *FALLBACK):
-            node = base + f"/partition@{offset:x}"
-            require(number < len(nodes) and nodes[number] == f"partition@{offset:x}"
-                    and get("s", node, "label") == [label]
-                    and get("x", node, "reg", node, "read-only") == [f"{offset:x} {size:x}", ""],
-                    f"wrong AB256 geometry or writable partition at mtd{number}")
-
-
-def limit_metadata():
-    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
-
-
-def check_trial(squash):
-    expected = {"etc/openwrt_version": (VERSION + "\n").encode(), "etc/rg500l-trial": b"RAM\n"}
-    for name in ("lib/preinit/01_rg500l_trial", "lib/upgrade/platform.sh"):
-        expected[name] = read(HERE / "files" / name, 4096)
-    with memory(squash) as fd:
-        for name in (*expected, "etc/openwrt_release"):
-            with memory(b"") as out:
-                subprocess.run([HOST / "unsquashfs4", "-processors", "1", "-strict-errors",
-                                "-no-wildcards", "-cat", proc(fd), name], pass_fds=(fd,),
-                               stdout=out, stderr=subprocess.DEVNULL, check=True,
-                               timeout=15, preexec_fn=limit_metadata)
-                data = os.pread(out, 4096, 0)
-            if name in expected:
-                require(data == expected[name], f"wrong trial file: {name}")
-            else:
-                for field, value in (("ID", "OpenWrt"), ("RELEASE", "SNAPSHOT"),
-                                     ("REVISION", VERSION), ("TARGET", TARGET)):
-                    prefix = f"DISTRIB_{field}=".encode()
-                    require([s for s in data.splitlines() if s.startswith(prefix)] ==
-                            [prefix + f"'{value}'".encode()], f"wrong release {field}")
-
-
 def inflate(data, limit):
     stream = zlib.decompressobj(31)
     raw = stream.decompress(data, limit + 1)
     require(stream.eof and not stream.unused_data and len(raw) <= limit, "invalid gzip stream")
     return raw
-
-
-def check_parts(parts):
-    digest = root.verify(parts[ROOT], parts[SIG])
-    boot = parts[BOOT]
-    require(pack.PAGE < len(boot) < pack.BOOT_SIZE, "boot size")
-    # Bound gzip expansion before image.validated decompresses the same bytes.
-    limit = image.DT_ADDR - image.LOAD_ADDR
-    stream = boot[pack.PAGE:pack.PAGE + mtk.u32(boot, 8)]
-    require(inflate(stream, limit) == read(disk.KERNEL / "arch/arm64/boot/Image", limit),
-            "unexpected native kernel")
-    tree = image.nand_tree(image.device_tree())
-    check_tree(tree)
-    native = image.validated(boot, tree)
-    require(image.USB3_LAB not in native, "RAM-only USB3 kernel")
-    image.check_kernel(native)
-    initrd = read(disk.KERNEL / "usr/initramfs_inc_data", limit)
-    early = read(WORK / "early/init", limit)
-    require(native.count(initrd) == 1 and inflate(initrd, limit).count(early) == 1 and
-            early.count(digest.encode() + b"\0") == 1, "boot and root volume are not bound")
-    volume = ubi.root_volume(parts[ROOT], fresh=True)
-    check_trial(root.aligned_squash(ubi.payload(volume)))
 
 
 def header(name, size, limit=None):
@@ -222,62 +147,3 @@ def read_member(f, name, limit=None):
     pad = -size % 512
     require(len(data) == size and f.read(pad) == bytes(pad), f"short or dirty member: {name}")
     return data
-
-
-def verify(package, public):
-    with regular(package, MAX_PACKAGE) as f:
-        message = read_member(f, "manifest.json")
-        signature = read_member(f, "manifest.sig")
-        check_signature(message, signature, public)
-        parts = {name: read_member(f, name) for name in PARTS}
-        require(f.read(1025) == bytes(1024), "missing end blocks or trailing data")
-    # Byte equality also rejects duplicate JSON keys, alternate types and extra fields.
-    require(message == manifest(parts), "wrong upgrade metadata, length or digest")
-    check_parts(parts)
-    return json.loads(message)
-
-
-def create(source, output, secret, public):
-    require({p.name for p in directory(source).iterdir()} == {*PARTS, "SHA256SUMS"},
-            "expected exactly the three trial images and SHA256SUMS")
-    parts = {name: read(source / name, LIMITS[name]) for name in PARTS}
-    sums = [hashlib.sha256(data).hexdigest() + "  " + name for name, data in parts.items()]
-    require(sorted(read(source / "SHA256SUMS", 1024).decode("ascii").splitlines()) ==
-            sorted(sums), "wrong input checksums")
-    check_parts(parts)
-    message = manifest(parts)
-    signature = sign(message, secret)
-    check_signature(message, signature, public)
-    require(directory(output.parent).resolve() != source.resolve(), "output inside input directory")
-    with os.fdopen(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
-        write_member(f, "manifest.json", message)
-        write_member(f, "manifest.sig", signature)
-        for name, data in parts.items():
-            write_member(f, name, data)
-        f.write(bytes(1024))
-    return json.loads(message)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    build = commands.add_parser("pack", allow_abbrev=False)
-    build.add_argument("--input", type=Path, required=True)
-    build.add_argument("--secret-key", type=Path, required=True)
-    for cmd in (build, commands.add_parser("verify", allow_abbrev=False)):
-        cmd.add_argument("--public-key", type=Path, required=True)
-        cmd.add_argument("package", type=Path)
-    args = parser.parse_args()
-    try:
-        if args.command == "pack":
-            record = create(args.input, args.package, args.secret_key, args.public_key)
-        else:
-            record = verify(args.package, args.public_key)
-    except (ValueError, OSError, EOFError, LookupError, struct.error, zlib.error, InvalidSignature,
-            UnsupportedAlgorithm, subprocess.SubprocessError) as error:
-        parser.exit(1, f"REJECT: {error or type(error).__name__}\n")
-    print(json.dumps(record, sort_keys=True))
-
-
-if __name__ == "__main__":
-    main()

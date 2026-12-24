@@ -1,2 +1,0 @@
-config boot 'kernel'
-    option mode 'probe'

@@ -9,11 +9,12 @@ TOP = Path(__file__).resolve().parents[1]
 WORK = TOP / "work/firmware"
 SOURCE = TOP / "kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c"
 HEADER = SOURCE.with_suffix(".h")
+PORT = SOURCE.parents[1] / "port/port_net.c"
 
 
 def definition(text, name):
     match = re.search(
-        rf"^static [^\n]*\b{name}\([^;{{]*\n\{{.*?^\}}", text, re.M | re.S)
+        rf"^[\w *]+\b{name}\([^;{{]*\n\{{.*?^\}}", text, re.M | re.S)
     if not match:
         raise ValueError(name)
     return match[0]
@@ -49,11 +50,28 @@ typedef unsigned long long dma_addr_t;
 #define unlikely(x) (x)
 #define OUT 1
 #define TX_FULL 1
+#define TX_IRQ 2
+#define DATA_CHECK_FAIL -7
+#define CCCI_DUMP_MEM_DUMP 0
+#define READ_ONCE(n) (n)
+#define wq_has_sleeper(q) (false)
+#define wake_up_interruptible_all(q) ((void)(q))
+#define CCCI_DEBUG_LOG(...) do { } while (0)
+#define dpmaif_dump_register(...) do { } while (0)
+#define dpmaif_dump_txq_history(...) do { } while (0)
+#define dpmaif_dump_txq_remain(...) do { } while (0)
 #define MODEM_CAP_TXBUSY_STOP 1
 #define HW_REG_CHK_FAIL -2
 #define MD_FORCE_ASSERT_BY_AP_Q0_BLOCKED 1
 #define CCCI_ERR_INVALID_QUEUE_INDEX -1
-#define CCCI_ERR_HIF_NOT_POWER_ON -2
+#define CCCI_ERR_HIF_NOT_POWER_ON 200
+#define DPMAIF_HIF_ID 2
+#define CCMNI_ERR_TX_OK 0
+#define CCMNI_ERR_TX_BUSY 1
+#define CCMNI_ERR_MD_NO_READY 2
+#define CCMNI_ERR_TX_INVAL 3
+#define NET "net"
+#define skb_cow_head(skb,n) (0)
 #define TAG "dpmaif"
 #define DES_DTYP_PD 0x00
 #define DES_DTYP_MSG 0x01
@@ -61,7 +79,7 @@ typedef unsigned long long dma_addr_t;
 #define wmb() do { } while (0)
 #define wait_event_interruptible_exclusive(wq, cond) (0)
 #define CCCI_NOTICE_LOG(...) do { } while (0)
-#define CCCI_ERROR_LOG(...) do { } while (0)
+#define CCCI_ERROR_LOG(md, tag, ...) test_log(&err_logs, __VA_ARGS__)
 #define ERESTARTSYS 512
 
 typedef struct { int value; } atomic_t;
@@ -69,6 +87,8 @@ typedef struct { int value; } atomic_t;
 #define atomic_read(a) ((a)->value)
 #define atomic_set(a, i) ((a)->value = (i))
 #define atomic_sub(i, a) ((a)->value -= (i))
+#define atomic_add(i, a) ((a)->value += (i))
+#define atomic_cmpxchg(a, old, new) ((a)->value == (old) ? ((a)->value = (new), (old)) : (a)->value)
 #define atomic_inc_return(a) (++(a)->value)
 
 typedef struct { int locked; } spinlock_t;
@@ -119,6 +139,7 @@ struct ccci_hif_traffic {
 
 struct hif_dpmaif_ctrl {
     enum hifdpmaif_state dpmaif_state;
+    atomic_t wakeup_src;
     struct dpmaif_tx_queue txq[DPMAIF_TXQ_NUM];
     unsigned char md_id;
     struct ccci_hif_traffic traffic_info;
@@ -129,7 +150,6 @@ static struct hif_dpmaif_ctrl *dpmaif_ctrl;
 static struct hif_dpmaif_ctrl ctrl;
 static struct device test_dev;
 
-static atomic_t dpmaif_tx_lock_full_cnt = ATOMIC_INIT(0);
 static atomic_t dpmaif_tx_dma_fail_cnt = ATOMIC_INIT(0);
 
 #define RING_MAX 16
@@ -150,6 +170,10 @@ static int unmap_count;
 static dma_addr_t unmap_addr[MAX_SKB_FRAGS + 1];
 static unsigned int unmap_len[MAX_SKB_FRAGS + 1];
 static int wcnt_calls;
+static int doorbell_error;
+static int release_at_stop, deferred_release, wakes, frees;
+static bool queue_stopped;
+static int dpmaif_relase_tx_buffer(unsigned char q_num, unsigned int release_cnt);
 static unsigned int wcnt_words;
 static int warn_logs;
 static int err_logs;
@@ -217,6 +241,11 @@ static void lock_release(spinlock_t *lock)
 {
     assert(lock->locked);
     lock->locked = 0;
+    if (deferred_release) {
+        int count = deferred_release;
+        deferred_release = 0;
+        assert(dpmaif_relase_tx_buffer(2, count) == count);
+    }
 }
 
 #define spin_lock_irqsave(lock, flags) \
@@ -233,16 +262,32 @@ static inline struct device *ccci_md_get_dev_by_id(int md_id)
 static inline unsigned int ccci_md_get_cap_by_id(int md_id)
 {
     (void)md_id;
-    return 0;
+    /* The final completion arrives after the space check, before TX_FULL.
+     * Deliver it as soon as its CPU can obtain the producer's lock. */
+    if (release_at_stop) {
+        int count = release_at_stop;
+        release_at_stop = 0;
+        if (ctrl.txq[2].tx_lock.locked)
+            deferred_release = count;
+        else
+            assert(dpmaif_relase_tx_buffer(2, count) == count);
+    }
+    return MODEM_CAP_TXBUSY_STOP;
 }
 
 static void dpmaif_queue_broadcast_state(struct hif_dpmaif_ctrl *hif_ctrl,
     int state, int dir, int qno)
 {
-    (void)hif_ctrl;
-    (void)state;
-    (void)dir;
-    (void)qno;
+    assert(hif_ctrl == &ctrl && dir == OUT && qno == 2);
+    if (state == TX_IRQ)
+        wakes++;
+    queue_stopped = state == TX_FULL;
+}
+
+static void ccci_free_skb(struct sk_buff *done)
+{
+    assert(done == &skb);
+    frees++;
 }
 
 static void ccci_md_add_log_history(struct ccci_hif_traffic *tinfo, int dir,
@@ -275,6 +320,8 @@ static int drv_dpmaif_ul_add_wcnt(unsigned char qno, unsigned int words)
     if (expected_wcnt_wr >= 0)
         assert(dpmaif_ctrl->txq[2].drb_wr_idx == expected_wcnt_wr);
     (void)qno;
+    if (doorbell_error)
+        return doorbell_error;
     wcnt_calls++;
     wcnt_words = words;
     return 0;
@@ -310,8 +357,9 @@ static void dma_unmap_single(struct device *dev, dma_addr_t addr, size_t len,
 {
     (void)dev;
     (void)dir;
-    assert(dpmaif_ctrl->txq[2].tx_lock.locked);
-    assert(dpmaif_ctrl->txq[2].drb_wr_idx == tx_wr_during_map);
+    /* Completions unmap outside the lock, rollback still owns the writer. */
+    if (ctrl.txq[2].tx_lock.locked)
+        assert(ctrl.txq[2].drb_wr_idx == tx_wr_during_map);
     assert(unmap_count < MAX_SKB_FRAGS + 1);
     unmap_addr[unmap_count] = addr;
     unmap_len[unmap_count] = len;
@@ -320,10 +368,28 @@ static void dma_unmap_single(struct device *dev, dma_addr_t addr, size_t len,
 
 @FUNCTIONS@
 
+struct port_t { int hif_id; const char *name; };
+struct ccmni_ch { unsigned short tx, dl_ack; };
+static struct ccmni_ch *get_ch(int md_id, int index) {
+    static struct ccmni_ch channel = { 26, 26 };
+    return &channel;
+}
+static struct { struct ccmni_ch *(*get_ch)(int, int); } ccmni_ops = {get_ch};
+static struct port_t *find_net_port_by_ccmni_idx(int md, int index) {
+    static struct port_t port = { DPMAIF_HIF_ID, "ccmni1" };
+    return &port;
+}
+static int port_net_send_skb_to_md(struct port_t *port, int ack, struct sk_buff *packet) {
+    return dpmaif_tx_send_skb(0, 2, packet, 0, 0);
+}
+
+@PORT_SEND@
+
 static void race(void)
 {
     assert(dpmaif_ctrl->txq[2].tx_lock.locked);
     dpmaif_ctrl->txq[2].drb_wr_idx = 6;
+    dpmaif_ctrl->txq[2].tx_budget.value--;
 }
 
 static void reset_state(int ring, int wr, int rel, int nr_frags)
@@ -349,7 +415,7 @@ static void reset_state(int ring, int wr, int rel, int nr_frags)
     q->drb_wr_idx = wr;
     q->drb_rel_rd_idx = rel;
     q->drb_rd_idx = rel;
-    q->tx_budget.value = ring;
+    q->tx_budget.value = ringbuf_writeable(ring, rel, wr);
 
     for (i = 0; i < (unsigned int)nr_frags; i++) {
         memset(frags[i], 0x80 + i, sizeof(frags[i]));
@@ -380,7 +446,8 @@ static void reset_state(int ring, int wr, int rel, int nr_frags)
     tx_wr_during_map = wr;
     expected_wcnt_wr = -1;
     lock_hook = NULL;
-    dpmaif_tx_lock_full_cnt.value = 0;
+    release_at_stop = deferred_release = wakes = frees = doorbell_error = 0;
+    queue_stopped = false;
     dpmaif_tx_dma_fail_cnt.value = 0;
 }
 
@@ -423,11 +490,10 @@ static void success(void)
     assert(unmap_count == 0);
     assert(wcnt_calls == 1 && wcnt_words == 8);
     assert(ctrl.txq[2].drb_wr_idx == 2);
-    assert(ctrl.txq[2].tx_budget.value == 12);
-    assert(ctrl.txq[2].tx_processing.value == 0);
+    assert(ctrl.txq[2].tx_budget.value == 9);
     assert(!ctrl.txq[2].tx_lock.locked);
     assert(warn_logs == 0 && err_logs == 0);
-    assert(dpmaif_tx_lock_full_cnt.value == 0 && dpmaif_tx_dma_fail_cnt.value == 0);
+    assert(dpmaif_tx_dma_fail_cnt.value == 0);
 
     msg = (struct dpmaif_drb_msg *)(drb_mem + 14 * 8);
     assert(msg->dtyp == DES_DTYP_MSG && msg->c_bit == 1);
@@ -478,12 +544,10 @@ static void locked_full(void)
     assert(skb.data == orig_data && skb.len == orig_len);
     assert(memcmp(skb.data, header_copy, sizeof(header_copy)) == 0);
     assert(ctrl.txq[2].drb_wr_idx == 6);
-    assert(ctrl.txq[2].tx_budget.value == 8);
-    assert(ctrl.txq[2].tx_processing.value == 0);
+    assert(ctrl.txq[2].tx_budget.value == 1 && queue_stopped);
     assert(!ctrl.txq[2].tx_lock.locked);
     assert(map_count == 0 && unmap_count == 0 && wcnt_calls == 0);
-    assert(warn_logs == 1 && err_logs == 0);
-    assert(dpmaif_tx_lock_full_cnt.value == 1 && dpmaif_tx_dma_fail_cnt.value == 0);
+    assert(err_logs == 0 && dpmaif_tx_dma_fail_cnt.value == 0);
     for (i = 0; i < sizeof(drb_mem); i++)
         assert(drb_mem[i] == 0xee);
     for (i = 0; i < sizeof(skb_records); i++)
@@ -503,11 +567,10 @@ static void map_first(void)
     assert(memcmp(skb.data, header_copy, sizeof(header_copy)) == 0);
     assert(map_count == 1 && unmap_count == 0 && wcnt_calls == 0);
     assert(ctrl.txq[2].drb_wr_idx == 14);
-    assert(ctrl.txq[2].tx_budget.value == 16);
-    assert(ctrl.txq[2].tx_processing.value == 0);
+    assert(ctrl.txq[2].tx_budget.value == 13);
     assert(!ctrl.txq[2].tx_lock.locked);
     assert(warn_logs == 0 && err_logs == 1);
-    assert(dpmaif_tx_dma_fail_cnt.value == 1 && dpmaif_tx_lock_full_cnt.value == 0);
+    assert(dpmaif_tx_dma_fail_cnt.value == 1);
     for (i = 0; i < 4; i++) {
         assert(drb_is_zero(used[i]));
         assert(skb_record_is_zero(used[i]));
@@ -529,14 +592,82 @@ static void map_later(void)
     assert(unmap_addr[0] == map_addr[0] && unmap_len[0] == 24);
     assert(unmap_addr[1] == map_addr[1] && unmap_len[1] == 8);
     assert(ctrl.txq[2].drb_wr_idx == 14);
-    assert(ctrl.txq[2].tx_budget.value == 16);
-    assert(ctrl.txq[2].tx_processing.value == 0);
+    assert(ctrl.txq[2].tx_budget.value == 13);
     assert(!ctrl.txq[2].tx_lock.locked);
     assert(warn_logs == 0 && err_logs == 1);
-    assert(dpmaif_tx_dma_fail_cnt.value == 1 && dpmaif_tx_lock_full_cnt.value == 0);
+    assert(dpmaif_tx_dma_fail_cnt.value == 1);
     for (i = 0; i < 4; i++) {
         assert(drb_is_zero(used[i]));
         assert(skb_record_is_zero(used[i]));
+    }
+}
+
+/* The ring contains seven previously submitted linear packets; one credit
+ * remains, so another two-descriptor packet must be returned intact. */
+static void fill_ring(void)
+{
+    reset_state(16, 14, 0, 0);
+    for (unsigned int i = 0; i < 14; i += 2) {
+        set_drb_msg(2, i, 24, 0, 1, 0);
+        set_drb_payload(2, i + 1, 0x1000 + i, 24, 1);
+        record_drb_skb(2, i + 1, &skb, 0, 0, 1, 0x1000 + i, 24);
+    }
+}
+
+static void last_completion(void)
+{
+    fill_ring();
+    release_at_stop = 14;
+    assert(dpmaif_tx_send_skb(0, 2, &skb, 0, 0) == -EBUSY);
+    assert(skb.data == orig_data && skb.len == orig_len);
+    assert(memcmp(skb.data, header_copy, sizeof(header_copy)) == 0);
+    assert(!queue_stopped); /* no more completions can wake a stranded queue */
+    assert(frees == 7 && unmap_count == 7 && wakes == 1);
+    assert(dpmaif_tx_send_skb(0, 2, &skb, 0, 0) == 0);
+}
+
+static void port_retry(void)
+{
+    unsigned char old_header[sizeof(struct ccci_header)];
+    fill_ring();
+    skb_pull(&skb, sizeof(old_header));
+    memset(skb.data - sizeof(old_header), 0xa5, sizeof(old_header));
+    memcpy(old_header, skb.data - sizeof(old_header), sizeof(old_header));
+    assert(ccmni_send_pkt(0, 1, &skb, 0) == CCMNI_ERR_TX_BUSY);
+    assert(skb.data == orig_data + sizeof(old_header) && skb.len == orig_len - sizeof(old_header));
+    assert(!memcmp(skb.data - sizeof(old_header), old_header, sizeof(old_header)));
+    assert(dpmaif_relase_tx_buffer(2, 14) == 14);
+    map_fail = 0;
+    assert(ccmni_send_pkt(0, 1, &skb, 0) == CCMNI_ERR_TX_INVAL);
+    map_fail = -1;
+    assert(ccmni_send_pkt(0, 1, &skb, 0) == CCMNI_ERR_TX_OK);
+    assert(wcnt_calls == 1);
+}
+
+static void reclaim_threshold(void)
+{
+    fill_ring();
+    assert(dpmaif_tx_send_skb(0, 2, &skb, 0, 0) == -EBUSY && queue_stopped);
+    assert(dpmaif_relase_tx_buffer(2, 1) == 1);
+    assert(queue_stopped && wakes == 0); /* exactly size / 8 */
+    assert(dpmaif_relase_tx_buffer(2, 3) == 3);
+    assert(!queue_stopped && frees == 2 && wakes == 1);
+    assert(dpmaif_relase_tx_buffer(2, 10) == 10);
+    assert(frees == 7 && wakes == 1 && ctrl.txq[2].tx_budget.value == 15);
+}
+
+static void doorbell_refused(void)
+{
+    reset_state(16, 14, 12, 2);
+    doorbell_error = HW_REG_CHK_FAIL;
+    assert(dpmaif_tx_send_skb(0, 2, &skb, 0, 0) == HW_REG_CHK_FAIL);
+    assert(skb.data == orig_data && skb.len == orig_len && wcnt_calls == 0);
+    assert(memcmp(skb.data, header_copy, sizeof(header_copy)) == 0);
+    assert(unmap_count == 3 && ctrl.txq[2].drb_wr_idx == 14);
+    assert(ctrl.txq[2].tx_budget.value == 13);
+    for (unsigned int i = 0; i < 4; i++) {
+        unsigned int index = (14 + i) % 16;
+        assert(drb_is_zero(index) && skb_record_is_zero(index));
     }
 }
 
@@ -555,6 +686,14 @@ int main(int argc, char **argv)
         map_first();
     else if (!strcmp(argv[1], "map_later"))
         map_later();
+    else if (!strcmp(argv[1], "last_completion"))
+        last_completion();
+    else if (!strcmp(argv[1], "port_retry"))
+        port_retry();
+    else if (!strcmp(argv[1], "reclaim_threshold"))
+        reclaim_threshold();
+    else if (!strcmp(argv[1], "doorbell_refused"))
+        doorbell_refused();
     else
         return 2;
     return 0;
@@ -578,11 +717,12 @@ class DpmaifTX(unittest.TestCase):
                     definition(source, name) for name in (
                         "set_drb_msg", "set_drb_payload", "record_drb_skb",
                         "ringbuf_get_next_idx", "ringbuf_writeable",
-                        "dpmaif_tx_send_skb")))
+                        "dpmaif_relase_tx_buffer", "dpmaif_tx_send_skb")))
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
              "-Wno-unused-parameter", "-O2", "-x", "c", "-", "-o", "dpmaif_tx"],
-            input=code, text=True, cwd=cls.directory, check=True, timeout=60)
+            input=code.replace("@PORT_SEND@", definition(PORT.read_text(), "ccmni_send_pkt")),
+            text=True, cwd=cls.directory, check=True, timeout=60)
 
     def run_case(self, name):
         subprocess.run([str(self.directory / "dpmaif_tx"), name],
@@ -599,3 +739,15 @@ class DpmaifTX(unittest.TestCase):
 
     def test_later_mapping_failure_unmaps_and_rolls_back(self):
         self.run_case("map_later")
+
+    def test_last_completion_before_stop(self):
+        self.run_case("last_completion")
+
+    def test_port_retries_only_backpressure_and_preserves_header(self):
+        self.run_case("port_retry")
+
+    def test_batch_reclaim_and_wake_threshold(self):
+        self.run_case("reclaim_threshold")
+
+    def test_refused_doorbell_returns_all_mappings(self):
+        self.run_case("doorbell_refused")

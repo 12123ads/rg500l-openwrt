@@ -23,7 +23,7 @@ struct port_proxy {
 	int port_number;
 	unsigned int major;
 	unsigned int minor_base;
-	unsigned int critical_user_active;
+	unsigned long critical_user_active;
 	unsigned int traffic_dump_flag;
 	/*do NOT use this manner, otherwise spinlock inside
 	 * private_data will trigger alignment exception

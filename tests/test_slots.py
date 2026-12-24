@@ -9,8 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import HERE, TOP, mtdpolicy, native
-from kernel import sourcekit
+from firmware import HERE, TOP, mtdpolicy
 
 PKG = HERE / "packages/luci-app-rg500l/files"
 RPC = PKG / "usr/libexec/rpcd/rgslots"
@@ -121,15 +120,8 @@ class Slots(unittest.TestCase):
         self.put("etc/rg500l-trial","RAM\n")
         self.assertEqual(self.query()["result"],"ram")
 
-    def test_native_and_source_distribution(self):
+    def test_slots_menu(self):
         menu = PKG / "usr/share/luci/menu.d/rg500l-slots.json"
-        acl = PKG / "usr/share/rpcd/acl.d/rgslots.json"
-        expected = {str(p.relative_to(PKG)): (p, 0o755 if p == RPC else 0o644)
-                    for p in (RPC, VIEW, menu, acl)}
-        self.assertEqual(set(native.SLOT_FILES), set(expected))
-        for name, item in expected.items():
-            self.assertEqual(native.OVERLAY[name], item)
-            self.assertIn(str(item[0].relative_to(TOP)), sourcekit.TOP)
         entry = json.loads(menu.read_text())["admin/system/rg500l-slots"]
         self.assertEqual(entry["depends"]["acl"], ["rgslots"])
         self.assertEqual(entry["action"], {"type": "view", "path": "rg500l/slots"})
@@ -137,7 +129,10 @@ class Slots(unittest.TestCase):
     def test_permissions(self):
         acl = json.loads((PKG/"usr/share/rpcd/acl.d/rgslots.json").read_text())["rgslots"]
         self.assertNotIn("write",acl)
-        self.assertEqual(acl["read"],{"ubus":{"rgslots":["status"]}})
+        self.assertEqual(acl["read"], {"ubus":{"rgslots":["status"], "rgmodule":["info"]}})
+        private = json.loads((PKG/"usr/share/rpcd/acl.d/rgmodule-id.json").read_text())["rgmodule-id"]
+        self.assertNotIn("write", private)
+        self.assertEqual(private["read"], {"ubus":{"rgmodule":["imei"]}})
         self.assertEqual(json.loads(subprocess.check_output([RPC,"list"])),{"status":{}})
         self.assertEqual(subprocess.run([RPC,"call","upgrade"]).returncode,2)
         script=VIEW.read_text()

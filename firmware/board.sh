@@ -6,91 +6,113 @@ if [[ -n ${RG_FULL_PROFILE:-} || ${RG_MODEL_BASE:-0} != 0 ]]; then
     echo "Unsupported legacy build profile" >&2
     exit 1
 fi
-if [[ ${RG_TRIAL_PPE_PROBE:-0} == 1 && ${RG_TRIAL_PPE:-0} != 1 ]]; then
-    echo "PPE probe needs the RAM-only PPE build" >&2
-    exit 1
-fi
+slot=${RG_SLOT:-a}
+case "$slot" in a|b) ;; *) echo "RG_SLOT must be a or b" >&2; exit 2;; esac
+pcie_port=${RG_PCIE_PORT:-}
+case "$pcie_port" in ''|[0-3]) ;; *) echo "RG_PCIE_PORT must be empty or a single port 0-3" >&2; exit 2;; esac
+serial=${RG_SERIAL:-12}
+case "$serial" in ''|0*|*[!0-9]*) echo "RG_SERIAL must be a v2 serial" >&2; exit 2;; esac
 tree=$PWD/work/firmware/openwrt
 platform=$tree/target/linux/mediatek
 board=$platform/mt6890
 drivers=$board/files/drivers
-mkdir -p "$tree/files" "$board/dts" "$board/patches-6.18" "$drivers/clk/mediatek" "$drivers/pmdomain/mediatek" "$board/files/include/dt-bindings/clock" "$tree/dl"
+mkdir -p "$tree/files" "$board/dts" "$board/patches-6.18" "$drivers/clk/mediatek" \
+    "$drivers/pmdomain/mediatek" "$drivers/mtd/nand/raw" \
+    "$board/files/include/dt-bindings/clock" "$tree/dl"
 sed -i 's/^SUBTARGETS:=filogic /SUBTARGETS:=mt6890 filogic /' "$platform/Makefile"
 cp firmware/target/{target.mk,config-6.18} "$board/"
-# PSCI platform states are a separate RAM test. Never opt production in
-# through an inherited shell variable.
-if [[ ${RG_TRIAL_IDLE:-0} == 1 ]]; then
-    sed -i 's/^# CONFIG_ARM_PSCI_CPUIDLE is not set$/CONFIG_ARM_PSCI_CPUIDLE=y/' "$board/config-6.18"
-fi
 cp firmware/target/mt6890.mk "$platform/image/"
+# The board sources are generated: drop everything an earlier build or an
+# earlier trial left behind so no orphaned driver, patch or header survives.
+rm -rf "$board/patches-6.18" "$drivers" "$board/files/include"
+mkdir -p "$board/patches-6.18" "$drivers/clk/mediatek" "$drivers/pmdomain/mediatek" \
+    "$drivers/mtd/nand/raw" "$board/files/include/dt-bindings/clock"
 cp kernel/rg500l.dts kernel/*.dtsi "$board/dts/"
 printf '\n/include/ "controls.dtsi"\n/include/ "ports.dtsi"\n' >> "$board/dts/rg500l.dts"
-restart_patch="$board/patches-6.18/987-rg500l-restart.patch"
-if [[ ${RG_TRIAL_RESTART:-0} == 1 ]]; then
-    if [[ ${RG_TRIAL_USB3:-0}${RG_TRIAL_SIM_EINT:-0}${RG_TRIAL_PPE:-0}${RG_TRIAL_RADIO_THERMAL:-0}${RG_TRIAL_IDLE:-0} != 00000 ]]; then
-        echo "Normal restart trial needs a separate RAM build" >&2
-        exit 1
-    fi
-    cp firmware/target/mt6890-restart.patch "$restart_patch"
-    printf '\n&{/chosen} { rg500l,normal-restart-lab; };\n' >> "$board/dts/rg500l.dts"
-elif [[ -e "$restart_patch" ]]; then
-    rm "$restart_patch"
-fi
-usb3_patch="$board/patches-6.18/985-rg500l-usb3.patch"
-if [[ ${RG_TRIAL_USB3:-0} == 1 ]]; then
-    cp firmware/target/mt6890-usb3.patch "$usb3_patch"
-    printf '/include/ "ports-usb3.dtsi"\n' >> "$board/dts/rg500l.dts"
-elif [[ -e "$usb3_patch" ]]; then
-    rm "$usb3_patch"
-fi
-eint_patch="$board/patches-6.18/986-rg500l-eint.patch"
-if [[ ${RG_TRIAL_SIM_EINT:-0} == 1 ]]; then
-    cp firmware/target/mt6890-eint.patch "$eint_patch"
-    printf '/include/ "modem-eint.dtsi"\n' >> "$board/dts/rg500l.dts"
-    sed -i '/^# CONFIG_SPMI is not set$/d; /^CONFIG_SPMI=/d' "$board/config-6.18"
-    echo CONFIG_SPMI=y >> "$board/config-6.18"
-elif [[ -e "$eint_patch" ]]; then
-    rm "$eint_patch"
+if [[ -n $pcie_port ]]; then
+    printf '/include/ "ports-pcie%s.dtsi"\n' "$pcie_port" >> "$board/dts/rg500l.dts"
+    install -Dm700 firmware/target/pcie-trial.sh "$tree/files/usr/sbin/rg-pcie-trial"
+else
+    rm -f "$tree/files/usr/sbin/rg-pcie-trial"
 fi
 cp -a kernel/src/. "$board/files/"
-if [[ ${RG_TRIAL_PPE:-0} == 1 && ${RG_TRIAL_PPE_PROBE:-0} != 1 && ${RG_TRIAL_RADIO_THERMAL:-0} != 1 ]]; then
-    printf '\n&{/chosen} { rg500l,ppe-forward-lab; };\n' >>"$board/dts/rg500l.dts"
-fi
-if [[ ${RG_TRIAL_PPE_PROBE:-0} == 1 ]]; then
-    printf '\n&{/chosen} { rg500l,ppe-learn-lab; };\n' >>"$board/dts/rg500l.dts"
-fi
-if [[ ${RG_TRIAL_RADIO_THERMAL:-0} == 1 ]]; then
-    printf '\nccci_all-y += rg500l_radio.o\n' >>"$drivers/misc/mediatek/eccci/Makefile"
-    printf '\n&{/chosen} { rg500l,radio-thermal-lab; };\n' >>"$board/dts/rg500l.dts"
-fi
+install -d "$drivers/soc/mediatek/rg500l-thermal"
+cp firmware/pmif/{Makefile,board.h,soc.h,lvts-v5.h,frequency.h,interrupts.h,snapshot.h,once.h,ntc.h,rg500l-{soc,freq,pmif,ntc}.c} \
+    "$drivers/soc/mediatek/rg500l-thermal/"
+# The factory kernel read this unit's 12-byte MT6330 temperature cell.
+# Its 16-byte LK device identity precedes the cell in the firmware record.
+cal=private/firmware/original/mt6330-thermal.bin
+printf '%s  %s\n' d617763ebc232295d1afcfaf347ae20ba48a8551a47aec735fb2930cbac74023 "$cal" | sha256sum -c --status
+install -Dm644 "$cal" "$board/files/firmware/rg500l/mt6330-thermal.bin"
+# One AB256 write table per slot, compiled into the NAND driver. The runtime
+# manager still rejects every write outside a signed AB transaction.
+python3 -B -m firmware.mtdpolicy --parts-header --slot "$slot" --serial "$serial" \
+    > "$drivers/mtd/nand/raw/rg500l-parts.h"
+# PPE forwarding is the shipping data path: build the driver in and advertise
+# the production property. The RAM-only learn/probe lab is not part of it.
+printf '\n&{/ethernet@15100000} { rg500l,ppe-forward; };\n' >>"$board/dts/rg500l.dts"
+# Only the local rootfs apk transaction needs UID 0 for fchownat. Source
+# extraction, compilation and packaging must keep the caller's real UID.
+sed -Ei 's|^  (unshare --map-root-user --net -- )?\$\(FAKEROOT\) \$\(STAGING_DIR_HOST\)/bin/apk |  unshare --map-root-user -- $(FAKEROOT) $(STAGING_DIR_HOST)/bin/apk |' "$tree/include/rootfs.mk"
+rm -f "$tree/files/etc/rg500l-trial" "$tree/files/lib/preinit/01_rg500l_trial"
 cp kernel/clock/*.c "$drivers/clk/mediatek/"
 cp kernel/clock/*.h "$board/files/include/dt-bindings/clock/"
 cp kernel/mt6890-usb.h "$drivers/pmdomain/mediatek/"
 cp kernel/patches/*.patch "$board/patches-6.18/"
 cp -a firmware/files/. "$tree/files/"
-cp -a firmware/packages/. "$tree/package/"
+install -Dm755 firmware/pmif/clock.init "$tree/files/etc/init.d/rg-rtc"
+install -d "$tree/files/etc/rc.d"
+ln -sfn ../init.d/rg-rtc "$tree/files/etc/rc.d/S11rg-rtc"
+ln -sfn ../init.d/rg-schedule "$tree/files/etc/rc.d/S96rg-schedule"
+ln -sfn ../init.d/rg-panel "$tree/files/etc/rc.d/S97rg-panel"
+patch -s --batch --fuzz=0 -o "$tree/files/etc/init.d/sysfixtime" \
+    "$tree/package/base-files/files/etc/init.d/sysfixtime" < firmware/target/mt6330-sysfixtime.patch
+chmod 755 "$tree/files/etc/init.d/sysfixtime"
+# The standalone frontend builds from its source package. Keep host dependency
+# directories out of the generated checkout, as for a linked OpenWrt feed.
+for pkg in firmware/packages/*; do
+    if [[ ${pkg##*/} == rg500l-webui ]]; then
+        ln -sfnT "$PWD/$pkg" "$tree/package/rg500l-webui"
+    else
+        cp -a "$pkg" "$tree/package/"
+    fi
+done
+sh firmware/packages/rg500l-webui/legacy-index.sh "$tree/files/www/index.html"
+# The reproducible image fixes the apk database mtime. Include the release
+# batch in LuCI's native resource token while retaining package update times.
+luci_runtime=usr/share/ucode/luci/runtime.uc
+mkdir -p "$tree/files/${luci_runtime%/*}"
+patch -s --batch --fuzz=0 -o "$tree/files/$luci_runtime" \
+    work/firmware/luci/modules/luci-base/ucode/runtime.uc < firmware/target/luci-release-resources.patch
+upnp_view=www/luci-static/resources/view/upnp/upnp.js
+mkdir -p "$tree/files/${upnp_view%/*}"
+patch -s --batch --fuzz=0 -o "$tree/files/$upnp_view" \
+    "work/firmware/luci/applications/luci-app-upnp/htdocs/${upnp_view#www/}" < firmware/target/luci-upnp-private.patch
+install -Dm644 firmware/target/fw4-usb-sharing.patch "$tree/package/network/config/firewall4/patches/980-rg-usb-sharing.patch"
+install -Dm644 firmware/target/fw4-ratelimit.patch "$tree/package/network/config/firewall4/patches/981-rg-ratelimit.patch"
+sed -i '/^PKG_NAME:=firewall4$/{n;s/^PKG_RELEASE:=[12]$/PKG_RELEASE:=3/;}' "$tree/package/network/config/firewall4/Makefile"
+install -Dm644 firmware/target/uci-commit-lock.patch "$tree/package/system/uci/patches/980-commit-target-lock.patch"
+sed -i '/^PKG_NAME:=uci$/{n;s/^PKG_RELEASE:=1$/PKG_RELEASE:=2/;}' "$tree/package/system/uci/Makefile"
 install -Dm644 firmware/target/procd-download.patch "$tree/package/system/procd/patches/980-rg-download.patch"
+install -Dm644 firmware/target/fstools-rg500l-state.patch "$tree/package/system/fstools/patches/980-rg500l-state.patch"
 if [[ ! -e "$tree/.config" || ${RESET_CONFIG:-0} == 1 ]]; then cp firmware/config "$tree/.config"; fi
 printf 'r39359-16caa1fe55\n' >"$tree/version"
 if [[ -f work/upstream/linux-6.18.67.tar.xz && ! -f "$tree/dl/linux-6.18.67.tar.xz" ]]; then cp --reflink=auto work/upstream/linux-6.18.67.tar.xz "$tree/dl/"; fi
-python3 -B -m firmware.split
+# Split the Ethernet hunks applied after OpenWrt restores its upstream tree.
+awk '/^--- a\/drivers\/net\/ethernet\/mediatek\/Makefile$/{mac=1}
+     /^--- a\/drivers\/pinctrl\/mediatek\/Kconfig$/{mac=0}
+     mac {print > ethernet; next} {print > soc}' \
+    ethernet="$board/ethernet.patch" soc="$board/patches-6.18/982-rg500l-net.patch" \
+    kernel/patches/982-rg500l-net.patch
 cp -a firmware/target/base-files "$board/"
 # OpenWrt uses the first compatible for board identification.
 sed -i 's/"mediatek,evb6890v1_64_cpe", "mediatek,mt6890", "cyber,rg500l-eu-aa"/"cyber,rg500l-eu-aa", "mediatek,evb6890v1_64_cpe", "mediatek,mt6890"/' "$board/dts/phy13.dtsi"
 sed -i 's/ ubi.mtd=28 ubi.block=0,0//g' "$board/dts/rg500l.dts"
 cp firmware/target/{prepare.mk,prepare-network.sh,ppe-api.diff} "$board/"
 # prepare-network.sh runs after OpenWrt restores the upstream Ethernet tree.
-# Always rebuild its patch input from scratch, including when leaving the trial.
-ppe_defaults="$tree/files/etc/uci-defaults/99-rg500l-ppe"
-if [[ ${RG_TRIAL_PPE:-0} == 1 ]]; then
-    printf '\n' >>"$board/ppe-api.diff"
-    cat firmware/target/mt6890-account.diff firmware/target/mt6890-ppe.diff >>"$board/ppe-api.diff"
-fi
-if [[ ${RG_TRIAL_PPE:-0} == 1 && ${RG_TRIAL_PPE_PROBE:-0} != 1 ]]; then
-    install -m755 firmware/native/99-rg500l-ppe "$ppe_defaults"
-else
-    rm -f "$ppe_defaults"
-fi
+# Always rebuild its patch input from scratch so a previous trial cannot leak.
+printf '\n' >>"$board/ppe-api.diff"
+cat firmware/target/mt6890-account.diff firmware/target/mt6890-ppe.diff >>"$board/ppe-api.diff"
 if ! grep -q 'include $(PLATFORM_DIR)/mt6890/prepare.mk' "$platform/Makefile"; then
     sed -i '/^$(eval $(call BuildTarget))/i include $(PLATFORM_DIR)/mt6890/prepare.mk' "$platform/Makefile"
 fi

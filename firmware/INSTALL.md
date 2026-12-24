@@ -1,320 +1,249 @@
-# RG500L-EU 6.18.67 安装、双槽维护与历史恢复
+# RG500L-EU 刷入与启动验收
 
-> **当前状态（2026-12-20）**　本分支（`XZH/wrt`）对应 **B 槽序号 15**：6.18.67 双槽候选，最后确认从 B 启动，管理器 `state=confirmed`、`phase=complete`，控制字 `0e0001000f000100`。EL2 基带异常未修复，排查已按用户要求停止。现机 A 槽已由分支 `XZH/stock` 迁移为 500L 出厂 6.18.55 单槽系统；两槽不是同一发行版。
+适用于已有可信升级入口的 MT6890、1 GiB NAND、原厂 LK、同机 AB256 系统。先读[实机状态](EL2_FAILURE.md)确认最后一次观察，再在现场核对当前槽和分区。普通升级会写对端，首启还会同步覆盖原系统；需要保留独立试验槽时停止。失联、擦除后拒写或出现介质错误时，保留最后回执，转[故障恢复](RECOVERY.md)。本机归档与验收回执位于 `work/firmware/log/`（下文 `log/…`），不随仓库发布。
 
-**本文记录 6.18.67 的部署与旧双槽流程，依赖已确认的 B 槽。** 不得因旧计划、旧授权、待办或自动续接恢复测试、编译候选、刷写、切槽或子代理排查；只有用户新的明确请求才能重新开启。6.18.55 迁移线的安装与验收在分支 `XZH/stock`。
+## 在电脑上准备升级包
 
-仅适用于本工程验证过的 MT6890、1 GiB NAND、AB256 布局及指定回退环境。所有命令在仓库根目录执行。保留已确认的 B 槽，两槽共用启动控制记录。普通和限时持久化试用版约 300 秒后主动重启，只有人工确认后才常驻。
+当前序号 **36**，批次 `4cde73a2a4a8e82c48d5855fa79e9aa0`。标准容器 SHA-256 为 `89b335322fd6342eff161c8baa57e0cfc30df3c9f7373fcca4be2814eb8edee5`，内层清单 SHA-256 为 `c2a71fe818f5f54bedc59d1f1de84414d83edae63651872c596acbb57c681947`；两槽各占 31/32 个根卷 LEB，沿用 ROM 维护公钥 `669e40fae849403c`。复验本批需按 `RG_PCIE_PORT=1` 准备匹配的原生构建，并在下方 `abrelease verify` 命令末尾加 `--clone-from "$SOURCE_OTA" 975de44d9f6ea5cc67004d24f509a14340a6f598f06ef1c436531562e72c1a10`，`SOURCE_OTA` 为原序号 35 内层包。`log/pcie-controlled-L4H9bRCA/release/` · `log/pcie-controlled-L4H9bRCA/check/signed.json`
 
-刷写和恢复以擦除、写入及 `sync` 均成功为准，任一步报错即停止。写完不再自动回读目标分区，写入工具未报告的数据损坏可能要到启动或后续检查时才会发现。写前预检、启动控制记录核对、复核上传和启动控制保护沿用 `kernel/trial.py` 和 `firmware/install.py`。
+从仓库根目录构建，先备齐[构建说明](../README.md#在电脑上构建)所列缓存、同机固件材料和签名输入；保留序号、批次、`PUBLIC_KEY` 和独立留存的 `MANIFEST_SHA256`，新产物用尚不存在的路径，私钥只在本机使用。
+
+| 输入或产物 | 用途 |
+| --- | --- |
+| `BACKUP` | 原始同机 AB256 21 分区快照，用于验证分区材料。目录要求见[同机恢复材料](RECOVERY.md#同机恢复材料)。 |
+| `OTA`（`release.ota`）与 `.pin` | 有签名的 v2 发行包及清单摘要。核对签发时独立记录的摘要和设备 ROM 信任的维护公钥。 |
+| `IMAGE`（`sysupgrade.bin`） | 供标准 LuCI 和 `/sbin/sysupgrade` 使用的外层容器，含板型元数据及原样内层发行包。传输时核对整包 SHA-256。 |
+| boot、根签名、根卷三件套 | 分别与指定槽位绑定；标准升级页使用完整容器。原厂整包、RAM 镜像、源码压缩包均不能代用。 |
+
+新发行在电脑设置配套维护私钥路径 `SECRET`、序号 `SERIAL`（至少 10）和空闲输出路径。下列命令从当前原生内核和 `root-mediatek` 签发，输出 `RELEASE_PIN` 及旁边的 `.pin`。
+
+```sh
+make firmware-build FW_JOBS=8
+python3 -B -m firmware.abrelease build "$BACKUP" "$PUBLIC_KEY" "$SECRET" "$OTA" --serial "$SERIAL"
+```
+
+电脑核对签名、同机备份、分区映射、两槽启动与根卷后，封装或复核交付物：
+
+```sh
+python3 -B -m firmware.abrelease verify "$OTA" "$PUBLIC_KEY" "$MANIFEST_SHA256" --backup "$BACKUP"
+python3 -B -m firmware.absysupgrade wrap "$OTA" "$IMAGE"
+python3 -B -m firmware.absysupgrade verify "$IMAGE"
+tar -xOf "$IMAGE" sysupgrade-quectel_rg500l-eu/ab256.ota | cmp - "$OTA"
+sha256sum "$IMAGE"
+```
+
+已有容器时跳过 `wrap`；从头构建整套交付物可执行一次 `make firmware-release BACKUP="$BACKUP" PUBLIC="$PUBLIC_KEY" SECRET="$SECRET" SERIAL="$SERIAL" OTA="$OTA" IMAGE="$IMAGE" FW_JOBS=8`。外层文件摘要用于核对上传，签名与内层清单摘要用于核对发行身份。选用额外非系统载荷或已验证的前一发行作为克隆来源时，构建和复验使用同一来源及独立摘要，参数见 `python3 -B -m firmware.abrelease build --help`。
 
 ## 只读维护
 
-当前双槽不依赖迁入工具。选定目标设备后执行：
+下面所有 `adb` 命令均在**电脑**执行，`adb … shell` 后的命令在**设备**运行。逐步确认返回值，失败即停。使用核对过的本机 USB 或 LAN 管理连接；需要写入设备的步骤只在明确安排部署时执行。
 
 ```sh
-adb -s <设备序列号> shell /rom/usr/sbin/rg-ab status
-```
-
-或经 USB/LAN 登录 LuCI 的「系统 → [双槽维护](MODEL.md#双槽维护页)」，核对实际启动槽、状态、优先级、计数及四份控制记录。`rg-ab status` 只读；没有新授权时不要执行 `apply-archive`、`confirm-resident` 或切槽命令。四份记录不一致或控制区报告 ECC 异常时保留供电和现场。文件摘要一致不构成写入授权，不能据此切槽。
-
-**升级入口**　序号 14、15 实际通过 `/rom/usr/sbin/rg-ab check-archive` 与 `apply-archive` 部署。设备端 `sysupgrade [-T]` 调用同一管理器，`-T` 只验包；LuCI 的 sysupgrade 执行权限关闭，双槽维护页只读。入口存在不构成重新刷写授权，且只适用于 B 槽上的 6.18.67 系统，不得用来写入 A 槽。
-
-迁入历史入口仅用于复验原 A 安装记录，不适用于当前 B 写入：
-
-```sh
-python3 -B -m firmware.resident9 status 85ab540ba4c147b0f2315567060e92d0e912e237770434d00be5387c0d7dcc63
-```
-
-当前状态依据已保存的 `rg-ab status` 回执。源码默认登录已固定（[identity.py](identity.py) 的 `DEFAULT_LOGIN`），升级与修复继承当前 overlay 的账号表。两槽不持续同步配置。
-
-<a id="现行-a-的启动计数保护"></a>
-
-## 历史操作：序号 6 A 的启动计数保护
-
-以下是 2026-12-17 序号 6 A 的历史操作。该版本曾在 UBIFS 配置层安装 `/usr/sbin/rg-abhealth`、`/etc/init.d/rg-abhealth` 和 `S99rg-abhealth` 启动链接。重置配置会移除这些文件。
-
-离线构建使用已固定的序号 6 包、常驻 A 的签名 boot、改造前 21 分区备份及私有输出目录。输出目录本身必须不存在。旧验收内核和修复 DPMAIF 的候选各自绑定独立的内核及完整 boot 摘要，不能共用生成物。
-
-```sh
-python3 -B -m firmware.abhealth "$PACKAGE" "$BOOT_A" "$RG_AB_BACKUP" "$OUTPUT"
-```
-
-[设备工具](nand/abhealth.c)与[既有维护路径](nand/returnb.c)共用[控制区操作](nand/slotio.h)。已安装设备上可执行 `/usr/sbin/rg-abhealth "$(cat /proc/sys/kernel/random/boot_id)" --check`。该命令只检查，不写入。需要已确认的 A、开机超过 300 秒、管理就绪、无更新或失败标志、独占槽锁且本轮没有开始写入。检查 50 个分区及权限、PMT、引导链、两个签名、A 实际只读根和未挂载 B 的 123/889 卷表及逻辑根。遇到坏块、ECC 异常、计数越界、待确认或四份 32 字节记录分歧立即停止。
-
-[开机服务](nand/abhealth.init)无自动重试，按开机时钟等待 310 秒。仅当双槽优先级为 15/14、两槽成功位都是 1、B 计数为 0 且 A 为 03–06 时，再做完整验签依据比对及第二次全区检查。00–02 不擦写。仅清四个副本的 A 计数字节，从末块到首块逐块同步、比对整个控制区和 ECC。写入前独占创建本次启动的标记，成功也不移除。共享 NAND 不是断电原子事务，发生故障保留供电、标记和日志，不补写或重试。服务不切槽、不确认候选、不重启。
-
-`--check-download` 另要求有两次以上计数余量和实际绑定的重启模式驱动，检查 offset、mask、mode-download 三个值。当时的序号 6 只读根含旧升级程序，下载预检继续拒绝。这条历史命令不能推断当前 A/B 槽具备下载或进入 BROM 的能力；当前升级边界见文首。
-
-[S11 离线校时](MODEL.md#开机离线取时)已装到配置层，重置配置会移除它。已装序号 6 的 A 未启用 USB ADB，旧包保持原样。
-
-新开发构建使用同机原厂 `adbd_usb` 常开 USB ADB，项目不额外限制主机或命令。USB ECM 和有线 LAN 均开放 SSH 和 LuCI 密码登录，不开放公网管理。USB ADB、LAN SSH 与 LuCI 表单登录曾在序号 13 同版两槽维护中实测；序号 15 的 v2 CLI 部署已实测，USB ECM 仍按现场网络核对。各[独立试验镜像](RAM_LAB.md)仅供隔离验证，禁止当作在线包或用来覆盖已确认槽。
-
-## 序号 8 首次迁移条件
-
-[双向升级与自动同步](UPGRADE_SIM.md#序号-8-双向升级与自动同步)先在独立工作目录构建。当时的序号 6 和旧 B 不接受直接上传升级。只有整套模拟收据、本批独立摘要、同机备份、厂商工具和启动身份都通过检查，才进入现场验收。
-
-| 主机入口 | 范围 |
-| --- | --- |
-| `python3 -B -m firmware.abfield preflight "$RUN"` | 只读复核发行和实际接入。未配置旧 SSH 身份时返回 `physical-entry-required`，不会尝试新密码 |
-| `python3 -B -m firmware.abfield service-plan "$RUN"` | 生成独立的 PMT、misc 只读任务和差异检查结果。没有给出差异证据时，空列表不能证明两槽一致 |
-| `python3 -B -m firmware.abfield status "$RUN"` | 只读核验历史签名、模拟收据和现场记录。可区分试验回退已证实和正式 A 已下发但未验收。仅报告留存证据，不证明设备当前状态，不可据此重发 |
-| `migrate` | 会改变启动槽、清空两槽旧配置和重启设备。现场条件尚未验收，不作为日常升级入口 |
-| `replace-a "$RUN" --previous-run "$OLD_RUN" --boot-id "$B_BOOT_ID"` | 仅用于已下发正式 A 后回到原 B 的现场。新批次须通过整套模拟。只写 A，先做禁止确认的回退试验，再试正式 A，到下载返回即停，不发起 B 同步。会重置 A 配置并重启 |
-
-[历史恢复记录](abservice.py)证明过去在同机上恢复过 A 的一组分区和旧 B 的 16 个分区。仅从该记录不能推出厂商允许单独写入本次桥接 boot 或单独恢复原 boot。没有可用的旧系统登录时，这条入口仍被阻止。保留现有两槽，不通过连续断电耗尽次数。
-
-旧 A 已通过 USB SSH 预检时，主机先监听原 USB 口，再核对本次启动身份和控制区摘要，发送一次普通重启。管理口断开后才启动厂商只读任务。此路径无需手动拔线。看到 Preloader 枚举仅说明出现了接入窗口。仍须核对实际握手、PMT、四份启动记录与正常返回。未接住窗口或结果不明时，保留本次记录并停止，不重复下发。新 A 的专用下载重启另行验收。
-
-旧 A 普通重启时，Preloader v3 可以在 DA 读取前把 A 计数加一。计数达到 03 时等待原健康服务自然清零，其余字节必须保持一致。若 DA 读取及重启均成功，可在旧 A 已返回且未开始交换、或交换已完成且旧 B 尚未开始安装时，使用 `migrate "$RUN" --after-read "$RETURNED_BOOT_ID"` 接续。只接受同一批次的完整记录和实际返回的启动 ID，不重发已完成的操作。未握手、固件写入已开始或状态不明时禁止接续。
-首次迁移须在旧 B 健康时先试启禁止确认的 A。记录旧 B、试验 A 和超时返回 B 的三次启动身份，回退成功后重新生成干净的正式 A。新 A 的初次确认、普通重启、下载返回分别核对计数 00、01、02。旧 B 只在这些条件和双接口、蜂窝实测都通过后才允许更新。
-
-[轻量启动候选](UPGRADE_SIM.md#轻量启动候选)不对已安装的镜像做开机扫描、写前比对或写后回读。验签针对待刷包和发行清单。新 B 的重启验收要求启动 ID 改变、计数归零、四份记录一致和同步事务回执。首迁 A 的 00、01、02 要求保持不变。
-
-## 序号 7 仅供离线验证
-
-[候选构建和模拟](UPGRADE_SIM.md#序号-7-双槽候选)不提供设备写入、现场切槽或常驻确认命令。当时原 B 是唯一已确认的回退系统，不得用试验 B 覆盖它；当前 A/B 状态见文首。序号 7 的 A 也不能通过当时的安装器、旧同根升级或通用 sysupgrade 写入。各版本的计数工具和监测模块都绑定对应内核，不沿用旧配置层的可执行文件。
-
-## 历史流程范围
-
-**下文是 6.18.67 旧双槽流程，依赖当时的镜像、权限、引导与归档标签。** 当前 A 槽 6.18.55 和 B 槽序号 15 的根卷、登录方式和可写分区与旧版不同，下列旧命令只作历史证据，禁止重放或照抄它们切槽、试启、恢复。
-
-仅适用于本项目验证过的 MT6890、1 GiB NAND、AB256 布局及指定回退环境。所有命令在仓库根目录执行。保留已确认的 B 槽，两槽共用启动控制记录。普通和限时持久化试用版约 300 秒后主动重启，只有专用常驻候选支持人工确认。B 的有线口名称可能不同于新系统。
-
-刷写和恢复以擦除、写入及 `sync` 均成功为准，任一步报错即停止。写完不再自动回读目标分区，写入工具未报告的数据损坏可能要到启动或后续检查时才会发现。写前预检、启动控制记录核对、复用已有镜像和中断恢复前的状态检查仍保留。
-
-## A 槽常驻
-
-> **历史范围**　以下首版常驻 A、同根卷升级和首次安装流程对应序号 6 签名根时代，仅用于复核既有记录，不适用于当前 A 槽 6.18.55 或 B 槽序号 15。当前只读查询与升级边界见文首；没有新授权时不要重放本节命令。
-
-### 本机已验收的首版
-
-**首版常驻 A 已在本机验收，保留了已确认的原 B。** 首版验收已记为 `verified`，原主机名已恢复。配置保留和 5G NR 网页访问见[旧双槽验收记录](../ROADMAP.md#旧双槽验收记录)。请保留原标签、日志和签名包，勿重跑首版初装、试启动、确认或验收。后续维护见[常驻 A 同根卷升级](#常驻-a-同根卷升级)。
-
-仅在复核原首版验收记录时使用以下 USB 状态查询。新候选的状态查询须遵守[升级中断处理](#中断处理)的条件。
-
-```sh
-python3 -Bu -m firmware.resident status \
-  914c73058fea44a6a4999706471fb8f03374978680194813e1b4bfbe1a4ddf04 resident-a-1
-```
-
-首版预启动脚本只接受确认时的零计数。实机重启后计数为 1，脚本拒绝生成状态文件。保留 `work/firmware/resident/<内核摘要>/resident-preinit` 用于逐字节复验原签名镜像。首版不允许执行 `start` 或 `resume`。
-
-主机仅对上述内核接受缺失状态文件的情况。须有本地确认记录、不同于试启动和原 B 槽的启动 ID、四份一致的已确认控制头、就绪的配置卷和超过 300 秒的运行时间。还须匹配只读脚本摘要和启动拒绝日志，且无确认失败标记。不能手工补状态文件。新版仍要求启动状态文件，允许已确认 A 在重启后的计数为 0 至 6，确认写入时的回读仍须为 0。
-
-### 主机构建和只读预检
-
-以下流程用于**新候选**，要求设备处于 `persist-clean-1` 留下的同机基线。保留原始备份、该轮日志和快照、`work/firmware/install/`、配套构建树、签名材料及管理员凭据。不要重新生成初装包、重跑四轮试用或用现场摘要替换基线。
-
-仅在已确认的 B 上通过唯一的 USB 连接采集原厂内核的运行时权限。已有经核验的 `work/firmware/resident/policy.json` 时跳过 `capture-policy`，直接离线构建。重复采集只接受完全一致的结果。
-
-```sh
+adb devices -l
+read -r -p '本机 ADB 序列号: ' ADB_SERIAL
 umask 077
-export TMPDIR="$PWD/work/firmware"
-python3 -B -m firmware.resident capture-policy
-make firmware-resident-image
+mkdir -p "$PWD/work/firmware/log"
+RUN=$(mktemp -d "$PWD/work/firmware/log/install-XXXXXXXX")
+adb -s "$ADB_SERIAL" shell cat /proc/sys/kernel/random/boot_id > "$RUN/boot-before.txt"
+adb -s "$ADB_SERIAL" shell uname -r > "$RUN/kernel-before.txt"
+adb -s "$ADB_SERIAL" shell cat /proc/cmdline > "$RUN/cmdline-before.txt"
+adb -s "$ADB_SERIAL" shell cat /proc/mtd > "$RUN/mtd-before.txt"
+adb -s "$ADB_SERIAL" shell /rom/usr/sbin/rg-ab status > "$RUN/status-before.json"
 ```
 
-仅常驻内核逐区沿用同机权限。本机 **50 个 MTD 分区全部可写**，包括 B 槽和校准区，误写可能破坏恢复能力。分区布局和尾部保留区不变。构建只在电脑上签验，产物保存在 `work/firmware/resident/`。
+核对设备序列号、启动 ID、内核、实际槽位、分区布局、当前发行和控制状态。LuCI「系统 → 双槽维护」提供只读状态。`confirmed / complete` 表示管理器接受确认与同步回执；另一槽是否能启动需独立证明。若入口、身份或介质状态与预期不符，先保存现场并转[恢复说明](RECOVERY.md)。
 
-将构建末行的 `KERNEL_SHA256=…` 赋值复制到当前 shell。设置 `LABEL` 为从未使用的新标签，限 1 至 48 个小写字母、数字或连字符，首字符不能是连字符。全程沿用同一内核摘要和标签。
+## 备份与预检
+
+从仍使用 `/tmp/odhcpd-piodir` 的旧系统升级时，先在旧系统在线期间运行本版 `rg500l-modem` 的 uci-defaults 迁移，把 `odhcpd.pio.*` 复制到 `/etc/odhcpd-piodir`；重启 odhcpd 后用 `sysupgrade -l` 确认 LAN 的 PIO 文件在备份清单内。旧系统重启后无法补回只在原 tmpfs 的记录。
+
+有线 LAN 默认 SLAAC 分配地址，保留 DHCPv6 信息服务和 IPv4 DHCP；显式 IA_NA、优先 PD 或自定义 RA 标志会保留。旧客户端可能仍优先使用先前的 12 小时 DHCPv6 地址，断开重连一次即可迁移；后续重拨与重启通过新旧 PIO 更新首选期。
+
+电脑保存标准配置备份和本次镜像摘要：
 
 ```sh
-KEY="${KERNEL_SHA256:?请先设置新候选内核摘要}"
-: "${LABEL:?请先设置未使用的新标签}"
-python3 -Bu -m firmware.resident start "$KEY" "$LABEL"
+sha256sum "$IMAGE" > "$RUN/image.sha256"
+adb -s "$ADB_SERIAL" shell /sbin/sysupgrade -l > "$RUN/config-files.txt"
+adb -s "$ADB_SERIAL" shell /sbin/sysupgrade -b /tmp/rg-config-backup.tar.gz
+adb -s "$ADB_SERIAL" shell sha256sum /tmp/rg-config-backup.tar.gz > "$RUN/config-device.sha256"
+adb -s "$ADB_SERIAL" pull /tmp/rg-config-backup.tar.gz "$RUN/config-backup.tar.gz"
+sha256sum "$RUN/config-backup.tar.gz"
 ```
 
-不带写入开关的 `start` 只核对签名包、设备、B 槽、同机备份、未挂载的 A 槽、相邻分区、权限和 UBI，不占用标签。**缺少独立于 B 和 USB ADB 的可用恢复手段时，到此停止。**
+确认最后的摘要与 `config-device.sha256` 第一列相同，清单包含需要保留的配置。归档含私有设置，只留在本机。LuCI 也可在「系统 → 备份/升级」下载配置归档；配置备份只能恢复列出的文件，整机恢复另需同机材料。
 
-### 试启动与人工确认
+## 网页或命令行提交
 
-写入前确认独立恢复可用、供电稳定、USB 直连且电脑不会休眠。常驻命令互斥，期间不要并行刷写、构建或更改配置。写入版 `start` 独占新标签并自带预检。它只刷一次 `boot_a`（MTD 27），保留 MTD 28、已扩容的 MTD 29 和 B 槽镜像，随后更新启动控制并重启。OpenWrt 会正常写配置卷。
+**网页**：在标准 LuCI「系统 → 备份/升级」上传已核对的 `IMAGE`。核对确认页的板型、验证结果与整包 SHA-256，选择是否保留配置，提交一次。保持供电并记录断开时间；管理连接消失或提交成功都不能证明目标槽已启动。
+
+**命令行**：在电脑上传同一个容器，先核对摘要和设备预检结果：
 
 ```sh
-python3 -Bu -m firmware.resident start "$KEY" "$LABEL" --write-boot-and-reboot
+adb -s "$ADB_SERIAL" push "$IMAGE" /tmp/rg-sysupgrade.bin
+adb -s "$ADB_SERIAL" shell chmod 600 /tmp/rg-sysupgrade.bin
+adb -s "$ADB_SERIAL" shell sha256sum /tmp/rg-sysupgrade.bin
+adb -s "$ADB_SERIAL" shell /sbin/sysupgrade -T /tmp/rg-sysupgrade.bin
 ```
 
-主机通过 USB ECM 核对启动信息、四份控制记录、UBIFS 和本地健康状态，登录 SSH 和 LuCI。签验的是本地候选，设备端只比对启动信息，未回读启动分区验签。看到 `READY: resident pending` 和剩余秒数后，命令退出，设备计时继续。确认窗口从 A 开机算起，须在运行时间不足 240 秒时操作。无需 SIM、外网或网口。
-
-**只有本次就绪后人工明确同意常驻，才执行一次下列命令。** 未同意或已超时就等待回退。不要把确认串到启动命令中。
+设备摘要须与 `image.sha256` 第一列一致。`-T` 校验板型及内层内容，不刷 NAND。预检成功并选择保留标准配置后，在电脑执行一次：
 
 ```sh
-python3 -Bu -m firmware.resident confirm "$KEY" "$LABEL" --confirm-a
+adb -s "$ADB_SERIAL" shell /sbin/sysupgrade /tmp/rg-sysupgrade.bin
 ```
 
-`confirm` 要求仍是本次启动且 `system` 无待提交改动。它保存原主机名，提交测试名 `RG500L-A`（同名时用 `RG500L-A1`），再更新 `misc` 的四份控制记录，保留 B 的确认状态。更新无法保证掉电原子性。四份一致后才请求一次正常重启。**结果不明时先按下节查状态，禁止重发确认。**
+本轮**明确丢弃配置**时改用 `/sbin/sysupgrade -n /tmp/rg-sysupgrade.bin`。网页和命令行二选一，共用[平台钩子](files/lib/upgrade/platform.sh)。校验失败不使用强制选项。
 
-正常重启后执行验收。若重启仍在进行，`verify` 会等待新的 A 启动。
+### 写入范围
+
+1. 从当前已确认槽向对端写入 v2 签名清单所列 16 个配对分区。系统三件按根卷、根签名、boot 的顺序写入，另外 13 项按清单取发行载荷或当前槽来源；共享 Preloader 不在普通复制范围内。
+2. 写入和同步成功后，更新控制记录，把对端置为待确认并重启。任何写入、同步或控制更新失败即停，不自动回读目标固件分区、不清除错误标记、不补写。
+3. 新槽首启到 S99 后由 `reconcile` 向原槽同步，再确认新槽；因此两个方向的升级都会在首启同步中覆盖原系统。两槽配置不持续同步，也没有限时试用版的自动返回保证。
+
+## 启动验收
+
+设备返回后，在电脑用同机序列号记录本轮结果：
 
 ```sh
-python3 -Bu -m firmware.resident verify "$KEY" "$LABEL"
+adb -s "$ADB_SERIAL" shell cat /proc/sys/kernel/random/boot_id > "$RUN/boot-after.txt"
+adb -s "$ADB_SERIAL" shell uname -r > "$RUN/kernel-after.txt"
+adb -s "$ADB_SERIAL" shell cat /proc/cmdline > "$RUN/cmdline-after.txt"
+adb -s "$ADB_SERIAL" shell /rom/usr/sbin/rg-ab status > "$RUN/status-after.json"
+adb -s "$ADB_SERIAL" shell mount > "$RUN/mount-after.txt"
+adb -s "$ADB_SERIAL" shell logread > "$RUN/logread-after.txt"
+adb -s "$ADB_SERIAL" shell dmesg > "$RUN/dmesg-after.txt"
 ```
 
-验收要求新启动为已确认 A（不再创建五分钟计时器），四份记录一致，UBIFS 就绪，SSH 和 LuCI 可登录，UCI 和运行中的主机名都保留测试值。本地通过后，如配置未被他人改动，工具恢复原名并重载，不再重启。
+核对新启动 ID、目标槽、实际根卷、内核、序号与批次；检查 `confirmed / complete`、事务回执、介质错误和实际配置。选择保留设置时，逐项核对当次备份中应继承的管理及 APN 设置。SSH、ADB、LuCI 实际登录和客户端蜂窝出口分别验收。返回原槽、只见登录表单、工具退出码 0 或页面提交成功均不足以验收目标升级。超时或出错时记录最后阶段并停止，转[恢复说明](RECOVERY.md)。
 
-### 掉线与回退
+## 手动 P1 试口
 
-保留 `work/firmware/log/$LABEL/` 下固定的 SSH 主机密钥记录和从 `1/` 起递增的私有尝试目录。每次尝试的 `state.json` 按 `prepared → pending → confirmed → verified` 推进。后续命令只认最新尝试。不要删改日志、换标签重跑或调用旧版恢复工具。
+序号 36 只开放 P1 的平台设备，复建原生输入用 `RG_PCIE_PORT=1 RG_SERIAL=36 make firmware-build`；未指定 `RG_PCIE_PORT` 时板树保留四口禁用。日常启动只有可选域的 SPM 状态检查会运行，MAC 和专用 PHY 模块存放在签名 ROM 的 `/usr/lib/rg500l-pcie/`，不随启动或热插拔装载。
 
-掉线或结果不明时，先只读查询。连不上 A 时最多等待 360 秒核对 B。
+管理在线、升级已确认后，需要主动测试时在**设备**执行一次 `/rom/usr/sbin/rg-pcie-trial 1`。入口要求 `rg-ab status` 为 `confirmed / complete`、PHY18 与 MAC2 空闲且无 override、两个 PCIe 驱动与平台驱动均不存在、两个域为 `off-0`、PCI 总线为空且 `drivers_autoprobe=1`，每次启动只允许一次尝试。随后临时关闭自动绑定，按 PHY → RC 绑定并采集已枚举设备身份，退出时卸载模块、清除 override、恢复自动绑定并把域等回 `off-0`；后台 25 秒清理期限到达会请求一次正常重启。
+
+看到 `cleanup incomplete`、内核异常、域未回 `off-0` 或管理连接中断即停止，不再绑定；硬件总线或固件硬挂可能需要现场物理复位。正常启动不会自动装载试验模块，返回后另验新启动 ID、配置、WAN 和两个域。A36 的一次实测、门时钟读回及共享 TL 门边界见[实机状态](EL2_FAILURE.md)；同源脚本在本机 `firmware/target/pcie-trial.sh`。
+
+## 安装分层发行的配套软件
+
+### 序号 36
+
+ROM 120 包，内核包 `6.18.67~cef5937bccda40b65a2aeb730649f96f-r1`。本批附加仓收录序号 35 的同一套已签 23 个用户态 APK，归档 SHA-256 为 `234529fc02942ecc9ccbc3171c2f7f934b98fb31add669ed6453e26a99fbb6c0`。在设备进入解包的 `sysupgrade36.bin.packages/`，按[设备端安装](#设备端安装)复验、预演并装齐 143 包。`log/pcie-controlled-L4H9bRCA/release/`
+
+### 历史发行
+
+序号 35 的 ROM 为 120 包，含 `rg500l-modem` 1.0-r9、`luci-app-rg500l` 1.0-r14、`rg500l-ratelimit` 1.0-r4、独立首页 1.0-r9 和 Bootstrap 0-r1，内核包 ABI 为 `6.18.67~df5f0dc51b5865a7cf82a47213910b9b-r1`；附加仓 SHA-256 为 `e8a89e896e62cc3550218eb61721b1dd55be96c8bd8b7d187438325e8e03f93a`，B35 实机恢复 23 个附加包、合计 143 包并保留原主题。
+
+序号 34 的 ROM 为基带 r7、限速 r3、fw4 r3、libuci r2、LuCI 板型页 r13，批次 `722a6e8aaccd64e522019ce173afc13f`。按顺序恢复同版附加仓（补 11 个直接项和 12 个依赖）、现场修正仓（`rg500l-modem` 1.0-r8、`rg500l-ratelimit` 1.0-r4）、后台导航仓（Bootstrap 0-r1、Argon 3.2.3-r20261224，SHA-256 `5cb4cecbbb860e9b1bba0fb395eef93d90c546d9c377d2f4c2d1b1a033ed4872`）和独立首页 1.0-r9 仓（SHA-256 `b0f94418605af6fb91a9256491523ef88cc5009899dfb0d84ce8f663e59b9899`）。
+
+两份旧发行都按同一签名与设备端流程安装；各自归档自带 `files.sha256`、`packages.adb` 和 `install.world`，以归档内清单为准。容器与归档只在本机 `log/q5-fix-7p8UymjG/release/`、`log/full-release-PJMHVnVK/`、`log/luci-navigation-TflCxdiP/`、`log/webui-live-r9/`（不随仓库发布）。
+
+### 设备端安装
+
+每个仓使用自己的 `files.sha256`、`packages.adb` 和 `install.world`。确认 `uci changes` 为空，记下当前主题；在**设备**进入解包目录后运行：
 
 ```sh
-python3 -Bu -m firmware.resident status "$KEY" "$LABEL"
+set -eu
+sha256sum -c files.sha256
+apk --no-network verify packages.adb ./*.apk
+THEME=$(uci -q get luci.main.mediaurlbase)
+set -f
+set -- $(cat install.world)
+apk --no-network --repositories-file /dev/null -X "$PWD/packages.adb" add --simulate "$@"
 ```
 
-- `PENDING` 表示 A 未确认。查询不能代替就绪检查。未确认时，设备约 300 秒后复核控制记录，仍为本次候选才同步并重启回退。管理检查失败时主机会等待 B，不再写入。
-- `CONFIRMED` 且显示 `normal reboot observed` 时，若尚未验收，继续 `verify`。`pending verification` 表示尚未核实正常重启。仅在确认仍运行原来那次 A、确实未重启且人工明确要求时，才可补发一次 `python3 -Bu -m firmware.resident reboot "$KEY" "$LABEL" --reboot-confirmed-a-once`，再执行 `verify`。
-- `FALLBACK` 表示已回到已确认 B，A 候选和配置卷保留。仅当未开始确认且明确要再试时，执行 `python3 -Bu -m firmware.resident resume "$KEY" "$LABEL" --reuse-boot-and-reboot`。工具复核现有候选、签名、邻区和使用后的配置卷，新建下一次尝试，只安排启动，不重刷。再次就绪后须重新人工决定。
-- `UNKNOWN`、控制副本冲突、写入出错或已确认 A 失联时，停止写入并保留现场。控制记录异常时计时器可能停止回退，确认后也不能依赖自动回 B。
-
-### 蜂窝上网与升级
-
-`firmware.resident verify` 先记录本地验收通过（`verified`），再在同一次启动中检查蜂窝上网。主机只走 USB 管理，最多等待 120 秒让 SIM、基带和 WAN 就绪。路由器经蜂窝默认路由请求一次 `https://example.com/`，须通过证书校验、匹配网页内容且接口收发计数增加。只有制式为 5G 且网页检查通过才算 5G 通过。
-
-若报告“常驻通过，5G 待验证”，即使命令返回非零，本地验收仍然有效。4G 联网或制式不明时，网页结果单列。无卡、锁卡、漫游受限或缺少 APN 时，先处理相应条件。无需重跑 `verify`。
-
-只复查蜂窝时，最新尝试须为 `confirmed` 或 `verified`，设备须已重启进入已确认的 A。以下命令不重刷、不重启，也不代替本地验收。
+核对预演只涉及本行的预期安装或升级，没有移除、降级和无关替换。通过后在**同一设备 shell**执行：
 
 ```sh
-python3 -Bu -m firmware.resident cellular "$KEY" "$LABEL"
+apk --no-network --repositories-file /dev/null -X "$PWD/packages.adb" add "$@"
+if [ "$(uci -q get luci.main.mediaurlbase)" != "$THEME" ]; then
+    uci set "luci.main.mediaurlbase=$THEME"
+    uci commit luci
+fi
+for spec do apk info -e "$spec" >/dev/null; done
 ```
 
-### 常驻 A 同根卷升级
+摘要、签名或预演不符即停；安装报错先读回实际包版本和配置再决定处理。最后核对主题、策略开关、LAN 前缀、统计和蜂窝出口：网页 `/`、入口 JS 与 CSS 返回 200，原账号能登录，页面可见超过一分钟仍有新系统/射频样本，工具箱 LuCI 项和后台可点击品牌进入 `/cgi-bin/luci/`，独立站标识回总览。`log/luci-navigation-TflCxdiP/result.json` · `log/webui-live-r9/result.json`
 
-**仅限本机已验收的首版常驻 A。** 写入前须取得针对本机和本次镜像的操作授权，核实独立于 B 和 USB ADB 的 MTK 救援入口及 DA 授权条件。须保证供电稳定、USB 直连、主机不休眠且无并行操作。条件不具备时停在预检。
+## 独立启动已镜像的同发行槽
 
-须保留 A 的配置卷和本项目验收后已确认的原 B。原 B 与出厂镜像不可互换。本历史流程不使用通用在线刷写或 sysupgrade，`rg500l-upgrade-v1` 仅适用于限时试用；B 槽序号 15 的 v2 CLI 只适用于 6.18.67，二者不可混用，也不得用于 6.18.55 A 槽。禁止手改 `misc`、重放旧记录、套用旧选槽脚本、反复重启试错或用 LAN 代替 USB。
+只有 ROM 管理器提供 `check-slot`、`boot-slot`，且同机同签名发行、当前已确认、两槽成功位均为 1、重试计数为 0、镜像或目标 seed 回执匹配，才使用此入口。预检锁内读取对端 16 区；选槽重复检查、同步当前配置卷，只交换四份 misc 记录中的优先级，两槽配置各自独立。
 
-#### 恢复与选槽限制
+在**电脑**记录活动槽、启动 ID、批次和 `MANIFEST_SHA256`，保存源槽标准备份与目标槽最后检查点（或其 `applied` 摘要匹配的备份），确认目标配置仍可登录。镜像回执不验证独立启动。
 
-- **历史救回**　2026-12-13 本机故障时曾独立于 B 和 USB ADB 经 BROM/DA 修复双槽的 `lk`、`tee`、`loader_ext` 和 `boot` 共八区。修复 A 前为 A 优先。修复 A 后、写入 B 的四个引导分区前，四份控制记录已一致显示 B 优先。修复 B 后才观察到 B 启动。优先级变化原因未证实。本轮未重新实测从健康 A 进入独立恢复模式及 DA 授权，不能保证救回或保留配置。
-- **镜像不通用**　历史修复所用[工程包中的 O 包](../README.md#固件名称)（OCPU）的 `boot-verified.img` 长 6,571,648 字节，[原 B 校验](../kernel/trial.py#L97-L98)取 6,407,808 字节。按后者长度计算，两份镜像的 SHA-256 前缀依次为 `0fe84c506853` 和 `a1d6cd417659`，仅供区分，不作验签。历史 AB256 整包覆盖双槽，单独刷入后未能启动。工程包（F 包和 O 包）每槽根分区 64 MiB，原厂包（013424 原机备份）每槽根分区 280 MiB，两种布局均与本机 AB256 不兼容，禁止照搬这些方案。
-- **计时器限制**　首版 A 确认后没有试用计时器。原 B 的 `rg500l_trial` 仅在 B 待确认且满足回退条件时才尝试返回 A，已确认 B 不会靠该计时器返回 A。`zmtk_boot_done` 只记录启动完成，不确认槽位。临时进入 B 但仍为 A 优先也无法通过预检。
-
-#### 准备与 USB 专用维护
-
-**本机实测**　准备通过，USB 重新绑定后恢复正常。从已确认、计数 01 的首版 A 分别执行只读检查和一次显式优先级交换，设备工具均返回 0。正常重启后观察到新的 B 启动，`install.guard` 和 `trial.check_running` 通过，原 B 镜像未重刷，两槽成功位保留，返回凭据核验通过。该次正常启动未使用底层深刷，不涵盖新 A 试启或常驻验收。
-
-保留[首版验收记录](#本机已验收的首版)、固定 SSH 身份、同机备份和配套构建树。以下命令从仓库根目录分阶段执行。`KEY` 为新候选的 `KERNEL_SHA256`，`BOOT_SHA256` 对应完整签名镜像。为本次升级选一个未用过的 `LABEL`，从准备到验收沿用同一对参数。
-
-1. `python3 -B -m firmware.residentupgrade check KEY` 仅在主机验签并核对源和目标，要求根卷、分区权限相同且启动镜像不同。
-2. `python3 -Bu -m firmware.residentupgrade prepare KEY LABEL` 通过固定 USB SSH 备份白名单配置和 UCI 摘要，保存在主机准备目录 `work/firmware/resident/upgrade-<LABEL>/`。首版没有上传页。支持上传的版本可加 `--from-luci`，仅在 300 秒窗口内暂存并比对本地验签镜像。
-3. `python3 -Bu -m firmware.returnb KEY LABEL` **默认只预检，不切槽、不重启。** [主机工具](returnb.py) 仅接受已验收首版 A 正常重启后的完整 legacy 证据、四份一致的 A 优先双确认记录（A 计数 01、B 计数 00）及就绪的 916 LEB 配置卷。核对配置无漂移、无待提交改动，检查挂载、分区权限、坏块、ECC、PMT 和两槽引导及根签名。读取未附加的 B 分区，校验其逻辑只读根。现场交叉编译的[专用工具](nand/returnb.c) 须匹配离线验收固定的 SHA-256，上传到内存后再核对摘要并执行只读检查。
-4. **仅在决定切换时**单独执行 `python3 -Bu -m firmware.returnb KEY LABEL --select-confirmed-b-and-reboot`。重做预检后先在主机准备目录独占创建 `returnb-started`。设备工具加锁，仅交换四份记录的优先级，保留两槽成功位、计数和其余数据。从末块到首块逐块同步、复核整个控制区和 ECC。主机再核对四份控制头，全部符合才请求一次正常重启。共享控制区更新不具备掉电原子性。
-
-重启应答丢失时工具只等待观察，不再发送重启。须经 USB ADB 观察到新的启动 ID 和启动完成标记，确认 B 优先、双槽仍成功、A 计数未变，仅允许 B 计数在许可范围内变化。前后两次分区保护检查之间核验实际 B 启动参数、同机身份、引导镜像、根签名、逻辑根、系统版本和可写 UBIFS，要求 B 已挂载、A 未附加。通过后才在主机准备目录写入 `returnb-verified`。**该标记仅证明已核实原 B 运行，不能作为新 A 的升级或验收结果。**
-
-#### 从原 B 升级
-
-**首次实机试启**　原 B 上 `apply` 预检通过。显式写入只更新并同步 `boot_a`（MTD 27），未自动回读固件，另行更新启动控制。新 A 待确认时 USB SSH 和 LuCI 登录通过，白名单 UCI 配置导出摘要 6/6 与 `prepare` 时一致，无待提交改动。此次未确认，也未手动重启。到期后 `status` 核实已回到已确认的原 B。
-
-**本机首次同根卷升级验收通过。** 回退后在原 B 重新预检通过，升级专用 `resume` 复用已装镜像，未重刷。第二次试启就绪，六项配置比对通过后单独确认一次。正常重启进入新 A，USB SSH 和 LuCI 登录通过，测试主机名跨重启保留，随后已恢复原名。白名单 UCI 配置导出摘要 6/6 与准备时一致，`verify` 退出码为 0，记录为 `verified`。**已完成的标签勿重复操作。**
-
-**续试限制**　保留同一 `KEY`、`LABEL`、准备目录和 `work/firmware/log/$LABEL/1/` 原记录。不得向过期尝试发送 `confirm`、沿用旧授权、重复 `apply` 或重刷。仅当首次尝试已就绪、从未开始确认且已回退到已确认的原 B，取得本次新授权后，才可用升级专用 `resume` 复用同一候选一次。独立恢复、供电和 USB 条件不变。
-
-[apply](residentupgrade.py#L349-L411) 在预检前后检查所有升级准备目录。只要存在维护标记，就必须恰好是本次目录内的 `returnb-started` 和 `returnb-verified`，后者绑定 `KEY`、`LABEL`、首次升级前的 B 启动 ID 和完整控制值。缺失其一、冲突、再次重启或控制值变化均停止。完全没有维护标记时仍须独立通过原 B 和已安装 A 的完整预检。
-
-升级专用 `resume` 要求最新记录仍是完整的 `1/` 待确认尝试，无主机名变更、确认或补发重启痕迹。已有的 `returnb-verified` 只与 `1/` 记录的原 B 启动 ID 和控制值核对。回退后的 B 必须是另一次启动，须重新通过原 B 身份、B 已确认且 A 未确认、已安装新 A 镜像、A 未挂载、配置卷、相邻分区及权限检查。准备记录、签名包和固定 SSH 身份必须一致。
-
-| 接口（均以 `python3 -Bu -m` 调用） | 操作边界 |
-| --- | --- |
-| `firmware.residentupgrade apply KEY LABEL` | 默认仅预检，复核原 B、已安装 A、扩容卷、相邻分区及权限，不切槽、不创建尝试。`READY: upgrade preflight only` 不允许确认 A |
-| `firmware.residentupgrade apply KEY LABEL --write-boot-and-reboot` | 重新预检后才创建升级尝试，仅替换 MTD 27，保留根签名、配置卷和 B，再更新启动控制，试启待确认的新 A |
-| `firmware.residentupgrade resume KEY LABEL --reuse-boot-and-reboot` | 仅限上述回退情形。独占新建 `2/`，保留已确认的原 B 和 A 配置卷，只更新启动控制并重启试用已装的新 A，不重刷、不自动确认。就绪前记录本次续试凭据 |
-| `firmware.resident confirm KEY LABEL --confirm-a` | 必须单独执行。仅在最新尝试本次 `READY: resident pending` 后、同次 A 开机不足 240 秒且已获明确常驻授权时确认一次。确认成功后请求一次正常重启。未确认约 300 秒回退 |
-| `firmware.residentupgrade verify KEY LABEL` | 正常重启后单独验收。只认最新的首次 `1/` 或能复核首次记录、准备材料及续试凭据的专用 `2/`，不接受通用 `resident resume` 或后续尝试。核对新 A、原主机名和白名单 UCI 导出摘要，不访问公网。日志已为 `verified` 时只读复核。配置不符时保留备份，不覆盖现场 |
-
-#### 中断处理
-
-掉线、写入或同步失败、复核报错或结果不明时，立即停止操作，保留供电、现场、日志和标记。设备端写前创建的锁标记仅在本次启动内有效，主机上的 `returnb-started` 跨重启保留。已有任一主机维护标记时禁止再次执行 `returnb`。不得删除标记、换标签重试、补写、重刷或重发切槽、重启及确认请求。
-
-仅当写入版 `apply` 已创建本次升级尝试目录并保存有效状态时，才使用 `python3 -Bu -m firmware.resident status KEY LABEL` 查询。仅完成 `prepare`、返回 B 或默认预检，或尝试记录不完整时，均不要对目标标签执行该命令。回到 B 不能证明旧 A 已恢复。
-
-## 首次安装前的准备和只读检查
-
-**以下首次安装和重复试用流程仅适用于 6.18.67 时代扩容前的设备。** 当时的 A（首版常驻 A）已扩容，当前 A 槽 6.18.55 和 B 槽序号 15 均不适用以下步骤。
-
-1. 保证供电稳定，保留 USB 数据线和独立恢复手段。检查电脑不会休眠，控制连接不会随模组重启而中断。安装期间不要同时运行其他刷机、构建或自动重启程序。脚本无法确认外部电源可靠性。
-2. 在确认的 B 槽执行 `python3 -B -m firmware.backup`。首次备份要求 A 的启动分区仍是指定的 `22-clean` 原件，两个原始签名根卷完整。已有备份只复验，不会覆盖。私下另存 `private/firmware/original/` 和同机恢复材料。B 的运行中 UBI 快照只供核对只读内容，不能当成离线整卷恢复包。
-3. 执行 `make vendor` 和 `make firmware-install-image`。本机必须具备签名材料、同机厂商组件和 ARM64 构建环境。签名、凭据和厂商文件不得提交。保留本轮 `work/firmware/install/`、配套构建目录和校验文件，避免下次构建覆盖。工具还会核对当前构建树的内核和设备树。
-4. 仅首次安装时执行只读预检 `python3 -B -m firmware.install`。若 A 不符合原始备份，先查清变化。RAM 试用会改变 boot_a。先保存需保留的内容，核对整分区摘要后再决定是否恢复。已扩容的 A 槽不要用初装包覆盖。本机完成限时持久化试用后请看 [A 槽常驻](#a-槽常驻)。
-
-## 受监控的首次试用
-
-执行下面的写入命令将替换 A 的系统、配置卷、根签名和启动镜像。标签必须为本地未使用过的名称。全程保持供电。
+在**设备**做完最后计量检查点；需在介质核验期间停止蜂窝流量时先 `/sbin/ifdown wan`，保留有线或 USB 管理。以下要求计量进程正在运行，任一步失败即停止本次选槽。
 
 ```sh
-python3 -Bu -m firmware.bench first-a --install-a-and-trial
+set -eu -o pipefail
+umask 077
+test ! -e /tmp/rg-ab-slot.tgz
+pid=$(ubus call service list '{"name":"rg-history"}' | jsonfilter -e '@["rg-history"].instances.*.pid')
+test -n "$pid" && test -e "/proc/$pid/cmdline"
+/etc/init.d/rg-history stop
+n=0
+while [ -e "/proc/$pid" ] && [ "$n" -lt 30 ]; do sleep 1; n=$((n+1)); done
+test ! -e "/proc/$pid"
+awk -v action=persist -f /rom/usr/libexec/rg500l/history.awk /tmp/rg-history/state | cmp - /etc/rgstats
+sync
+/sbin/sysupgrade -b /tmp/rg-ab-slot.tgz
+chmod 600 /tmp/rg-ab-slot.tgz
+sha256sum /tmp/rg-ab-slot.tgz
 ```
 
-程序把候选包保存在 `work/firmware/log/first-a/install/`，按 MTD 29、28、27 写入并同步，随后安排未确认 A 启动。不能将三份文件拼接后写入，不能用 LuCI 通用升级入口。
-
-检查 `/rom` 是否来自 `/dev/ubiblock0_0`，UBI 0 是否只读附加 `rootfs_a`（MTD 29），`/overlay` 是否为 tmpfs。控制机同时需要获得 LAN 和 USB 地址，才能通过两条管理链路的验收。试用脚本会暂时修改并撤销 LAN 的 UCI 配置，不会提交配置。回到 B 后复验 B 启动镜像、签名根卷、PMT 和 ECC。管理检查失败与回退失败需要分开排查。
-
-## 重复试用和恢复
-
-- 回到已确认 B 后，`python3 -B -m firmware.install --check-installed-a` 只读比对已安装的三份候选数据。用 `python3 -Bu -m firmware.bench repeat-a --reuse-installed-a-and-reboot` 重测完全相同的候选。它更新启动控制并重启，不重写三个 A 分区。任一分区不符就退出。
-- 若安装中断，先确认 B 是否正常启动、分区是否仍匹配且恢复材料完整。**恢复会覆盖 A 现有数据**。只有要放弃 A 当前内容时，才在已确认的 B 上执行 `python3 -Bu -m firmware.install --restore-original-a`。恢复按同机快照逐项比对，跳过已匹配分区，可在中断后重新执行。完成后留在 B，不会安排启动。
-- 如果 B 无法启动、启动控制副本不一致、出现坏块或不可纠正的 ECC 错误，停止使用这套安装流程。USB ADB 恢复依赖 B 仍可工作，未覆盖引导器损坏或深刷恢复。
-
-## 隔离的 UBIFS 试启动
-
-仅供本机验证，必须先通过[单块实验](../ROADMAP.md#m5-写入实验)和[隔离内核签验](PERSISTENCE.md#隔离的-ubifs-实验)。准备可靠供电、受控 USB、独立恢复手段和同机备份。只接受 A 槽仍为本轮初始安装包、配置卷尚未使用的设备。核对目标设备，保存本轮内核摘要，选用从未使用的实验标签。
+在**电脑**拉取归档，核对设备打印的摘要和清单。设置 `TARGET` 为要启动的另一槽、`BOOT_ID` 为实际源启动 ID、`MANAGER=/rom/usr/sbin/rg-ab`；预检要求备份内每个标准配置项和最终计量仍与当前设备一致。
 
 ```sh
-# 只读预检
-python3 -Bu -m firmware.ubitrial "$KERNEL_SHA256" "$LABEL"
+adb -s "$ADB_SERIAL" pull /tmp/rg-ab-slot.tgz "$RUN/outgoing.tgz"
+sha256sum "$RUN/outgoing.tgz"
+tar -tzf "$RUN/outgoing.tgz"
+CONFIG_SHA=$(sha256sum "$RUN/outgoing.tgz" | cut -d' ' -f1)
+adb -s "$ADB_SERIAL" shell "$MANAGER" check-slot "$TARGET" "$BOOT_ID" "$MANIFEST_SHA256" "$CONFIG_SHA"
 ```
 
-预检通过后，显式追加 `--write-ubi-and-reboot-twice` 才会刷写。主机从已确认的 B 槽分别装入两份实验 `boot_a` 并安排未确认试启动。每次回到 B 后检查本次日志、整组分区、签名根卷及相邻分区。成功只恢复原试用 `boot_a`，保留已扩容的 A 槽 UBI 和已确认 B。此实验不会把 A 设为默认启动槽。
-
-若中断，保留供电、原始日志和构建材料。先在确认的 B 槽用相同参数追加 `--inspect-interrupted` 做只读分类。仅在状态已知且核查通过后，才可用 `--restore-boot-only` 恢复已知的实验启动分区。不要重做第一轮、强制恢复整卷或用下节单块恢复工具处理本实验。出现分区状态未知、启动记录不一致、不可纠正 ECC 或新的内核错误时，停止写入并保留现场证据。
-
-若第一轮已有明确的 `RG-UBI seed PASS`，但主机回读时停止且尚未开始第二轮，可在已确认 B 上保存未挂载的 MTD 29 主数据到私有文件。核对文件长度和设备摘要，再用 `python3 -B -m firmware.ubiprobe --replay-seed SNAPSHOT` 在模拟盘副本上验证标记。原快照含私有数据，勿分发。
-
-只有回放成功，才可将回放打印的整分区摘要传给 `python3 -Bu -m firmware.ubitrial "$KERNEL_SHA256" "$LABEL" --continue-verify "$SEED_SHA256"`。这会重新检查设备、实验启动镜像、分区摘要、先前保存的日志和当前 pstore，只安排一次 `verify` 并在回读通过后恢复试用版启动镜像。已存在 `verify` 目录、日志不匹配或快照变化均会停止，不得删除目录或重新初始化来重试。
-
-## 通过 USB 验证限时持久化
-
-以下是已有的限时试用工具说明。四个阶段已在本机完成，后续按[当前计划](../ROADMAP.md#开发顺序)只检查改动的功能，无需重跑四轮。
-
-只适用于完成上述隔离实验、已恢复只读试用版 `boot_a` 的设备。准备[限时持久化镜像](PERSISTENCE.md#限时持久化试用)，保持同机备份、构建材料和已确认的 B 槽。保留稳定供电和 USB 数据连接。试用期间不要修改配置或同时运行其他刷写程序。
-
-`KERNEL_SHA256` 取持久化镜像复验输出的内核摘要。首轮 `SNAPSHOT_SHA256` 使用隔离实验完成后已核对的 `verify/mtd29` 整分区摘要。后续每轮使用上一轮回到 B 并完成回读后打印的 `MTD29 SHA256`。每轮使用一个新标签。若现场摘要与已知记录不符，先检查变化，不要将未经核对的现场摘要作为基线。
+预检退出 0、两端摘要一致且已接受该目标配置后，在**电脑**只提交一次：
 
 ```sh
-# 默认仅预检，无须切槽
-python3 -Bu -m firmware.persisttrial "$KERNEL_SHA256" "$LABEL" \
-  --snapshot-sha256 "$SNAPSHOT_SHA256"
-
-# 一次未确认的 A 槽启动，默认只观察管理服务
-python3 -Bu -m firmware.persisttrial "$KERNEL_SHA256" "$LABEL" \
-  --snapshot-sha256 "$SNAPSHOT_SHA256" --write-boot-and-reboot --phase observe
+adb -s "$ADB_SERIAL" shell "$MANAGER" boot-slot "$TARGET" "$BOOT_ID" "$MANIFEST_SHA256" "$CONFIG_SHA"
 ```
 
-`observe` 核对 USB 管理接口、镜像摘要、UBIFS 写层、分区保护、看门狗、管理服务、防火墙、基带自检与 LuCI 登录。无需运营商在线。主机不发出配置修改命令，OpenWrt 首次启动仍会自动写入默认配置。其余阶段各用一次独立启动。先用 `save` 独占创建 `/etc/config/rgpersist`，再用 `check` 核对文件内容及 UCI 读值，最后用 `clean` 核实并移除测试文件。不得覆盖已有同名配置。只在模拟器中恢复出厂设置。
+以新启动 ID、`bootslot`、`/sys/class/ubi/ubi0/mtd_num`（A=29，B=42）、序号和批次验收。目标 seed 通常为 `confirmed / standby`，其镜像事务仍指向原来源，S99 不会复制另一槽；返回来源仍走同一入口，要重新保存当前检查点、备份并预检通过后才提交，不能复用旧参数。旧 SSH 会话超时应另开正常认证核实，保留最后记录，不重复提交；写入、同步或介质错误按[恢复说明](RECOVERY.md)处理。
 
-试用计时器约 300 秒后触发重启。回到 B 后，工具先核对现场并保存 MTD 29 配置卷所在分区的快照，再恢复原试用启动镜像。结果中的 `target boot_a` 记录恢复目标的预期摘要。日志及含私有配置的快照保存在 `work/firmware/log/$LABEL/`，不得分发。中断后保留本轮原始参数及日志，使用原来的内核摘要、标签和**启动前**的快照摘要，把写入选项替换为 `--inspect-interrupted`。核查通过后，`--restore-boot-only` 只恢复已知的启动镜像，保留配置卷。恢复成功不能代替管理验收。任何未知分区状态都应停止写入。
+### 接续独立槽的统计和前缀
 
-## 单块实验中断后核对
-
-仅用于已用 `firmware.nfitrial` 启动的隔离实验。普通试用不使用这些选项。控制电脑发生内核 Oops、机器检查、坏页或软锁死时，工具会拒绝写入。先保留模组供电和现场日志，恢复控制电脑。避免再次启动实验或断电丢失 pstore。保留同机备份、实验的内核摘要、签名镜像对、相邻分区摘要以及试用包，核对完之前不重新构建配套内核。
-
-从确认的 B 槽通过 USB 检查。使用构建时记录的 64 位十六进制内核摘要和本次实验标签。首次只读核对不刷写、不切槽，不依赖网口。
+目标槽启动后先验其原有内容，再停止目标计量并保存 `current.tgz`。电脑用本机三个标准备份合并：`source.tgz` 为刚离开的槽最终检查点，`base.tgz` 为目标启动前自己的检查点，`current.tgz` 为目标本次的实际检查点。填入当前实际账期日（缺省 1），输出路径必须尚不存在。
 
 ```sh
-python3 -Bu -m firmware.nfitrial "$KERNEL_SHA256" "$LABEL" --inspect-interrupted
+python3 -B -m firmware.abvisit "$RUN/source.tgz" "$RUN/base.tgz" "$RUN/current.tgz" \
+    "$RUN/carry.tgz" --billing-day "$BILLING_DAY" > "$RUN/expected-state.json"
+sha256sum "$RUN/carry.tgz"
+tar -tzf "$RUN/carry.tgz"
 ```
 
-程序在 `work/firmware/log/$LABEL/recheck-*/` 保存本次过滤后的日志。先检查命令是否正常退出，再复核捕获的 console、dmesg 和完整分区摘要的判定。缺证据、分区与已知组合不符、镜像与同机备份不匹配时停止，禁止盲目恢复整个 A 根卷。
+[合并工具](abvisit.py)核对三份稳定配置，把目标相对自己基准的实测增量逐日加到源计量并重算账期；不能归属的增量或稳定配置差异会拒绝。归档只含变化的 `etc/rgstats` 和默认 `etc/odhcpd-piodir/odhcpd.pio.*`，PIO 保留目标现有前缀并带回源槽遗漏项，异槽登录、APN 和网络配置保留原值。
 
-| 判定 | 含义 |
-| --- | --- |
-| `restored` | A 三件套已完全一致，无需写入 |
-| `restore-boot` | 根卷含空白尾块且与试用包一致，仅需恢复已知实验 boot_a |
-| `erase-then-restore` | 实验 boot 和整个根卷恰好匹配编程状态，还须核对程序成功标记、两份坏块表位置和版本及无故障日志 |
+在**设备**应用前重新核对当前启动 ID、来源摘要、已停计量进程及当前文件仍与 `current.tgz` 一致。把核过摘要的 `carry.tgz` 在私有 tmpfs 解开，替换 PIO 前停止 odhcpd；变更文件写入目的地同目录临时文件，保留属主与权限，逐个 `cmp` 后原子改名。持久文件和 RAM 状态已备份、计量仍停止且新检查点已落入 `/etc/rgstats` 时：
 
-复核通过后，显式使用 `--finish-interrupted` 替换只读选项才会进行恢复。程序从头复核，绝不再次执行编程阶段。只有完整匹配编程结果才安排一次独立的擦除试启动，回到 B 后核对根卷全长、相邻分区及本次日志。恢复试用 boot_a 后仍停留在 B。恢复成功与实机编程、擦除测试通过分别记录。
+```sh
+set -eu -o pipefail
+awk 'NR==FNR {n=split($0,a," ");next} FNR==1 {
+    printf "%s %s",a[1],a[2]; for(i=3;i<=9;i++) printf " %s",$i;
+    for(i=3;i<=n;i++) printf " %s",a[i]; print "";next
+} {print}' /etc/rgstats /tmp/rg-history/state > /tmp/rg-history/state.carry
+awk -v action=persist -f /rom/usr/libexec/rg500l/history.awk /tmp/rg-history/state.carry | cmp - /etc/rgstats
+mv /tmp/rg-history/state.carry /tmp/rg-history/state
+sync
+```
 
-旧版实验若未记录 `program/previous.sha256`，跨启动留存的旧 Oops 会阻止自动恢复。仅当本次 console 明确显示驱动保持只读、探针拒绝且未开始擦除，根卷仍匹配空白尾块时，可在上述两条命令中附加 `--prior-dmesg-label 先前试用标签`。要求先前日志早于实验，且文件全部字节与当前**未过滤**的 dmesg 记录一致。该选项只允许恢复已知的 boot_a，不能触发擦除试启动，不能用于已有基线的实验。
+用 `expected-state.json` 核对最终摘要，恢复 odhcpd、计量和 WAN，核验接口、地址、自动选源和计量新样本。失败即停止写操作，保留三份归档和已应用文件清单。原槽后续接续以离开时的检查点作为它的下一次 `base.tgz`。
+
+## 在电脑上做双向 QEMU 验收
+
+`make firmware-qemu FW_JOBS=8` 用本地回环检查 SSH、LuCI 登录、UCI 和无效镜像拒绝；虚拟 NAND 另需 qemu-arm、qemu-aarch64、qemu-system-aarch64、Clang、LLD 和 fdtput。离线单元校验用 `make test`（[tests/](../tests/)）。
+
+准备两个不同批次、序号递增的 v2 文件，设置 OLD_OTA、OTA 与独立保存的 OLD_PIN、PIN；源版本非系统分区须对应同机快照。PRELOADER 指向同机 AB256 的 228500 字节 GFH 程序，脚本核对摘要后只在用户态 QEMU 运行选槽逻辑。路径用无符号链接的绝对路径，LAB 须是 `work/firmware/` 下尚不存在的目录。
+
+```sh
+make firmware-sim OLD_OTA="$OLD_OTA" OLD_PIN="$OLD_PIN" OTA="$OTA" PIN="$PIN" \
+    PUBLIC="$PUBLIC_KEY" BACKUP="$BACKUP" PRELOADER="$PRELOADER" LAB="$LAB" FW_JOBS=8
+```
+
+首次运行会在 `work/firmware/sim/ab256` 构建模拟内核（换内核用 SIM_KERNEL 指向 `work/firmware/` 内新目录）。检查 LAB 的 `result.json` 和 from-a、from-b 启动回执：每个方向须通过原生 sysupgrade 验包和保留配置升级，核对目标槽主机名、S99 镜像、16 分区内容及四份控制记录。模拟不验证物理 NAND、上电时序、USB 枚举或移动网络。

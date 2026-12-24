@@ -20,7 +20,7 @@ return view.extend({
 	load: link.read,
 	render: function(data) {
 		const summary = E('h3');
-		const table = E('div', { 'class':'table' });
+		const table = E('div');
 		const actionsBox = E('div', { 'class':'cbi-page-actions' });
 		const hint = E('p');
 		let current = data, generation = 0;
@@ -63,19 +63,15 @@ return view.extend({
 			hint.textContent = m.modem === 'unavailable' ? labels.unavailable :
 				(v6 && !pd ? '模组已获得 IPv6 地址，当前未获得供 LAN 使用的委派前缀。' :
 				'修改 APN、IP 类型和漫游设置，请打开网络接口并编辑 WAN。');
-			table.replaceChildren();
-			[
+			table.replaceChildren(metrics.rows([
 				['基带', labels[m.modem] || '未知'], ['SIM 卡', sim],
 				['运营商', m.operator || '—'], ['接入制式', radio],
-				['信号强度', signal == null ? '—' : signal + ' / 31 CSQ'],
+				['CSQ 信号', signal == null ? '未上报' : signal + ' / 31 CSQ'],
 				['连接状态', on ? '已连接' : (labels[m.state] || '未连接')],
 				['蜂窝接口', m.device || '—'], ['本次在线', on ? '%t'.format(w.uptime || 0) : '—'],
 				['IPv4 / IPv6', (v4 ? '在线' : '无') + ' / ' + (v6 ? '在线' : '无')],
 				['接口累计接收 / 发送', usage(m.rx) + ' / ' + usage(m.tx)]
-			].forEach(pair => table.appendChild(E('div', { 'class':'tr' }, [
-				E('div', { 'class':'td left', 'style':'width:40%' }, [pair[0]]),
-				E('div', { 'class':'td left' }, [String(pair[1])])
-			])));
+			]));
 			syncButtons();
 		}
 		buttons.forEach(b => actionsBox.appendChild(b));

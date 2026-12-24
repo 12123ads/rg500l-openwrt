@@ -22,91 +22,7 @@ static void bind_ro(const char *src,const char *dst)
     CHECK(!mount(NULL,dst,NULL,MS_BIND|MS_REMOUNT|MS_RDONLY,NULL));
 }
 
-static void attach_root(int create_block);
-
 #if INITIAL
-#define OLD_SYSTEM "/rw/upper/etc/config/system"
-#define OLD_KEYS "/rw/upper/etc/dropbear/authorized_keys"
-#define OLD_UCI "config system\n\toption hostname 'RG500L-OLD-SENTINEL'\n"
-#define OLD_KEY "# OLD-KEY-SENTINEL\n"
-
-static void marker(const char *path,const char *value)
-{
-    int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
-    CHECK(fd>=0 && write(fd,value,strlen(value))==(ssize_t)strlen(value) &&
-          !fsync(fd) && !close(fd));
-}
-
-/* Populate only the disposable A overlay. No old user data, keys or
- * credentials enter the initrd. Read both files after an actual unmount. */
-static void old_overlay(void)
-{
-    CHECK(ACTIVE==0);
-    attach_root(0);
-    CHECK(!mount("ubi0:rootfs_data","/rw","ubifs",MS_NODEV|MS_NOSUID,NULL));
-    CHECK(!mkdir("/rw/upper/etc",0755));
-    CHECK(!mkdir("/rw/upper/etc/config",0755));
-    CHECK(!mkdir("/rw/upper/etc/dropbear",0700));
-    marker(OLD_SYSTEM,OLD_UCI);
-    marker(OLD_KEYS,OLD_KEY);
-    CHECK(!umount("/rw"));
-    CHECK(!mount("ubi0:rootfs_data","/rw","ubifs",MS_RDONLY|MS_NODEV|MS_NOSUID,NULL));
-    expect(OLD_SYSTEM,OLD_UCI);
-    expect(OLD_KEYS,OLD_KEY);
-    CHECK(!umount("/rw"));
-    int ctrl=open("/dev/ubi_ctrl",O_RDWR|O_NOFOLLOW);
-    int32_t unit=0;
-    CHECK(ctrl>=0 && !ioctl(ctrl,UBI_IOCDET,&unit) && !close(ctrl));
-    CHECK(access("/sys/class/ubi/ubi0",F_OK)<0 && errno==ENOENT);
-}
-
-/* The authenticated B input is a factory-format template. Before testing
- * the new A, let Linux do the initial B autoresize with the old bad-block
- * reserve. Neither the release manager nor the boot verifier sees a
- * special case for an uninitialized B. */
-static void prepare_old_b(void)
-{
-    unsigned slot=1,id=ids[slot][0];
-    const struct piece *root=&parts[slot][0];
-    CHECK(root->bytes==125*BLOCK && sizes[id]==1024);
-    int fd=nand(id,O_RDWR);
-    digest(fd,root->bytes,root->sha,0);
-    /* Model the erased EC-only blocks left by formatting a physical MTD. */
-    CHECK(pread(fd,buf,PAGE,0)==PAGE && !memcmp(buf,"UBI#\x01",5));
-    for (unsigned pos=root->bytes;pos<1024*BLOCK;pos+=BLOCK)
-        CHECK(pwrite(fd,buf,PAGE,pos)==PAGE);
-    close_nand(fd);
-    int ctrl=open("/dev/ubi_ctrl",O_RDWR|O_NOFOLLOW);
-    struct ubi_attach_req req={.mtd_num=id,.ubi_num=0,.vid_hdr_offset=PAGE,.max_beb_per1024=2};
-    CHECK(ctrl>=0 && !ioctl(ctrl,UBI_IOCATT,&req));
-    number("/sys/class/ubi/ubi0/mtd_num",id);
-    number("/sys/class/ubi/ubi0/reserved_for_bad",8);
-    number("/sys/class/ubi/ubi0_0/reserved_ebs",123);
-    number("/sys/class/ubi/ubi0_1/reserved_ebs",889);
-    fd=open("/dev/ubi0_0",O_RDONLY|O_NOFOLLOW);
-    CHECK(fd>=0);
-    digest(fd,123*LEB,roots[slot],1);
-    CHECK(!close(fd));
-    sync();
-    int32_t unit=0;
-    CHECK(!ioctl(ctrl,UBI_IOCDET,&unit) && !close(ctrl));
-    fd=nand(id,O_RDONLY);
-    unsigned char sum[32];
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    CHECK(!mbedtls_sha256_starts(&ctx,0));
-    for (unsigned i=0;i<sizes[id];i++) {
-        CHECK(read(fd,buf,BLOCK)==BLOCK);
-        CHECK(!mbedtls_sha256_update(&ctx,buf,BLOCK));
-    }
-    CHECK(!mbedtls_sha256_finish(&ctx,sum));
-    mbedtls_sha256_free(&ctx);
-    close_nand(fd);
-    printf("ABCYCLE OLD-B-MEDIA ");
-    for (unsigned i=0;i<sizeof(sum);i++) printf("%02x",sum[i]);
-    puts("");
-}
-
 static void provision(void)
 {
     CHECK(N(pinned)==26 && N(offsets)==26);
@@ -128,14 +44,7 @@ static void provision(void)
         CHECK(!close(in));
         end=pos+p->bytes;
     }
-#ifndef FACTORY_OTA
-    CHECK(program(-1,0,-1,parts[0]));
-    old_overlay();
-#endif
-    for (int i=0;i<2;i++) CHECK(program(-1,i,-1,parts[i]));
-#ifndef FACTORY_OTA
-    prepare_old_b();
-#endif
+    for (int i=0;i<2;i++) program(i,parts[i]);
     control(NULL,transitions[0]);
 }
 #endif
@@ -155,12 +64,8 @@ static void select_slot(void)
     close_nand(fd);
     memcpy(next,transitions[1],8);
     CHECK(next[4*ACTIVE]==15 && next[4*(1-ACTIVE)]==14);
-    int inject_count=!strcmp(FAULT,"peer3") || !strcmp(FAULT,"peer4");
-    if (inject_count)
-        next[4*(1-ACTIVE)+1]=FAULT[4]-'0';
     if (memcmp(next,transitions[0],8)) control(transitions[0],next);
     control(next,NULL);
-    if (inject_count) printf("ABCYCLE CUT %s\n",FAULT);
 }
 
 extern void scan_a(int fd);
@@ -181,7 +86,7 @@ static void verify_piece(unsigned i)
     close_nand(fd);
 }
 
-static void attach_root(int create_block)
+static void attach_root(void)
 {
     unsigned id=ids[ACTIVE][0];
     int raw=nand(id,O_RDONLY);
@@ -206,8 +111,7 @@ static void attach_root(int create_block)
     CHECK(fd>=0);
     digest(fd,ROOT_LEBS*LEB,roots[ACTIVE],1);
     struct ubi_blkcreate_req create={0};
-    if (create_block)
-        CHECK(!ioctl(fd,UBI_IOCVOLCRBLK,&create) || errno==EEXIST);
+    CHECK(!ioctl(fd,UBI_IOCVOLCRBLK,&create) || errno==EEXIST);
     CHECK(!close(fd));
 }
 
@@ -223,56 +127,24 @@ int main(void)
     verify_piece(1);
     verify_piece(2);
     printf("ABCYCLE BOOT %c\n",'a'+ACTIVE);
-    if (ROOT_LEBS==123) {
-        CHECK(ACTIVE==1);
-        verify_piece(0);
-        puts("ABCYCLE OLD-B");
-        reboot(RB_POWER_OFF);
-        _exit(1);
-    }
     CHECK(ROOT_LEBS>=24 && ROOT_LEBS<=32);
-    if (!strcmp(FAULT,"table")) {
-        CHECK(!transitions[1][ACTIVE*4+2]);
-        int fd=nand(ids[ACTIVE][0],O_RDWR);
-        erase(fd,BLOCK);
-        close_nand(fd);
-        sync();
-        puts("ABCYCLE CUT table");
-    }
-    attach_root(1);
-    CHECK(strcmp(FAULT,"table"));
+    attach_root();
     CHECK(!mount("/dev/ubiblock0_0","/base","squashfs",MS_RDONLY|MS_NODEV,NULL));
     /* Match fstools' noatime mounts for the persistent upper and overlay. */
     CHECK(!mount("ubi0:rootfs_data","/rw","ubifs",MS_NODEV|MS_NOSUID|MS_NOATIME,NULL));
     char fs_state[2];
     CHECK(readlink("/rw/.fs_state",fs_state,sizeof(fs_state))==1 && fs_state[0]=='2');
-#if INITIAL && !defined(FACTORY_OTA)
-    struct stat st;
-    CHECK(lstat(OLD_SYSTEM,&st)<0 && errno==ENOENT);
-    CHECK(lstat(OLD_KEYS,&st)<0 && errno==ENOENT);
-    puts("ABCYCLE RESET");
-#endif
-    if (!strcmp(FAULT,"config")) {
-        CHECK(!transitions[1][ACTIVE*4+2]);
-        int fd=open("/rw/rg-ab/config/SHA256SUMS",O_WRONLY|O_NOFOLLOW|O_APPEND);
-        CHECK(fd>=0 && write(fd,"#",1)==1 && !fsync(fd) && !close(fd));
-        puts("ABCYCLE CUT config");
-    }
     CHECK(!mount("overlay","/new","overlay",MS_NOATIME,"lowerdir=/base,upperdir=/rw/upper,workdir=/rw/work"));
     bind_ro("/base","/new/rom");
     CHECK(!mount("/rw","/new/overlay",NULL,MS_MOVE,NULL));
     bind_ro("/mnt","/new/mnt");
     bind_ro("/mnt/manager","/new/rom/usr/sbin/rg-ab");
     bind_ro("/hook","/new/lib/preinit/02_default_set_state");
-#ifdef FACTORY_OTA
     /* S95 starts the observer. The signed S99 service and sysupgrade script
      * run unmodified. Only the absent hardware AT client is a fixture. */
     bind_ro("/probe","/new/etc/rc.local");
     bind_ro("/mnt/modem-cli","/new/rom/opt/rg500l/vendor/usr/bin/mipc_wan_cli");
     CHECK(!mkdir("/new/modemroot",0755) || errno==EEXIST);
-#else
-    bind_ro("/probe","/new/rom/lib/rg500l/download-check");
-#endif
     expect("/new/rom/etc/rg500l/model","cellular\ngeneric\n8\n");
     int sock=socket(AF_INET,SOCK_DGRAM,0);
     struct ifreq req={.ifr_name="eth0"};

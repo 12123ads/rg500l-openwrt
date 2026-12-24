@@ -1,7 +1,5 @@
 """Build a private, dependency-checked modem runtime from the signed A volume."""
-import argparse
 import hashlib
-import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
@@ -9,7 +7,7 @@ import re
 import subprocess
 import tempfile
 
-from . import PRIVATE, TOP
+from . import TOP, WORK
 from .ubi import original, payload
 from kernel.mtk import require
 
@@ -21,7 +19,6 @@ TOOLS = ("bin/sh", "bin/echo", "bin/cat", "bin/grep", "bin/chmod", "usr/bin/awk"
          "sbin/ifconfig", "sbin/ip")
 DATA = ("etc/config/netagent", "etc/config/usb",
         "etc/default_apn.json", "etc/default_supl_apn.json", "usr/lib/libtrm.so")
-RUNTIME = PRIVATE / "vendor"
 
 
 def target(name, link):
@@ -98,11 +95,11 @@ def extract(image: Path, root: Path, out: Path):
     return closure(root, out)
 
 
-def build():
+def build(out):
     volume, _ = original("a")
-    with tempfile.TemporaryDirectory(dir=PRIVATE) as folder:
+    with tempfile.TemporaryDirectory(dir=WORK) as folder:
         temp = Path(folder)
-        image, root, out = temp / "root.sqfs", temp / "system", temp / "vendor"
+        image, root = temp / "root.sqfs", temp / "system"
         image.write_bytes(payload(volume))
         manifest = extract(image, root, out)
         # Resolve the dynamic closure without launching any modem service.
@@ -112,18 +109,4 @@ def build():
                                     out / "usr/bin" / exe], text=True, capture_output=True, timeout=12)
             require(check.returncode == 0 and "Error" not in check.stderr,
                     f"{exe} loader: {check.stderr[:220]}")
-        meta = temp / "vendor.json"
-        meta.write_text(json.dumps(manifest, indent=2) + "\n")
-        if RUNTIME.exists():
-            RUNTIME.rename(temp / "old")
-        out.rename(RUNTIME)
-        meta.replace(PRIVATE / meta.name)
-        print("PASS: verified runtime", len(manifest), "files and links,",
-              sum(v.get("bytes",0) for v in manifest.values()), "bytes, 11 loader checks")
-
-
-if __name__ == "__main__":
-    os.umask(0o077)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    build()
+        return manifest

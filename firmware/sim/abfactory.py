@@ -13,7 +13,7 @@ import uuid
 
 from kernel.mtk import require
 from firmware import WORK, abrelease, abseed, mtdpolicy, persistcheck, ubi
-from firmware.sim import ab, abcycle, cycle
+from firmware.sim import abcycle, abpreloader
 
 
 def control(slot, active, peer):
@@ -38,13 +38,13 @@ def check_extent(medium, row, length, expected):
 def check_unpaired(medium):
     paired = {i for pair in abrelease.slot_pairs().values() for i in pair}
     for i, (name, start, size) in enumerate(mtdpolicy.geometry()):
-        page = start // cycle.PAGE
-        bits = medium.bitmap[page//8:(page + size//cycle.PAGE)//8]
+        page = start // abcycle.PAGE
+        bits = medium.bitmap[page//8:(page + size//abcycle.PAGE)//8]
         if i == 3:
             require(bits == (b"\x01" + bytes(7))*4, "unexpected write outside the four misc records")
         elif i not in paired:
             require(not any(bits), "unexpected programmed page in " + name)
-    require(not any(medium.bitmap[(start+size)//cycle.PAGE//8:]), "NAND spare tail was written")
+    require(not any(medium.bitmap[(start+size)//abcycle.PAGE//8:]), "NAND spare tail was written")
 
 
 def inspect_slot(medium, release, slot, staged_root=None):
@@ -141,7 +141,7 @@ def direction(opts, loader, dest, old, new, seeded, source):
     result = []
     with tempfile.TemporaryDirectory(dir=dest) as raw:
         disk = Path(raw)
-        cycle.prepare_simulator(disk, opts.linux, opts.token, factory=True)
+        abcycle.prepare_simulator(disk, opts.linux, opts.token)
         for step, slot in enumerate((source, peer)):
             submitting = step == 0
             active = "ab".index(slot)
@@ -157,14 +157,14 @@ def direction(opts, loader, dest, old, new, seeded, source):
             with tempfile.TemporaryDirectory(dir=folder) as name:
                 tmp = Path(name)
                 abcycle.ramdisk(opts, disk, tmp, pair, submitting, active, before, selected,
-                                cmd, action, "")
+                                cmd, action, (old if submitting else new)[0]["serial"])
                 print(source, action, slot, before.hex(), selected.hex(), flush=True)
-                output, elapsed, _ = abcycle.execute(opts, disk, tmp, folder, cmd, None,
-                                                     mtdpolicy.release_action(slot, False))
+                output, elapsed = abcycle.execute(opts, disk, tmp, folder, cmd,
+                                                     mtdpolicy.release_action(slot))
             try:
                 event, finish, staged = check_trace(output, slot, submitting, selected,
                                                    (old if submitting else new)[0], new[0])
-                medium = cycle.Medium(disk / "flash", opts.token)
+                medium = abcycle.Medium(disk / "flash", opts.token)
                 copies = abcycle.records(medium)
                 require(copies == [finish]*4 and medium.control() == finish, "wrong committed AB0 copies")
                 check_unpaired(medium)
@@ -175,7 +175,7 @@ def direction(opts, loader, dest, old, new, seeded, source):
                 if submitting:
                     changed = [k for k in abrelease.ORDER if k not in abrelease.SYSTEM and
                                slots[source][k]["sha256"] != slots[peer][k]["sha256"]]
-                    require(changed and all(slots[peer][k]["kind"] == "payload" for k in changed),
+                    require(all(slots[peer][k]["kind"] == "payload" for k in changed),
                             "upgrade changed the wrong raw components")
                     event["changed_raw"] = changed
                 else:
@@ -196,18 +196,15 @@ def direction(opts, loader, dest, old, new, seeded, source):
     return result
 
 
-def rehearse(lab, linux, program, backup, refs, pins, old, new, seeded, archive):
+def rehearse(lab, linux, program, backup, pins, old, new, seeded, archive):
     require(old[0]["format"] == new[0]["format"] == abrelease.FORMAT_V2 and
-            old[0]["serial"] == 10 and new[0]["serial"] in (11, 12) and
+            abrelease.OTA_SERIAL <= old[0]["serial"] < new[0]["serial"] and
             old[0]["batch"] != new[0]["batch"], "wrong v2 rehearsal generations")
-    require(any(r["kind"] == "payload" for r in new[0]["slots"]["a"]["regions"]) and
-            any(r["kind"] == "clone" for r in new[0]["slots"]["a"]["regions"]),
-            "rehearsal must exercise supplied and cloned raw regions")
     with tempfile.TemporaryDirectory(dir=lab) as path:
         loader = Path(path)
-        ab.preloader(loader, program)
+        abpreloader.preloader(loader, program)
         def exercise(source):
-            opts = SimpleNamespace(linux=linux, backup=backup, refs=refs, pins=pins, archive=archive,
+            opts = SimpleNamespace(linux=linux, backup=backup, pins=pins, archive=archive,
                                    endc=old[0]["vendor_info"]["ENDC"],
                                    token="ab-" + secrets.token_hex(12))
             return direction(opts, loader, lab / ("from-" + source), old, new, seeded, source)
@@ -225,7 +222,11 @@ def main():
     from firmware.sim import abfactory_inputs
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for path in ("package", "accepted", "backup", "program", "linux", "lab"):
+    parser.add_argument("old", type=Path)
+    parser.add_argument("old_pin")
+    parser.add_argument("new", type=Path)
+    parser.add_argument("new_pin")
+    for path in ("public", "backup", "program", "linux", "lab"):
         parser.add_argument(path, type=lambda p: Path(p).absolute())
     args = parser.parse_args()
     require(args.lab == args.lab.resolve() and args.lab.is_relative_to(WORK)
@@ -233,7 +234,8 @@ def main():
     args.lab.mkdir(mode=0o700)
     mtdpolicy.private_dir(args.lab)
     with tempfile.TemporaryDirectory(dir=args.lab) as name:
-        fixtures = abfactory_inputs.prepare(Path(name), args.package, args.accepted, args.backup)
+        fixtures = abfactory_inputs.load(Path(name), args.old.absolute(), args.old_pin, args.new.absolute(),
+                                         args.new_pin, args.public, args.backup)
         rehearse(args.lab, args.linux, args.program, args.backup, **fixtures)
     print("PASS", args.lab / "result.json")
 

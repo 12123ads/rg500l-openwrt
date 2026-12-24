@@ -1,0 +1,66 @@
+@property --appearance-reveal {
+  syntax: '<length>';
+  initial-value: 0px;
+  inherits: false;
+}
+
+/* One viewport transition covers the entire app, including canvas content. */
+:root[data-appearance-transition]::view-transition { pointer-events: none; }
+:root[data-appearance-transition]::view-transition-group(root) { animation: none; }
+:root[data-appearance-transition]::view-transition-image-pair(root) { isolation: isolate; }
+:root[data-appearance-transition]::view-transition-old(root),
+:root[data-appearance-transition]::view-transition-new(root) {
+  mix-blend-mode: normal;
+  animation: none;
+  height: 100%;
+}
+:root[data-appearance-transition]::view-transition-old(root) { z-index: 1; }
+:root[data-appearance-transition]::view-transition-new(root) { z-index: 2; }
+:root[data-appearance-transition='reveal']::view-transition-new(root) {
+  mask-image: radial-gradient(circle at var(--appearance-x) var(--appearance-y), var(--color-black) max(0px, calc(var(--appearance-reveal) - var(--appearance-feather))), transparent var(--appearance-reveal));
+  animation: appearance-reveal 620ms cubic-bezier(.22, .68, .2, 1) both;
+}
+:root[data-appearance-transition='circle']::view-transition-new(root) {
+  animation: appearance-circle 560ms cubic-bezier(.22, .68, .2, 1) both;
+}
+@keyframes appearance-reveal {
+  from { --appearance-reveal: 0px; }
+  to { --appearance-reveal: var(--appearance-radius); }
+}
+@keyframes appearance-circle {
+  from { clip-path: circle(0px at var(--appearance-x) var(--appearance-y)); opacity: .5; }
+  to { clip-path: circle(var(--appearance-radius) at var(--appearance-x) var(--appearance-y)); opacity: 1; }
+}
+:root[data-appearance-transition] .popover-leave-active { visibility: hidden; transition: none; }
+/* The new snapshot must contain the complete destination palette. Individual
+   control transitions would otherwise capture mixed old/new button colors. */
+:root:is([data-appearance-transition='reveal'], [data-appearance-transition='circle']) *,
+:root:is([data-appearance-transition='reveal'], [data-appearance-transition='circle']) *::before,
+:root:is([data-appearance-transition='reveal'], [data-appearance-transition='circle']) *::after {
+  transition-duration: 0s !important;
+  transition-delay: 0s !important;
+}
+
+/* Older engines interpolate inherited palette colors instead of capturing a
+   page. Existing component transforms, focus and unsaved inputs remain intact. */
+:root[data-appearance-transition='fade'] {
+  transition-property: --canvas, --surface, --surface-subtle, --surface-hover, --header, --text, --text-secondary, --text-tertiary, --accent, --accent-hover, --accent-soft, --accent-text, --border, --divider, --switch-off, --thumb, --disabled-bg, --disabled-text, --focus, --chart-line, --upload;
+  transition-duration: 420ms;
+  transition-timing-function: ease;
+}
+:root[data-appearance-transition='fade'] :is(.auth-card, .login-info__capsule, .auth-header .popover-trigger, .auth-error) {
+  transition: background-color 420ms ease, border-color 420ms ease, color 420ms ease, box-shadow 420ms ease;
+}
+/* Browsers without typed custom properties transition the painted elements. */
+:root[data-appearance-transition='fade'][data-appearance-untyped],
+:root[data-appearance-transition='fade'][data-appearance-untyped] *,
+:root[data-appearance-transition='fade'][data-appearance-untyped] *::before,
+:root[data-appearance-transition='fade'][data-appearance-untyped] *::after {
+  transition-property: background-color, border-color, color, box-shadow, fill, stroke, outline-color !important;
+  transition-duration: 420ms !important;
+  transition-timing-function: ease !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root[data-appearance-transition]::view-transition-old(root),
+  :root[data-appearance-transition]::view-transition-new(root) { animation: none; mask-image: none; clip-path: none; }
+}

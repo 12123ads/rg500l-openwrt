@@ -1,0 +1,125 @@
+.overview-grid, .two-column { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-5); }
+.overview-grid .status-card { min-height: 13.75rem; }
+.page-stack { display: grid; gap: var(--space-5); }
+.cellular-summary { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding-bottom: var(--space-5); }
+.cellular-summary > strong { font-size: 1.875rem; line-height: 1; font-weight: var(--weight-semibold); }
+.cellular-summary + .metric-grid { padding-top: var(--space-5); border-top: 1px solid var(--divider); }
+.rate-pair { display: flex; gap: var(--space-8); margin-bottom: var(--space-3); }
+.rate-pair > div { display: flex; align-items: center; gap: var(--space-3); color: var(--accent); }
+.rate-pair > div:nth-child(2) { color: var(--upload); }
+.rate-pair > div > span:not(.app-icon):not(.sr-only) { color: var(--text); font-size: 1.75rem; font-weight: var(--weight-semibold); line-height: 1; }
+.chart-placeholder { height: 5.25rem; display: grid; place-items: center; background: repeating-linear-gradient(to top, var(--chart-line) 0, var(--chart-line) 1px, transparent 1px, transparent 1.75rem); border-top: 1px solid var(--chart-line); color: var(--text-tertiary); font-size: var(--font-xs); }
+.chart-placeholder > span { background: var(--surface); padding: .35rem .75rem; border-radius: var(--radius-xs); }
+.settings-page { max-width: 56rem; margin-inline: auto; }
+.auxiliary-meta { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin: 0 .25rem 1rem; }
+.auxiliary-model { display: inline-flex; align-items: center; gap: .625rem; color: var(--text-secondary); font-size: var(--font-md); }
+.auxiliary-template { padding: .25rem .625rem; border-radius: var(--radius-xs); background: var(--accent-soft); color: var(--accent-text); font-size: var(--font-xs); white-space: nowrap; }
+.auxiliary-page .settings-row { grid-template-columns: minmax(3rem, 1fr) minmax(0, 22rem); min-height: 5rem; }
+.auxiliary-page .settings-row__control { min-width: 0; }
+.fan-cycle { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; margin-top: 1.5rem; padding: 1.25rem; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); }
+.fan-cycle__step { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .5rem; min-height: 4rem; color: var(--text-secondary); font-size: var(--font-sm); }
+.fan-cycle__step + .fan-cycle__step { border-inline-start: 1px solid var(--divider); }
+.fan-cycle__step strong { color: var(--text); font-weight: var(--weight-semibold); font-size: var(--data-value-size); }
+.fan-cycle__step small { font-size: var(--font-xs); margin-inline-start: .15rem; }
+.fan-cycle__step[aria-current="step"] { border-radius: var(--radius-xs); color: var(--accent-text); background: var(--accent-soft); }
+.fan-cycle__step[aria-current="step"] strong { color: inherit; }
+.fan-cycle__step[aria-current="step"], .fan-cycle__step[aria-current="step"] + .fan-cycle__step { border-inline-start-color: transparent; }
+.fan-cycle__bars { display: inline-flex; height: 20px; align-items: flex-end; gap: 3px; padding-bottom: 2px; }
+.fan-cycle__bars i { height: 6px; width: 4px; border-radius: 1px; background: currentColor; opacity: .2; }
+.fan-cycle__bars i:nth-child(2) { height: 11px; }
+.fan-cycle__bars i:nth-child(3) { height: 16px; }
+.fan-cycle__bars .filled { opacity: 1; }
+.fan-cycle__off { font-size: var(--font-xs); line-height: 20px; }
+.fan-cycle__error { grid-column: 1 / -1; text-align: center; }
+.fan-cycle__return { grid-column: 1 / -1; display: flex; gap: .375rem; align-items: center; justify-content: center; color: var(--text-tertiary); font-size: var(--font-xs); }
+.auxiliary-unavailable { padding: 2rem; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); text-align: center; color: var(--text-secondary); }
+@media (max-width: 36rem) {
+  .auxiliary-page .settings-row { grid-template-columns: 3rem minmax(0, 1fr); column-gap: .75rem; }
+  .auxiliary-page .app-select { font-size: var(--font-sm); }
+  .auxiliary-page .app-select__trigger { padding-inline: .75rem; }
+  .fan-cycle { padding: 1rem .5rem; gap: .5rem; }
+}
+.demo-notice { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-4) var(--space-5); margin-bottom: var(--space-8); background: var(--accent-soft); border-radius: var(--radius-md); color: var(--accent-text); }
+.demo-notice > .app-icon { margin-top: .125rem; }
+.demo-notice strong { display: block; font-size: var(--font-md); font-weight: var(--weight-semibold); }
+.demo-notice p > span { display: block; margin-top: .25rem; font-size: var(--font-sm); line-height: 1.65; }
+.carrier-labels { display: flex; align-items: center; gap: var(--space-6); border-bottom: 1px solid var(--divider); padding-bottom: var(--space-4); font-size: var(--font-sm); color: var(--text-secondary); }
+.wifi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-5); }
+.detail-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: var(--space-5); margin: var(--space-2) 0 var(--space-6); }
+.detail-list > div { display: grid; gap: var(--space-1); min-width: 0; text-align: center; }
+.detail-list dt { font-size: var(--data-label-size); font-weight: var(--data-label-weight); color: var(--text-secondary); }
+.detail-list dd { font-size: var(--data-value-size); font-weight: var(--data-value-weight); overflow-wrap: anywhere; }
+.card-bottom { padding-top: var(--space-4); border-top: 1px solid var(--divider); display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.card-bottom > span { color: var(--text-tertiary); font-size: var(--font-xs); }
+@media (max-width: 60rem) { .wifi-grid { grid-template-columns: 1fr; } .wifi-grid .detail-list { grid-template-columns: repeat(3, minmax(0, 1fr)); } .wifi-grid .detail-list > div { display: grid; gap: var(--space-2); } }
+@media (max-width: 42rem) {
+  .overview-grid, .two-column { grid-template-columns: 1fr; gap: var(--space-4); }
+  .overview-grid .status-card { min-height: 0; }
+  .overview-grid .card-body { padding-top: var(--space-4); }
+  .page-stack { gap: var(--space-4); }
+  .demo-notice { padding: var(--space-4); margin-bottom: var(--space-6); }
+  .settings-group + .settings-group { margin-top: var(--space-6); }
+}
+
+
+.auxiliary-error { color: var(--danger-text); font-size: .875rem; margin-top: 1rem; }
+
+/* Animate the row's real height, including its divider. Only clip during the
+   transition so the custom mode menu can extend beyond the expanded card. */
+.usb-mode { display: grid; grid-template-rows: 1fr; }
+.usb-mode__content { min-height: 0; min-width: 0; }
+.usb-mode .settings-row { border-top: 1px solid var(--divider); }
+.usb-mode-enter-active, .usb-mode-leave-active { transition: grid-template-rows var(--duration-normal) var(--ease), opacity var(--duration-normal) var(--ease); }
+.usb-mode-enter-active .usb-mode__content, .usb-mode-leave-active .usb-mode__content { overflow: hidden; }
+.usb-mode-enter-from, .usb-mode-leave-to { grid-template-rows: 0fr; opacity: 0; }
+
+.wifi-heading { display:flex; align-items:center; justify-content:space-between; gap:1rem; margin-bottom:1.25rem; }
+.wifi-heading h2 { margin:0; font-size:var(--font-lg); }
+.wifi-page .settings-row { grid-template-columns:minmax(6rem,1fr) minmax(0,22rem); }
+.wifi-page .app-select, .wifi-input, .wifi-password { width:100%; min-width:0; }
+.wifi-input { min-height:2.875rem; padding:.65rem .85rem; border:1px solid var(--control-border); border-radius:var(--control-radius); background:var(--surface); color:var(--text); font:inherit; box-sizing:border-box; }
+.wifi-password { position:relative; }
+.wifi-password .wifi-input { padding-inline-end:3.25rem; }
+.wifi-password button { position:absolute; inset-inline-end:1px; top:50%; transform:translateY(-50%); display:grid; place-items:center; width:44px; height:44px; padding:0; border:0; border-radius:.65rem; background:transparent; color:var(--text-secondary); cursor:pointer; transition:color var(--duration-fast),background var(--duration-fast); }
+.wifi-password button[aria-pressed="true"] { color:var(--accent); }
+.wifi-password button:disabled { color:var(--disabled-text); cursor:default; }
+.wifi-password__slash { opacity:0; transition:opacity var(--duration-fast); }
+.wifi-password__slash--visible { opacity:1; }
+@media(hover:hover) { .wifi-password button:hover:not(:disabled) { background:var(--surface-hover); color:var(--accent); } }
+.wifi-actions { display:flex; justify-content:flex-end; margin:1rem 0 2rem; }
+.wifi-notice { color:var(--text-secondary); margin-block:.75rem; }
+.wifi-empty { padding:3rem 1rem; text-align:center; color:var(--text-secondary); }
+.wifi-band-links { display:grid; gap:.75rem; margin-block:1.25rem; }
+.wifi-band-links a { display:flex; justify-content:space-between; gap:.75rem; padding:1.25rem; border:1px solid var(--border); border-radius:1rem; background:var(--surface); color:var(--text); text-decoration:none; }
+.wifi-band-links span { color:var(--text-secondary); }
+.wifi-reveal { display:grid; grid-template-rows:1fr; opacity:1; }
+.wifi-reveal__inner { min-height:0; }
+.wifi-reveal-enter-active,.wifi-reveal-leave-active { transition:grid-template-rows .24s ease,opacity .2s ease; }
+.wifi-reveal-enter-active .wifi-reveal__inner,.wifi-reveal-leave-active .wifi-reveal__inner { overflow:hidden; }
+.wifi-reveal-enter-from,.wifi-reveal-leave-to { grid-template-rows:0fr; opacity:0; }
+.settings-row + .wifi-reveal,.wifi-reveal .settings-row + .settings-row,.wifi-reveal + .settings-row { border-top:1px solid var(--divider); }
+@media(max-width:36rem) {
+  .wifi-page .settings-row { grid-template-columns:minmax(5rem,.7fr) minmax(0,1.5fr); gap:.6rem; }
+  .wifi-input { font-size:var(--data-value-size); }
+  .wifi-page .app-select__trigger { padding-inline:.6rem; }
+}
+@media(prefers-reduced-motion:reduce) { .wifi-reveal-enter-active,.wifi-reveal-leave-active,.wifi-password button,.wifi-password__slash { transition:none; } }
+
+.app-select__option[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+
+.usb-device-card { margin-top: var(--space-5); }
+.usb-device-card .card-body { padding-top: var(--space-3); padding-bottom: var(--space-3); }
+.usb-devices { list-style: none; margin: 0; padding: 0; position: relative; }
+.usb-device { display: flex; gap: var(--space-4); align-items: center; min-height: 4.5rem; padding-block: var(--space-4); border-top: 1px solid var(--divider); }
+.usb-device:first-child { border-top: 0; }
+.usb-device__identity { display: grid; gap: .25rem; min-width: 0; flex: 0 1 30rem; }
+.usb-device__name { overflow-wrap: anywhere; font-size: var(--font-base); font-weight: var(--weight-medium); }
+.usb-device__ids { font-size: var(--font-xs); color: var(--text-secondary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.usb-device__speed { flex-shrink: 0; font-size: var(--font-sm); font-variant-numeric: tabular-nums; color: var(--text-secondary); white-space: nowrap; }
+.usb-devices-empty { margin: 0; padding: var(--space-6) 0; text-align: center; color: var(--text-tertiary); font-size: var(--font-sm); }
+.usb-device-move, .usb-device-enter-active, .usb-device-leave-active { transition: opacity var(--duration-normal), transform var(--duration-normal) var(--ease); }
+.usb-device-enter-from, .usb-device-leave-to { opacity: 0; transform: translateY(-.375rem); }
+.usb-device-leave-active { position: absolute; width: 100%; }
+@media (prefers-reduced-motion: reduce) {
+  .usb-mode-enter-active, .usb-mode-leave-active, .usb-device-move, .usb-device-enter-active, .usb-device-leave-active { transition: none; }
+}

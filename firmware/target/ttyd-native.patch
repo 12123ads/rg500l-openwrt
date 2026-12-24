@@ -1,0 +1,45 @@
+--- a/Makefile
++++ b/Makefile
+@@ -10,5 +10,5 @@
+ PKG_NAME:=ttyd
+ PKG_VERSION:=1.7.7
+-PKG_RELEASE:=2
++PKG_RELEASE:=3
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+@@ -29,3 +29,3 @@
+ 	TITLE:=Command-line tool for sharing terminal over the web
+-	DEPENDS:=+libcap +libopenssl +libjson-c +libuv +zlib +libwebsockets-full
++	DEPENDS:=+libcap +libopenssl +libjson-c +libuv +zlib +libwebsockets-full +openssl-util
+ 	URL:=https://github.com/tsl0922/ttyd
+@@ -43,3 +43,5 @@
+ define Package/ttyd/install
++	$(INSTALL_DIR) $(1)/usr/libexec
++	$(INSTALL_BIN) ./files/rg-ttyd-tls $(1)/usr/libexec/rg-ttyd-tls
+ 	$(INSTALL_DIR) $(1)/usr/bin
+ 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/ttyd $(1)/usr/bin/
+--- a/files/ttyd.init
++++ b/files/ttyd.init
+@@ -60,5 +60,10 @@
+ 	[ "$ssl" = 0 ] && ssl=""
+ 
++	if [ "$ssl" = 1 ] && [ "$ssl_cert" = /etc/uhttpd.crt ] && [ "$ssl_key" = /etc/uhttpd.key ]; then
++		/usr/libexec/rg-ttyd-tls prepare || return 1
++		ssl_cert=/var/run/rg500l-ttyd/cert.pem
++		ssl_key=/var/run/rg500l-ttyd/key.pem
++	fi
+ 	procd_open_instance
+ 	procd_set_param command "$PROG" \
+ 		${port:+-p $port} \
+@@ -90,6 +95,11 @@
+ start_service() {
++	/usr/libexec/rg-ttyd-tls clear || return 1
+ 	config_load "$NAME"
+ 	config_foreach validate_section_ttyd ttyd ttyd_instance
+ }
++
++service_stopped() {
++	/usr/libexec/rg-ttyd-tls clear
++}
+ 
+ shutdown() {

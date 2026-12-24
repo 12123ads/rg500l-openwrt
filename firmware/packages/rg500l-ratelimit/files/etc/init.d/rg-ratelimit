@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=96
+STOP=15
+
+start_service() {
+	/usr/libexec/rg500l/ratelimit start >/dev/null
+}
+reload_service() { start_service; }
+stop_service() {
+	/usr/libexec/rg500l/ratelimit stop >/dev/null
+}
+service_triggers() { procd_add_reload_trigger rg_ratelimit; }

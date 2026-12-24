@@ -8,9 +8,6 @@
 
 #include "ccci_debug.h"
 #include "ccci_core.h"
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-#include "ccci_hif_cldma.h"
-#endif
 #include "ccci_hif_ccif.h"
 
 #define TAG "hif"
@@ -23,10 +20,6 @@ int ccci_hif_init(unsigned char md_id, unsigned int hif_flag)
 	int ret = 0;
 
 	CCCI_INIT_LOG(-1, TAG, "%s flag = 0x%x\n", __func__, hif_flag);
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	if (hif_flag & (1 << CLDMA_HIF_ID))
-		ret = ccci_cldma_hif_init(CLDMA_HIF_ID, md_id);
-#endif
 	if (hif_flag & (1 << CCIF_HIF_ID))
 		ret = ccci_ccif_hif_init(CCIF_HIF_ID, md_id);
 	/* DPMAIF_HIF_ID is moved to a standalone driver. */
@@ -38,12 +31,6 @@ int ccci_hif_late_init(unsigned char md_id, unsigned int hif_flag)
 	int ret = 0;
 
 	CCCI_INIT_LOG(-1, TAG, "ccci_hif_init flag = 0x%x\n", hif_flag);
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	if (hif_flag & (1 << CLDMA_HIF_ID))
-		ret = md_cd_late_init(CLDMA_HIF_ID);
-	if (ret)
-		return ret;
-#endif
 	if (hif_flag & (1 << CCIF_HIF_ID))
 		ret = ccci_ccif_hif_late_init(CCIF_HIF_ID);
 	/*
@@ -62,11 +49,6 @@ int ccci_hif_dump_status(unsigned int hif_flag, enum MODEM_DUMP_FLAG dump_flag,
 	void *data, int length)
 {
 	int ret = 0;
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	if (hif_flag & (1 << CLDMA_HIF_ID))
-		ret = ccci_cldma_hif_dump_status(CLDMA_HIF_ID,
-			dump_flag, length);
-#endif
 	if (hif_flag & (1 << CCIF_HIF_ID))
 		ret = ccci_ccif_hif_dump_status(CCIF_HIF_ID,
 			dump_flag, data, length);
@@ -82,11 +64,6 @@ int ccci_hif_set_wakeup_src(unsigned char hif_id, int value)
 	int ret = 0;
 
 	switch (hif_id) {
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	case CLDMA_HIF_ID:
-		ret = ccci_cldma_hif_set_wakeup_src(CLDMA_HIF_ID, value);
-		break;
-#endif
 	case CCIF_HIF_ID:
 		ret = ccci_ccif_hif_set_wakeup_src(CCIF_HIF_ID, value);
 		break;
@@ -109,12 +86,6 @@ int ccci_hif_send_skb(unsigned char hif_id, int tx_qno, struct sk_buff *skb,
 	int ret = 0;
 
 	switch (hif_id) {
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	case CLDMA_HIF_ID:
-		ret = ccci_cldma_hif_send_skb(CLDMA_HIF_ID, tx_qno,
-			skb, from_pool, blocking);
-		break;
-#endif
 	case CCIF_HIF_ID:
 		ret = ccci_ccif_hif_send_skb(CCIF_HIF_ID, tx_qno,
 			skb, from_pool, blocking);
@@ -138,11 +109,6 @@ int ccci_hif_write_room(unsigned char hif_id, unsigned char qno)
 	int ret = 0;
 
 	switch (hif_id) {
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	case CLDMA_HIF_ID:
-		ret = ccci_cldma_hif_write_room(CLDMA_HIF_ID, qno);
-		break;
-#endif
 	case CCIF_HIF_ID:
 		ret = ccci_ccif_hif_write_room(CCIF_HIF_ID, qno);
 		break;
@@ -163,11 +129,6 @@ int ccci_hif_ask_more_request(unsigned char hif_id, int rx_qno)
 	int ret = 0;
 
 	switch (hif_id) {
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	case CLDMA_HIF_ID:
-		ret = ccci_cldma_hif_give_more(CLDMA_HIF_ID, rx_qno);
-		break;
-#endif
 	case CCIF_HIF_ID:
 		ret = ccci_ccif_hif_give_more(CCIF_HIF_ID, rx_qno);
 		break;

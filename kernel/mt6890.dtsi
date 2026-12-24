@@ -4006,7 +4006,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <0x83>;
 
-		legacy-interrupt-controller {
+		interrupt-controller {
 			interrupt-controller;
 			#address-cells = <0x00>;
 			#interrupt-cells = <0x01>;
@@ -4036,7 +4036,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <0x86>;
 
-		legacy-interrupt-controller {
+		interrupt-controller {
 			interrupt-controller;
 			#address-cells = <0x00>;
 			#interrupt-cells = <0x01>;
@@ -4066,7 +4066,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <0x89>;
 
-		legacy-interrupt-controller {
+		interrupt-controller {
 			interrupt-controller;
 			#address-cells = <0x00>;
 			#interrupt-cells = <0x01>;
@@ -4096,7 +4096,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <0x8c>;
 
-		legacy-interrupt-controller {
+		interrupt-controller {
 			interrupt-controller;
 			#address-cells = <0x00>;
 			#interrupt-cells = <0x01>;
@@ -4106,8 +4106,6 @@
 
 	phy0@11e40000 {
 		compatible = "mediatek,mt6880-pcie-phy";
-		#address-cells = <0x02>;
-		#size-cells = <0x02>;
 		#phy-cells = <0x00>;
 		reg = <0x00 0x11e40000 0x00 0x10000 0x00 0x11e50000 0x00 0x10000>;
 		reg-names = "phy-sif", "phy-ckm";
@@ -4121,8 +4119,6 @@
 
 	phy1@11e60000 {
 		compatible = "mediatek,mt6880-pcie-phy";
-		#address-cells = <0x02>;
-		#size-cells = <0x02>;
 		#phy-cells = <0x00>;
 		reg = <0x00 0x11e60000 0x00 0x10000 0x00 0x11e70000 0x00 0x10000>;
 		reg-names = "phy-sif", "phy-ckm";
@@ -4136,8 +4132,6 @@
 
 	phy2@11e80000 {
 		compatible = "mediatek,mt6880-pcie-phy";
-		#address-cells = <0x02>;
-		#size-cells = <0x02>;
 		#phy-cells = <0x00>;
 		reg = <0x00 0x11e80000 0x00 0x10000 0x00 0x11e90000 0x00 0x10000>;
 		reg-names = "phy-sif", "phy-ckm";
@@ -4151,8 +4145,6 @@
 
 	phy3@11ea0000 {
 		compatible = "mediatek,mt6880-pcie-phy";
-		#address-cells = <0x02>;
-		#size-cells = <0x02>;
 		#phy-cells = <0x00>;
 		reg = <0x00 0x11ea0000 0x00 0x10000 0x00 0x11eb0000 0x00 0x10000>;
 		reg-names = "phy-sif", "phy-ckm";

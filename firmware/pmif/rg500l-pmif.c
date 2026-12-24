@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Only the separately built, opt-in ADC samplers can issue conversion strobes. */
+/* The measurement path can request ADC conversions, never power-rail changes. */
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/firmware.h>
@@ -29,6 +29,13 @@
 #error "Diagnostic RTC must not synchronize the system clock"
 #endif
 
+#if defined(RG_BOARD_SENSORS) && !defined(MODULE) && IS_ENABLED(CONFIG_SPMI)
+#define RG_NATIVE_RTC
+#define RG_RTC_DRIVER "rg500l-mt6330-rtc"
+#else
+#define RG_RTC_DRIVER "rg500l-rtc-ro"
+#endif
+
 /* MT6880 SWINF channel 2, stride 0x40, shared by PMIF-M and PMIF-P. */
 #define RG_ACCESS  0x880
 #define RG_RDATA   0x894
@@ -42,6 +49,10 @@ struct rg_bus {
 	struct clk_bulk_data clocks[4];
 	struct mutex lock;
 	bool failed;
+#ifdef RG_NATIVE_RTC
+	struct mutex rtc_lock;
+	bool rtc_failed;
+#endif
 #ifdef RG_ADC_SAMPLER
 	struct mutex sample_lock;
 	struct rg_once once;
@@ -268,18 +279,13 @@ static struct rg_bus *rg_sample_bus(void *ctx)
 #endif
 }
 
-/* One-byte extended-long conversion requests on AP SWINF2, USID 4 only.
- * No SPMI write callback. No unlock, init, clock, or rail writes. */
-static int rg_start_conversion(void *ctx, unsigned index)
+/* Private to the bounded ADC and RTC operations; the SPMI controller does
+ * not expose a write callback to other clients. */
+static int rg_bus_store(struct rg_bus *bus, unsigned reg, unsigned len, unsigned value)
 {
-	struct rg_bus *bus = rg_sample_bus(ctx);
-	const struct rg_conversion *c;
 	u32 status;
 	int err;
 
-	if (index >= RG_CONVERSIONS)
-		return -EINVAL;
-	c = &rg_conversions[index];
 	mutex_lock(&bus->lock);
 	err = rg_ready(bus);
 	if (err)
@@ -288,8 +294,8 @@ static int rg_start_conversion(void *ctx, unsigned index)
 		err = -EBUSY;
 		goto out;
 	}
-	writel(BIT(c->bit), bus->base + RG_ACCESS + 4);
-	writel((3U << 30) | BIT(29) | (RG_MT6330 << 24) | c->request,
+	writel(value, bus->base + RG_ACCESS + 4);
+	writel((3U << 30) | BIT(29) | (RG_MT6330 << 24) | ((len - 1) << 16) | reg,
 	       bus->base + RG_ACCESS);
 	err = readl_poll_timeout(bus->base + RG_STATUS, status,
 				 !(status & RG_FSM), 5, 10000);
@@ -297,6 +303,18 @@ static int rg_start_conversion(void *ctx, unsigned index)
 		bus->failed = true;
 out:
 	mutex_unlock(&bus->lock);
+	return err;
+}
+
+static int rg_start_conversion(void *ctx, unsigned index)
+{
+	const struct rg_conversion *c;
+	int err;
+
+	if (index >= RG_CONVERSIONS)
+		return -EINVAL;
+	c = &rg_conversions[index];
+	err = rg_bus_store(rg_sample_bus(ctx), c->request, 1, BIT(c->bit));
 #ifndef RG_ADC_DEMAND
 	if (!err)
 		usleep_range(c->delay_us + 1000, c->delay_us + 1500);
@@ -380,10 +398,25 @@ static ssize_t rail_status_show(struct device *dev, struct device_attribute *att
 }
 static DEVICE_ATTR(rail_status, 0400, rail_status_show, NULL);
 
+static int rg_read_calendar(void *ctx, struct rg_calendar *calendar)
+{
+#ifdef RG_NATIVE_RTC
+	struct rg_bus *bus = rg_sample_bus(ctx);
+	int err;
+
+	mutex_lock(&bus->rtc_lock);
+	err = bus->rtc_failed ? -EIO : rg_calendar_read(ctx, rg_fetch, calendar);
+	mutex_unlock(&bus->rtc_lock);
+	return err;
+#else
+	return rg_calendar_read(ctx, rg_fetch, calendar);
+#endif
+}
+
 static ssize_t rtc_status_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct rg_calendar c;
-	int err = rg_calendar_read(dev_get_drvdata(dev), rg_fetch, &c);
+	int err = rg_read_calendar(dev_get_drvdata(dev), &c);
 
 	if (err)
 		return err;
@@ -423,7 +456,7 @@ static int rg_time(struct device *dev, struct rtc_time *tm)
 {
 	struct rg_calendar c;
 	time64_t epoch;
-	int err = rg_calendar_read(to_spmi_device(dev->parent), rg_fetch, &c);
+	int err = rg_read_calendar(to_spmi_device(dev->parent), &c);
 
 	if (err)
 		return err;
@@ -434,7 +467,67 @@ static int rg_time(struct device *dev, struct rtc_time *tm)
 	return 0;
 }
 
-static const struct rtc_class_ops rg_rtc_ops = { .read_time = rg_time };
+#ifdef RG_NATIVE_RTC
+static int rg_rtc_store(void *ctx, unsigned reg, unsigned value)
+{
+	int err;
+
+	if (reg != RG_RTC_PROT && (reg != RG_RTC_WRTGR || value != 1) &&
+	    (reg < RG_RTC_FIRST || reg > RG_RTC_LAST || (reg & 1)))
+		return -EINVAL;
+	err = rg_bus_store(rg_sample_bus(ctx), reg, reg == RG_RTC_PROT ? 1 : 2, value);
+	if (!err && reg == RG_RTC_WRTGR)
+		usleep_range(1000, 1500);
+	return err;
+}
+
+static int rg_set_time(struct device *dev, struct rtc_time *tm)
+{
+	struct spmi_device *sdev = to_spmi_device(dev->parent);
+	struct rg_bus *bus = rg_sample_bus(sdev);
+	struct rg_calendar target = { .year = tm->tm_year + 1900, .month = tm->tm_mon + 1,
+		.day = tm->tm_mday, .hour = tm->tm_hour, .minute = tm->tm_min, .second = tm->tm_sec };
+	struct rg_calendar actual;
+	unsigned busy;
+	time64_t expected, readback;
+	int started = 0, err, status;
+
+	if (rtc_valid_tm(tm) || target.year > 2095)
+		return -EINVAL;
+	expected = rtc_tm_to_time64(tm);
+	if (expected < RG_RELEASE_EPOCH)
+		return -ERANGE;
+	mutex_lock(&bus->rtc_lock);
+	err = bus->rtc_failed ? -EIO : rg_calendar_stage(sdev, rg_fetch, rg_rtc_store, &target, &started);
+	if (!err) {
+		/* The factory timeout is 100 ticks at HZ=100. */
+		err = read_poll_timeout(rg_fetch, status, status || !(busy & BIT(6)),
+					50, 1000000, false, sdev, RG_RTC_BBPU, &busy);
+		if (status)
+			err = status;
+	}
+	if (!err)
+		err = rg_calendar_read(sdev, rg_fetch, &actual);
+	if (!err) {
+		readback = rg_epoch(&actual);
+		if (readback < expected || readback > expected + 2)
+			err = -EIO;
+	}
+	if (err && started) {
+		bus->rtc_failed = true;
+		dev_err(dev, "RTC calibration incomplete (%d); stopped\n", err);
+	}
+	mutex_unlock(&bus->rtc_lock);
+	return err;
+}
+#endif
+
+static const struct rtc_class_ops rg_rtc_ops = {
+	.read_time = rg_time,
+#ifdef RG_NATIVE_RTC
+	.set_time = rg_set_time,
+#endif
+};
 #endif
 
 static void rg_remove_child(void *data)
@@ -473,11 +566,15 @@ static int rg_attach_pmic(struct device *dev, void *ctx)
 	err = devm_device_add_group(dev, &rg_group);
 	if (err)
 		return err;
-	/* Do not populate PMIC children that could modify the power rails. */
-	err = rg_add_child(dev, "mediatek,mt6330-rtc");
+	err = rg_add_child(dev, "mediatek,mt6330-auxadc");
 	if (err)
 		return err;
-	return rg_add_child(dev, "mediatek,mt6330-auxadc");
+#if defined(RG_NATIVE_RTC) || !defined(RG_BOARD_SENSORS)
+	err = rg_add_child(dev, "mediatek,mt6330-rtc");
+	if (err)
+		dev_warn(dev, "RTC child unavailable: %d\n", err);
+#endif
+	return 0;
 }
 
 static const struct of_device_id rg_chip_ids[] = {
@@ -501,14 +598,11 @@ static int rg_rtc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct rtc_device *rtc;
-	struct rtc_time tm;
-	int err;
 
 	if (!dev->parent || dev->parent->driver != &rg_pmic.driver)
 		return -ENODEV;
-	err = rg_time(dev, &tm);
-	if (err)
-		return dev_err_probe(dev, err, "RTC time unavailable\n");
+	/* A reset or uncalibrated clock is still a fitted RTC. Its read_time
+	 * reports the invalid date until a trusted calendar becomes available. */
 	rtc = devm_rtc_allocate_device(dev);
 	if (IS_ERR(rtc))
 		return PTR_ERR(rtc);
@@ -526,7 +620,7 @@ static const struct of_device_id rg_rtc_ids[] = {
 
 static struct platform_driver rg_rtc_driver = {
 	.probe = rg_rtc_probe,
-	.driver = { .name = "rg500l-rtc-ro", .of_match_table = rg_rtc_ids },
+	.driver = { .name = RG_RTC_DRIVER, .of_match_table = rg_rtc_ids },
 };
 
 struct rg_pmic_sensor {
@@ -535,7 +629,9 @@ struct rg_pmic_sensor {
 	unsigned reg;
 };
 
-#ifdef RG_ADC_DEMAND
+#ifdef RG_BOARD_SENSORS
+static const bool sample = true;
+#elif defined(RG_ADC_DEMAND)
 static bool sample;
 module_param(sample, bool, 0400);
 MODULE_PARM_DESC(sample, "Enable on-demand MT6330 measurements, at most one frame per second");
@@ -589,21 +685,43 @@ static int rg_pmic_zones(struct device *dev)
 	static const char *const names[] = { "pmic", "pmic_vcore", "pmic_vproc", "pmic_vgpu" };
 	struct rg_pmic_sensor *sensors;
 	const struct firmware *fw;
+	const u8 *cell;
+	size_t size;
 	unsigned i;
 	int err;
+#ifdef RG_BOARD_SENSORS
+	struct device_node *chosen;
+	const u8 *tag;
+	int len;
 
+	err = request_firmware_direct(&fw, "rg500l/mt6330-thermal.bin", dev);
+	if (err)
+		return err;
+	chosen = of_find_node_by_path("/chosen");
+	tag = of_get_property(chosen, "atag,devinfo", &len);
+	err = rg_pmic_unit_cell(tag, tag ? len : 0, fw->data, fw->size, &cell);
+	of_node_put(chosen);
+	if (err) {
+		release_firmware(fw);
+		return err;
+	}
+	size = 12;
+#else
 	err = request_firmware_direct(&fw, "rg500l/mt6330-t_e_data1.bin", dev);
 	if (err == -ENOENT)
 		return 0;
 	if (err)
 		return err;
+	cell = fw->data;
+	size = fw->size;
+#endif
 	sensors = devm_kcalloc(dev, ARRAY_SIZE(names), sizeof(*sensors), GFP_KERNEL);
 	if (!sensors) {
 		release_firmware(fw);
 		return -ENOMEM;
 	}
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
-		err = rg_pmic_parse(fw->data, fw->size, i, &sensors[i].cal);
+		err = rg_pmic_parse(cell, size, i, &sensors[i].cal);
 		if (err)
 			break;
 		sensors[i].sdev = to_spmi_device(dev->parent);
@@ -890,6 +1008,9 @@ static int rg_probe(struct platform_device *pdev)
 		return -ENOMEM;
 #endif
 	mutex_init(&bus->lock);
+#ifdef RG_NATIVE_RTC
+	mutex_init(&bus->rtc_lock);
+#endif
 #ifdef RG_ADC_SAMPLER
 	mutex_init(&bus->sample_lock);
 #endif

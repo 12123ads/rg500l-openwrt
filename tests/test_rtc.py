@@ -6,8 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import HERE, WORK, TOP, dual, upgrade
-from firmware.full import inputs
+from firmware import HERE, WORK, TOP, disk, upgrade
 
 CLOCK = (HERE / "pmif/clock.init").read_text()
 OBSERVE = (HERE / "pmif/observe.init").read_text()
@@ -39,7 +38,7 @@ date() {
 }
 run() {
     rm -f sampled changed
-    [ ! -d applied ] || rmdir applied
+    if [ -d applied ]; then rm -f applied/receipt; rmdir applied; fi
     sample_a=$1 sample_b=$2 utc=$3 ready=$4
     rg_clock_compare "$5" || :
     if [ -f changed ]; then echo "set $(cat changed)"; else echo kept; fi
@@ -114,7 +113,7 @@ cat loads
             self.assertEqual(self.shell(tmp, script + body).splitlines(),
                              ["rg500l_adc_demand", "rg500l_ntc", "rg500l_lvts", "rg500l_idle"])
 
-    @unittest.skipUnless(os.environ.get("RG_RTC_LINUX") and os.environ.get("RG_CELLULAR_PACKAGE"),
+    @unittest.skipUnless(os.environ.get("RG_RTC_LINUX"),
                          "needs an isolated PL031 kernel and the pinned userland")
     def test_qemu_offline(self):
         linux = Path(os.environ["RG_RTC_LINUX"]).absolute()
@@ -122,24 +121,23 @@ cat loads
         self.assertIn("CONFIG_RTC_DRV_PL031=y", config)
         self.assertNotIn("CONFIG_RTC_HCTOSYS=y", config)
         self.assertNotIn("CONFIG_RTC_SYSTOHC=y", config)
-        _, squash, _ = dual.components(Path(os.environ["RG_CELLULAR_PACKAGE"]))
         with tempfile.TemporaryDirectory(dir=WORK) as name:
             folder = Path(name)
             lines = [f"dir /{d} 755 0 0" for d in ("dev", "sys", "proc", "tmp", "bin", "lib")]
-            with upgrade.memory(squash) as fd:
-                for p in ("bin/busybox", "lib/libc.so", "lib/libgcc_s.so.1"):
-                    f = folder / Path(p).name
-                    f.write_bytes(inputs._read(fd, p, 4 << 20))
-                    lines.append(f"file /{p} {f} 755 0 0")
+            for p in ("bin/busybox", "lib/libc.so", "lib/libgcc_s.so.1"):
+                f = folder / Path(p).name
+                f.write_bytes(upgrade.read((disk.TARGET_ROOT / p).resolve(), 4 << 20))
+                lines.append(f"file /{p} {f} 755 0 0")
             lines += ["slink /bin/sh busybox 777 0 0", "slink /lib/ld-musl-aarch64.so.1 libc.so 777 0 0",
                       "nod /dev/console 600 0 0 c 5 1", f"file /init {folder}/init 755 0 0"]
-            for app in ("mount", "poweroff", "cat", "mkdir", "touch", "readlink", "date", "sleep", "wc", "pidof"):
+            for app in ("mount", "poweroff", "cat", "mkdir", "touch", "readlink", "date", "sleep", "wc", "pidof", "awk", "tr"):
                 lines.append(f"slink /bin/{app} busybox 777 0 0")
             # Replace only the device-specific identity checks for QEMU.
             clock = CLOCK.replace("/sys/bus/platform/drivers/rg500l-rtc-ro", "/sys/bus/amba/drivers/rtc-pl031")
             clock = clock.replace("[ \"$name\" = 'rg500l-rtc-ro 10026000.spmi:mt6330:mt6330rtc' ]",
                                   '[ "$name" != "${name#rtc-pl031 }" ]')
             clock = clock.replace("/sys/class/ubi/ubi0/mtd_num", "/tmp/mtd_num")
+            clock = clock.replace("/proc/device-tree/chosen/rg500l,action", "/tmp/slot-action")
             init = r'''#!/bin/sh
 set -eu
 export PATH=/bin
@@ -150,6 +148,7 @@ mkdir -p /tmp/rg500l
 touch /tmp/rg500l/management-ready
 echo confirmed >/tmp/rg500l-resident-state
 echo 29 >/tmp/mtd_num
+printf 'ab-a\000' >/tmp/slot-action
 cat /sys/class/rtc/rtc0/name
 readlink -f /sys/class/rtc/rtc0/device/driver
 ''' + clock + r'''

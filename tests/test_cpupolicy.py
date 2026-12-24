@@ -63,12 +63,18 @@ end
 #include <assert.h>
 #include <errno.h>
 #define __init
+#define CONFIG_RG500L_THERMAL 1
 #define pr_err(...) ((void)0)
 #define pr_info(...) ((void)0)
 #define DVFSRC_SW_REQ 12
 #define dvfsrc_base 0
 struct arm_smccc_res { unsigned long a0; };
-static unsigned int dvfsrc_inited, failure, calls, writes, request, drop;
+static unsigned int dvfsrc_inited, failure, calls, writes, request, drop, registered;
+static int rg500l_cpufreq_register(void) {
+    assert(dvfsrc_inited && !failure && !drop && request==0xffffffaf);
+    registered++;
+    return 0;
+}
 #define arm_smccc_smc(a,b,c,d,e,f,g,h,res) do { calls++; (res)->a0=failure; } while(0)
 static unsigned int readl(int addr) { assert(addr==12); return request; }
 static void writel(unsigned int v, int addr) {
@@ -83,7 +89,7 @@ int main(void) {
     failure=0; drop=1;
     assert(mt6890_dvfsrc_start()==-EIO && writes==1);
     drop=0;
-    assert(mt6890_dvfsrc_start()==0 && writes==2 && request==0xffffffaf);
+    assert(mt6890_dvfsrc_start()==0 && writes==2 && request==0xffffffaf && registered==1);
 }
 """
         with tempfile.TemporaryDirectory(dir=root) as tmp:

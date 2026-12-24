@@ -84,6 +84,7 @@ watch)
 	# healthy sample that differs from the previous one (first boot, modem or
 	# service restart, in-gap recovery) is a new epoch.
 	last=
+	flight_generation=
 	while :; do
 		stopping && exit 0
 		if [ "$(boot)" = md1:4 ]; then
@@ -108,12 +109,23 @@ watch)
 				   mv -f "$work/modem.generation.$$" "$work/modem.generation" &&
 				   publish ready; then
 					last=$sig
+					flight_generation=$gen
 				else
 					rm -f "$work/modem.generation.$$"
 				fi
 			fi
+			if [ -n "$flight_generation" ]; then
+				/usr/libexec/rg500l/rf restore "$flight_generation" >/dev/null
+				rc=$?
+				if [ "$rc" != 75 ]; then
+					[ "$rc" = 0 ] || logger -t rg500l "Flight mode restore unconfirmed"
+					flight_generation=
+					/usr/libexec/rg-schedule ready </dev/null >/dev/null 2>&1 &
+				fi
+			fi
 		else
 			last=
+			flight_generation=
 			[ "$(boot)" = md1:4 ] && stage=services || stage=handshake
 			case "$state" in
 			mounting|nvram) ;;

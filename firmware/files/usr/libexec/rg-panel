@@ -1,0 +1,115 @@
+#!/bin/sh
+set -e
+. /lib/functions.sh
+state=/tmp/rg500l/panel
+leds=/sys/class/leds
+umask 077
+mkdir -p "$state"
+
+button() {
+	local key="$1" marker now pressed gesture action
+	case "$key" in reset|wps) ;; *) return 0;; esac
+	[ "${BUTTON-}" = "$key" ] || return 0
+	exec 9>"$state/button-$key.lock"
+	flock -x 9
+	marker="$state/down-$key"
+	case "${ACTION-}" in
+		pressed)
+			[ ! -f "$marker" ] || return 0
+			awk '{printf "%.0f\n", $1 * 100}' /proc/uptime >"$marker"
+			logger -t rg-controls "$key pressed"
+			;;
+		released)
+			[ -s "$marker" ] || return 0
+			read -r pressed <"$marker"
+			rm "$marker"
+			now=$(awk '{printf "%.0f\n", $1 * 100}' /proc/uptime)
+			case "$pressed:$now" in *[!0-9:]*) return 1;; esac
+			[ "$now" -ge "$pressed" ] || return 1
+			gesture=short
+			[ "$((now - pressed))" -lt 500 ] || gesture=long
+			logger -t rg-controls "$key $gesture"
+			config_load rg_panel
+			config_get action buttons "${key}_$gesture" none
+			case "$action" in
+				none) ;;
+				wan_up|wan_down) ubus -t 5 call network.interface.wan "${action#wan_}" >/dev/null ;;
+				reboot) flock -n /tmp/rg500l-slot.lock /sbin/reboot ;;
+				*) logger -t rg-controls "Invalid action for $key $gesture"; return 1 ;;
+			esac
+			;;
+	esac
+}
+
+hhmm() {
+	case "$1" in
+		[01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) printf '1%s%s\n' "${1%:*}" "${1#*:}";;
+		*) return 1;;
+	esac
+}
+
+sync_cron() { /usr/libexec/rg-schedule cron panel "$1"; }
+
+lamp() {
+	local name="$1" mode="$2" node="$leds/5g_evb_$1" saved="$state/led-$1"
+	local trigger level start end target
+	[ -r "$node/max_brightness" ] && [ "$(cat "$node/max_brightness")" = 1 ] || return 0
+	read -r trigger <"$node/trigger" || return 1
+	read -r level <"$node/brightness" || return 1
+	case "$level" in 0|1) ;; *) return 1;; esac
+	# Leave kernel or user-selected triggers in charge, including their settings.
+	case "$trigger" in *'[none]'*) ;; *) rm -f "$saved"; return 0;; esac
+	case "$mode" in
+		native)
+			[ -f "$saved" ] || return 0
+			read -r target <"$saved" || return 1
+			case "$target" in 0|1) ;; *) return 1;; esac
+			;;
+		on) target=1 ;;
+		off) target=0 ;;
+		schedule)
+			[ -n "$clock" ] || return 0
+			config_get start "$name" start '08:00'
+			config_get end "$name" end '22:00'
+			start=$(hhmm "$start") && end=$(hhmm "$end") && [ "$start" != "$end" ] || return 1
+			target=0
+			if [ "$start" -lt "$end" ]; then
+				if [ "$clock" -ge "$start" ] && [ "$clock" -lt "$end" ]; then target=1; fi
+			elif [ "$clock" -ge "$start" ] || [ "$clock" -lt "$end" ]; then target=1
+			fi
+			;;
+		*) return 1 ;;
+	esac
+	if [ "$mode" != native ] && [ ! -f "$saved" ]; then
+		printf '%s\n' "$level" >"$saved" || return 1
+	fi
+	if [ "$level" != "$target" ]; then printf '%s\n' "$target" >"$node/brightness" || return 1; fi
+	if [ "$mode" = native ]; then rm -f "$saved"; fi
+}
+
+case "${1-}" in
+	button) button "${2-}"; exit ;;
+	reload|leds|stop) ;;
+	*) exit 2 ;;
+esac
+exec 9>"$state/leds.lock"
+flock -x 9
+if [ "$1" != stop ]; then config_load rg_panel; fi
+scheduled=0
+clock=
+failed=0
+for name in sim voice wifi_mesh net_mode; do
+	mode=native
+	if [ "$1" != stop ]; then config_get mode "$name" mode native; fi
+	if [ "$mode" = schedule ]; then
+		# A clock older than the installed system cannot establish today's window.
+		if [ "$scheduled" = 0 ]; then
+			build=$(date -r /rom/etc/openwrt_release +%s 2>/dev/null) || build=
+			if [ -n "$build" ] && [ "$(date +%s)" -ge "$build" ]; then clock=$(hhmm "$(date +%H:%M)"); fi
+		fi
+		scheduled=1
+	fi
+	lamp "$name" "$mode" || failed=1
+done
+if [ "$1" != leds ]; then sync_cron "$scheduled" || failed=1; fi
+exit "$failed"

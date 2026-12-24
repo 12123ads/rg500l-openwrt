@@ -1,4 +1,4 @@
-"""Build and verify signed AB256 releases. Serial 8/9 use directories and serial 10+ produce OTA files."""
+"""Build and independently verify signed AB256 v2 releases."""
 import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -17,10 +17,8 @@ import tempfile
 import zlib
 
 from kernel.mtk import require
-from . import WORK, abbackup, abhealth, abupdate, dual, fullimage, identity, mtdpolicy, root, ubi, upgrade
-from .full import install
+from . import WORK, abbackup, abmedia, fullimage, identity, mtdpolicy, root, ubi, upgrade
 
-FORMAT = "rg500l-ab256-release-v1"
 FORMAT_V2 = "rg500l-ab256-release-v2"
 OTA_SERIAL = 10
 OTA_LIMIT = 704 << 20
@@ -37,7 +35,7 @@ OTA_NAMES = {
 MODEL = b"cellular\ngeneric\n8\n"
 ORDER = ("mcf1", "mcf2", "md1img", "md1dsp", "spmfw", "pi_img", "dpm", "medmcu",
          "sspm", "mcupm", "lk", "tee", "boot", "rootfs_sig", "rootfs", "loader_ext")
-SYSTEM = dict(zip(("rootfs", "rootfs_sig", "boot"), abupdate.NAMES, strict=True))
+SYSTEM = dict(zip(("rootfs", "rootfs_sig", "boot"), abmedia.NAMES, strict=True))
 LIMIT = 16384
 
 
@@ -56,6 +54,7 @@ def slot_pairs():
 
 
 def pins_from_backup(path):
+    mtdpolicy.check_factory()
     abbackup.verify_backup(path)
     raw = upgrade.read(path / "SHA256SUMS", 2048)
     require(fullimage.sha(raw) == abbackup._MANIFEST, "changed backup manifest")
@@ -71,7 +70,7 @@ def sizes(a, b):
 
 
 def marker(serial, batch, slot):
-    require(type(serial) is int and 8 <= serial <= 2147483647 and slot in ("a", "b")
+    require(type(serial) is int and OTA_SERIAL <= serial <= 2147483647 and slot in ("a", "b")
             and isinstance(batch, str) and re.fullmatch("[0-9a-f]{32}", batch),
             "invalid release identity")
     return f"{serial}\n{batch}\n{slot}\n".encode("ascii")
@@ -90,9 +89,7 @@ def _payload_region(name):
 
 
 def _payload_rows(serial, files):
-    if serial < OTA_SERIAL:
-        require(not files, "additional payloads require a v2 release")
-        return None
+    require(serial >= OTA_SERIAL, "v2 release required")
     if not files:
         return {}
     pairs = slot_pairs()
@@ -113,7 +110,7 @@ def regions(slot, pins, bundle=None, extra=None):
     actual = {}
     if bundle is not None:
         require(bundle.slot == slot and len(bundle.signature) == 3680, "wrong slot or signature length")
-        actual = {v["name"]: v for v in json.loads(bundle.manifest())["images"]}
+        actual = {v["name"]: v for v in bundle.images()}
     rows = []
     for name, pair in slot_pairs().items():
         n = pair[slot == "b"]
@@ -128,7 +125,7 @@ def regions(slot, pins, bundle=None, extra=None):
         kind = "system"
         if not system:
             require(re.fullmatch("[0-9a-f]{64}", item["sha256"]), "invalid baseline digest")
-            kind = "pinned" if extra is None else "clone"
+            kind = "clone"
             if extra is not None and name in extra:
                 item.update(extra[name])
                 kind = "payload"
@@ -152,7 +149,7 @@ def header(pins):
 
 @dataclass(frozen=True)
 class Candidate:
-    bundle: abupdate.Bundle
+    bundle: abmedia.Bundle
     kernel: str
     preinit: str
     volume: bytes
@@ -179,8 +176,7 @@ def vendor_metadata(raw):
 
 def record(serial, batch, candidates, pins, payloads=None, *, vendor_info=None):
     marker(serial, batch, "a")
-    require((serial >= OTA_SERIAL) == (vendor_info is not None), "vendor_info required only for v2")
-    vendor = vendor_metadata(vendor_info) if vendor_info is not None else None
+    vendor = vendor_metadata(vendor_info)
     return _record(serial, batch, candidates, pins, _payload_rows(serial, payloads or {}), vendor)
 
 
@@ -194,11 +190,10 @@ def _record(serial, batch, candidates, pins, extra, vendor):
     require(len(a.volume) == len(b.volume) and a.volume != b.volume and
             all(x != y for x, y in zip(a.bundle.parts(), b.bundle.parts(), strict=True)),
             "slot-specific release required")
-    data = dict(format=FORMAT if serial < OTA_SERIAL else FORMAT_V2,
+    data = dict(format=FORMAT_V2,
                 board=upgrade.BOARD, target=upgrade.TARGET,
                 layout=mtdpolicy.AB256_SHA256, serial=serial, batch=batch, slots=slots)
-    if vendor is not None:
-        data["vendor_info"] = vendor
+    data["vendor_info"] = vendor
     raw = (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     require(len(raw) <= LIMIT, "manifest overflow")
     return raw
@@ -240,20 +235,18 @@ def _metadata(raw, signature, public, pin):
     data = json.loads(raw.decode("ascii"), object_pairs_hook=_unique)
     require(type(data) is dict, "bad release manifest")
     marker(data.get("serial"), data.get("batch"), "a")
-    v2 = data["serial"] >= OTA_SERIAL
     fields = {"format", "board", "target", "layout", "serial", "batch", "slots"}
-    if v2:
-        fields.add("vendor_info")
-        vendor = data.get("vendor_info")
-        require(type(vendor) is dict and vendor.keys() == {"ENDC", "length", "sha256"}
-                and type(vendor["length"]) is int and 0 < vendor["length"] <= VENDOR_LIMIT
-                and type(vendor["ENDC"]) is str and re.fullmatch(ENDC, vendor["ENDC"])
-                and type(vendor["sha256"]) is str and re.fullmatch("[0-9a-f]{64}", vendor["sha256"]),
-                "bad signed vendor_info")
+    fields.add("vendor_info")
+    vendor = data.get("vendor_info")
+    require(type(vendor) is dict and vendor.keys() == {"ENDC", "length", "sha256"}
+            and type(vendor["length"]) is int and 0 < vendor["length"] <= VENDOR_LIMIT
+            and type(vendor["ENDC"]) is str and re.fullmatch(ENDC, vendor["ENDC"])
+            and type(vendor["sha256"]) is str and re.fullmatch("[0-9a-f]{64}", vendor["sha256"]),
+            "bad signed vendor_info")
     require(data.keys() == fields and data["board"] == upgrade.BOARD and data["target"] == upgrade.TARGET
             and data["layout"] == mtdpolicy.AB256_SHA256 and type(data["slots"]) is dict
             and data["slots"].keys() == {"a", "b"}, "wrong board, layout or release fields")
-    require(data["format"] == (FORMAT_V2 if v2 else FORMAT), "wrong release format")
+    require(data["format"] == FORMAT_V2, "wrong release format")
     require(raw == (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"),
             "noncanonical release manifest")
     pairs = slot_pairs()
@@ -283,10 +276,10 @@ def _metadata(raw, signature, public, pin):
             if base in SYSTEM:
                 require(row["kind"] == "system" and row["name"] == SYSTEM[base] and
                         (base != "rootfs_sig" or row["length"] == 3680), "bad system row")
-            elif v2 and row["kind"] == "payload":
+            elif row["kind"] == "payload":
                 require(_payload_region(row["name"]) == base, "payload mapped to wrong partition")
             else:
-                require(row["kind"] == ("clone" if v2 else "pinned") and row["name"] == base
+                require(row["kind"] == "clone" and row["name"] == base
                         and row["length"] == size, "bad whole-partition source")
     a, b = data["slots"]["a"], data["slots"]["b"]
     require(a["root_sha256"] != b["root_sha256"], "slot-specific logical roots required")
@@ -300,8 +293,6 @@ def _metadata(raw, signature, public, pin):
 
 
 def _extra(data):
-    if data["format"] == FORMAT:
-        return None
     return {base: {k: r[k] for k in ("name", "length", "sha256")}
             for base, r in zip(ORDER, data["slots"]["a"]["regions"], strict=True)
             if r["kind"] == "payload"}
@@ -318,10 +309,9 @@ def _files(data):
 
 def _tree_names(directory, data):
     names = ["a", "b", "manifest.json", "manifest.sig"]
-    if data["format"] == FORMAT_V2:
-        names.append("vendor_info")
+    names.append("vendor_info")
     for slot in "ab":
-        _members(directory / slot, abupdate.NAMES)
+        _members(directory / slot, abmedia.NAMES)
     extra = [r["name"] for r in data["slots"]["a"]["regions"] if r["kind"] == "payload"]
     if extra:
         names.append("payload")
@@ -335,10 +325,8 @@ def _read_metadata(directory, public, pin):
     sig = _read(directory / "manifest.sig", 256)
     data = _metadata(raw, sig, public, pin)
     _tree_names(directory, data)
-    vendor = None
-    if data["format"] == FORMAT_V2:
-        vendor = _read(directory / "vendor_info", VENDOR_LIMIT)
-        require(vendor_metadata(vendor) == data["vendor_info"], "changed vendor_info")
+    vendor = _read(directory / "vendor_info", VENDOR_LIMIT)
+    require(vendor_metadata(vendor) == data["vendor_info"], "changed vendor_info")
     return raw, sig, data, vendor
 
 
@@ -406,9 +394,9 @@ def _release_tree(source, public, pin):
         vendor = upgrade.read_member(stream, "vendor_info", VENDOR_LIMIT)
         require(vendor_metadata(vendor) == data["vendor_info"], "changed OTA vendor_info")
         tree = Path(name).resolve()
-        install.put(tree / "vendor_info", vendor, 0o600)
-        install.put(tree / "manifest.json", raw, 0o600)
-        install.put(tree / "manifest.sig", sig, 0o600)
+        upgrade.put(tree / "vendor_info", vendor, 0o600)
+        upgrade.put(tree / "manifest.json", raw, 0o600)
+        upgrade.put(tree / "manifest.sig", sig, 0o600)
         for relative, row in _files(data):
             length = row["length"]
             require(stream.read(512) == upgrade.header(relative, length, row["capacity"]),
@@ -443,8 +431,8 @@ def _authenticate_tree(directory, meta):
     _tree_names(directory, data)
     require(raw == _read(directory / "manifest.json", LIMIT) and
             sig == _read(directory / "manifest.sig", 256) and
-            (vendor is None or vendor == _read(directory / "vendor_info", VENDOR_LIMIT)), "changed release")
-    return raw, data, [abupdate.Bundle(slot, *pieces[slot]) for slot in "ab"]
+            vendor == _read(directory / "vendor_info", VENDOR_LIMIT), "changed release")
+    return raw, data, [abmedia.Bundle(slot, *pieces[slot]) for slot in "ab"]
 
 
 def authenticate(directory, public, pin):
@@ -512,7 +500,7 @@ def _check_contents(raw, data, bundles, public, pins, inspect):
     return data, pair
 
 
-def _deliver(stage, destination, pin, bootstrap=None):
+def _deliver(stage, destination, pin):
     receipt = destination.with_name(destination.name + ".pin")
     with ExitStack() as undo:
         fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -522,11 +510,6 @@ def _deliver(stage, destination, pin, bootstrap=None):
             stream.flush()
             os.fsync(stream.fileno())
         require(not os.path.lexists(destination), "release destination changed")
-        if bootstrap:
-            source, output = bootstrap
-            require(not os.path.lexists(output), "bootstrap output exists")
-            source.rename(output)
-            undo.callback(output.rename, source)
         if stage.is_dir():
             stage.rename(destination)
         else:
@@ -550,16 +533,15 @@ def publish(directory, public, secret, serial, batch, candidates, pins, payloads
         for item in candidates:
             sub = stage / item.bundle.slot
             sub.mkdir(mode=0o700)
-            for dest, blob in zip(abupdate.NAMES, item.bundle.parts(), strict=True):
-                install.put(sub / dest, blob, 0o600)
-        if vendor_info is not None:
-            install.put(stage / "vendor_info", vendor_info, 0o600)
+            for dest, blob in zip(abmedia.NAMES, item.bundle.parts(), strict=True):
+                upgrade.put(sub / dest, blob, 0o600)
+        upgrade.put(stage / "vendor_info", vendor_info, 0o600)
         if files:
             (stage / "payload").mkdir(mode=0o700)
             for filename, blob in files.items():
-                install.put(stage / "payload" / filename, blob, 0o600)
-        install.put(stage / "manifest.json", raw, 0o600)
-        install.put(stage / "manifest.sig", sig, 0o600)
+                upgrade.put(stage / "payload" / filename, blob, 0o600)
+        upgrade.put(stage / "manifest.json", raw, 0o600)
+        upgrade.put(stage / "manifest.sig", sig, 0o600)
         pin = fullimage.sha(raw)
         _deliver(stage, directory, pin)
     return pin
@@ -587,9 +569,7 @@ def _clone_pins(baseline, public, serial, previous):
         require(data["serial"] < serial, "clone source must be an earlier release")
         pins = {}
         for base, row in zip(ORDER, data["slots"]["a"]["regions"], strict=True):
-            if row["kind"] in ("clone", "pinned"):
-                if row["kind"] == "pinned":
-                    require(row["sha256"] == baseline[base], "foreign legacy clone source")
+            if row["kind"] == "clone":
                 pins[base] = row["sha256"]
         erased = b"\xff" * 65536
         for relative, row in _files(data):
@@ -613,43 +593,11 @@ def _check_mapping(data, bundles, pins):
     return extra
 
 
-def verify_archived(directory, public, pin, backup):
-    """Verify a historical v1 artifact and return its signed metadata for a read-only audit."""
-    from . import abbuild, native
-    from .full import inputs
-    _profile()
-    meta = _read_metadata(directory, public, pin)
-    require(meta[2]["format"] == FORMAT, "expected an archived v1 release")
-    _, data, bundles = _authenticate_tree(directory, meta)
-    pins = pins_from_backup(backup)
-    _check_mapping(data, bundles, pins)
-    abbuild.cross_check(directory, public, pin, pins, data)
-    # The signed boot, kernel, root certificates and UBI were checked by the
-    # device verifier. Check the identity inside each signed root against the
-    # independent key and marker, without substituting today's service scripts.
-    key = upgrade.read(public, 4096)
-    accounts = []
-    for bundle in bundles:
-        expected = {
-            "etc/rg500l/model": (MODEL, 0o600),
-            "etc/rg500l/release": (marker(data["serial"], data["batch"], bundle.slot), 0o444),
-            "etc/rg500l/maintenance.pub": (key, 0o444),
-        }
-        with upgrade.memory(ubi.payload(ubi.root_volume(bundle.media))) as fd:
-            index = inputs._entries(fd, (*expected, "etc/shadow"))
-            for name, (value, mode) in expected.items():
-                inputs._file(index, name)
-                require(index[name][0] == stat.filemode(stat.S_IFREG | mode) and
-                        inputs._read(fd, name, len(value)) == value, "wrong archived identity: " + name)
-            accounts.append(native.release_shadow(fd, index))
-    require(accounts[0] == accounts[1], "different archived factory accounts")
-    return data
-
-
 def verify(directory, public, pin, backup, *, previous=None):
     _profile()
     with _release_tree(directory, public, pin) as (tree, meta):
         raw, data, bundles = _authenticate_tree(tree, meta)
+        require(data["format"] == FORMAT_V2, "expected a v2 release")
         baseline = pins_from_backup(backup)
         pins = _clone_pins(baseline, public, data["serial"], previous)
         extra = _check_mapping(data, bundles, pins)
@@ -691,21 +639,20 @@ def _vendor_input(backup, source):
         raw = upgrade.read(Path(path).absolute(), VENDOR_LIMIT)
         require(fullimage.sha(raw) == pin, "wrong independent vendor_info pin")
     else:
-        from kernel import trial
-        from .full import inputs
         volume = ubi.root_volume(upgrade.read(backup / "mtd42", ubi.ROOT_LIMIT))
-        require(fullimage.sha(volume) == trial.B_VOLUME, "foreign AB256 vendor_info root")
+        require(fullimage.sha(volume) == fullimage.B_VOLUME, "foreign AB256 vendor_info root")
         with upgrade.memory(ubi.payload(volume)) as fd:
             name = "etc/vendor_info"
-            inputs._file(inputs._entries(fd, (name,)), name, maximum=VENDOR_LIMIT)
-            raw = inputs._read(fd, name, VENDOR_LIMIT)
+            root.regular_file(root.entries(fd, (name,)), name, maximum=VENDOR_LIMIT)
+            raw = root.read_file(fd, name, VENDOR_LIMIT)
     vendor_metadata(raw)
     return raw
 
 
-def build(package, accepted, backup, public, secret, directory, serial=8, *, payloads=(), previous=None,
+def build(backup, public, secret, directory, serial, *, payloads=(), previous=None,
           vendor_info=None):
     _profile()
+    require(serial >= OTA_SERIAL, "only v2 OTA releases are built")
     batch = secrets.token_hex(16)
     marker(serial, batch, "a")
     release_password()
@@ -715,41 +662,26 @@ def build(package, accepted, backup, public, secret, directory, serial=8, *, pay
     require(secret != public and secret.parent != directory, "unsafe key path")
     _read(secret, 4096)
     upgrade.check_signature(b"AB256\n", upgrade.sign(b"AB256\n", secret), public)
-    refs = abhealth.references(package, accepted, backup)
-    require(refs[1:] == (abupdate.A_VOLUME, abhealth.KERNEL), "wrong approved baseline")
     baseline = pins_from_backup(backup)
     pins = _clone_pins(baseline, public, serial, previous)
     files = _read_payloads(serial, payloads)
-    require(serial >= OTA_SERIAL or vendor_info is None, "vendor_info requires a v2 release")
-    vendor = _vendor_input(backup, vendor_info) if serial >= OTA_SERIAL else None
-    old, squash, _ = dual.components(package)
-    from . import abbuild, native
-    shadow = native.candidate_shadow(squash)
+    vendor = _vendor_input(backup, vendor_info)
+    from . import abbuild
     with tempfile.TemporaryDirectory(dir=parent) as name:
         tmp = Path(name)
-        pair = abbuild.assemble(tmp, old, squash, public, serial, batch, shadow, baseline, refs, backup)
+        pair = abbuild.assemble(tmp, public, serial, batch, baseline, backup)
         stage = tmp / "release"
         pin = publish(stage, public, secret, serial, batch, pair, pins, files, vendor_info=vendor)
-        if serial >= OTA_SERIAL:
-            archive = tmp / "release.ota"
-            pack(stage, public, pin, archive)
-            stage = archive
-        del files
-        release = verify(stage, public, pin, backup, previous=previous)
-        bootstrap = parent / "bootstrap"
-        if serial == 8:
-            require(not os.path.lexists(bootstrap), "bootstrap output exists")
-            abbuild.bootstrap(tmp, old, pair, refs, public, secret, pin, pins, backup, batch)
-            from . import abseed
-            abseed.verify_bootstrap(tmp, release, public, pin, backup, refs)
-        _deliver(stage, directory, pin, (tmp / "bootstrap", bootstrap) if serial == 8 else None)
+        archive = tmp / "release.ota"
+        pack(stage, public, pin, archive)
+        verify(archive, public, pin, backup, previous=previous)
+        _deliver(archive, directory, pin)
     return pin
 
 
 def materialize(release, slot, seed, output):
     """Use only a preverified pair and a non-recursive local cache."""
     from . import abmedia
-    from .full import inputs
     data, pair = release
     require(slot in ("a", "b") and len(pair) == 2, "unknown release target")
     candidate = pair[slot == "b"]
@@ -764,10 +696,10 @@ def materialize(release, slot, seed, output):
             "configuration volume not initialized")
     msg = (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     with upgrade.memory(ubi.payload(candidate.volume)) as fd:
-        key = inputs._read(fd, "etc/rg500l/maintenance.pub", 4096)
+        key = root.read_file(fd, "etc/rg500l/maintenance.pub", 4096)
     with tempfile.TemporaryDirectory(dir=seed.parent) as name:
         pub = Path(name) / "key"
-        install.put(pub, key, 0o600)
+        upgrade.put(pub, key, 0o600)
         raw, _, contents = authenticate(cache, pub, fullimage.sha(msg))
         require(raw == msg and all(c.bundle == b for c, b in zip(pair, contents, strict=True)),
                 "wrong repair cache")
@@ -779,10 +711,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     create = sub.add_parser("build", allow_abbrev=False)
-    for key in ("package", "accepted", "backup", "public", "secret"):
+    for key in ("backup", "public", "secret"):
         create.add_argument(key, type=Path)
-    create.add_argument("output", type=Path, help="serial 8/9 release directory or serial 10+ OTA file")
-    create.add_argument("--serial", type=int, default=8)
+    create.add_argument("output", type=Path, help="new v2 OTA file")
+    create.add_argument("--serial", type=int, required=True)
     create.add_argument("--vendor-info", nargs=2, metavar=("FILE", "SHA256"),
                         help="v2 vendor_info and independent file digest (defaults to the authenticated same-unit root)")
     create.add_argument("--payload", action="append", nargs=2, metavar=("FILE", "SHA256"), default=[],
@@ -796,15 +728,14 @@ def main():
     check.add_argument("directory", type=Path, metavar="RELEASE", help="signed directory or v2 OTA file")
     check.add_argument("public", type=Path)
     check.add_argument("pin")
-    check.add_argument("--archived", action="store_true",
-                       help="verify a historical v1 artifact against its signature, both inner images and same-unit capture")
+    check.add_argument("--backup", type=Path, required=True)
     for command in (create, check):
         command.add_argument("--clone-from", nargs=2, metavar=("RELEASE", "MANIFEST_SHA256"),
                              help="previously installed signed source for clone pins (defaults to the same-unit capture)")
     args = parser.parse_args()
     try:
         if args.command == "build":
-            pin = build(args.package.absolute(), args.accepted.absolute(), args.backup.absolute(),
+            pin = build(args.backup.absolute(),
                         args.public.absolute(), args.secret.absolute(), args.output.absolute(), args.serial,
                         payloads=args.payload, previous=args.clone_from, vendor_info=args.vendor_info)
             print("RELEASE_PIN=" + pin)
@@ -813,16 +744,9 @@ def main():
                                         args.output.absolute()))
         else:
             require(re.fullmatch("[0-9a-f]{64}", args.pin), "bad independent pin")
-            require(os.environ.get("RG_AB_BACKUP"), "RG_AB_BACKUP required")
-            release_args = (args.directory.absolute(), args.public.absolute(), args.pin,
-                            Path(os.environ["RG_AB_BACKUP"]).absolute())
-            if args.archived:
-                require(args.clone_from is None, "archived v1 has fixed same-unit pins")
-                data = verify_archived(*release_args)
-                print("PASS archived AB256 v1", data["serial"], data["batch"], args.pin)
-            else:
-                data, _ = verify(*release_args, previous=args.clone_from)
-                print("PASS AB256 release", data["serial"], data["batch"], args.pin)
+            data, _ = verify(args.directory.absolute(), args.public.absolute(), args.pin,
+                             args.backup.absolute(), previous=args.clone_from)
+            print("PASS AB256 release", data["serial"], data["batch"], args.pin)
     except (OSError, ValueError, subprocess.SubprocessError) as err:
         raise SystemExit(f"STOP: {err}") from None
 

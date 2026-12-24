@@ -27,17 +27,6 @@ static void fsm_finish_command(struct ccci_fsm_ctl *ctl,
 static void fsm_finish_event(struct ccci_fsm_ctl *ctl,
 	struct ccci_fsm_event *event);
 
-#if defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-extern void scp_A_register_notify(struct notifier_block *nb);
-
-static int medsync_event( struct notifier_block *this,
-	unsigned long event, void *ptr);
-
-static struct notifier_block apsync_notifier = {
-	.notifier_call = medsync_event,
-};
-#endif
-
 static int needforcestop;
 static bool sForceWakeup;
 
@@ -503,20 +492,6 @@ static void fsm_routine_wdt(struct ccci_fsm_ctl *ctl,
 	fsm_finish_command(ctl, cmd, 1);
 }
 
-static void fsm_routine_med_exception(struct ccci_fsm_ctl *ctl,
-	struct ccci_fsm_command *cmd)
-{
-	CCCI_NORMAL_LOG(ctl->md_id, FSM,
-		"modem reset after MED exception and enter while 1\n");
-
-	fsm_monitor_send_message(ctl->md_id,
-		CCCI_MD_MSG_RESET_REQUEST, 0);
-	fsm_monitor_send_message(GET_OTHER_MD_ID(ctl->md_id),
-			CCCI_MD_MSG_RESET_REQUEST, 0);
-
-	fsm_finish_command(ctl, cmd, 1);
-}
-
 static int fsm_main_thread(void *data)
 {
 	struct ccci_fsm_ctl *ctl = (struct ccci_fsm_ctl *)data;
@@ -556,9 +531,6 @@ static int fsm_main_thread(void *data)
 		case CCCI_COMMAND_MD_HANG:
 			fsm_routine_exception(ctl, cmd,
 				EXCEPTION_MD_NO_RESPONSE);
-			break;
-		case CCCI_COMMAND_MED_EE:
-			fsm_routine_med_exception(ctl, cmd);
 			break;
 		default:
 			fsm_finish_command(ctl, cmd, -1);
@@ -764,12 +736,6 @@ int ccci_fsm_init(int md_id)
 
 	ccci_fsm_entries[md_id] = ctl;
 
-	// register MED notify for MDE exception
-	CCCI_NORMAL_LOG(-1, FSM, "ccci_fsm: reg scp_A_register_notify\n");
-#if defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-	scp_A_register_notify(&apsync_notifier);
-#endif
-
 	return 0;
 }
 
@@ -887,24 +853,3 @@ unsigned long ccci_get_md_boot_count(int md_id)
 	else
 		return 0;
 }
-
-#if defined(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT)
-static int medsync_event( struct notifier_block *this,
-	unsigned long event, void *ptr)
-{
-	// TODO: review hardcode for MD_SYS1
-	struct ccci_fsm_ctl *ctl = fsm_get_entity_by_md_id(MD_SYS1);
-
-	if (!ctl)
-		return -CCCI_ERR_INVALID_PARAM;
-
-	switch (event) {
-		case SCP_EVENT_STOP_BY_WDT/*to-do, change to id of med exception*/:
-			CCCI_HISTORY_TAG_LOG(-1, FSM, "med exception notified\n");
-			CCCI_NORMAL_LOG(-1, FSM, "med exception notified\n");
-			fsm_append_command(ctl, CCCI_COMMAND_MED_EE, 0);
-			break;
-	}
-	return NOTIFY_DONE;
-}
-#endif

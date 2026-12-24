@@ -1,0 +1,8 @@
+/etc/rg500l/macs
+/etc/config/rg_ports
+/etc/config/rg_panel
+/etc/rg500l/sms-archive.json
+/etc/rg500l/cell-schedule.json
+/etc/rgquota
+/etc/rgstats
+/etc/odhcpd-piodir

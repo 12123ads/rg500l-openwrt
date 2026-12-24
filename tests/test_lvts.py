@@ -157,7 +157,7 @@ class V5Measurement(unittest.TestCase):
 #include "soc.h"
 static uint32_t ram[2][1024];
 static void *banks[] = {ram[0], ram[1]};
-static unsigned writes, commands, wrong_id;
+static unsigned writes, commands, wrong_id, bad_gate, gated_off[3], tc_writes[3];
 static void store(unsigned val, void *addr)
 {
     unsigned index, off;
@@ -170,6 +170,9 @@ static void store(unsigned val, void *addr)
         off%=256;
     }
     assert(index<3 && !(off%4));
+    tc_writes[index]++;
+    if (off==0xe4 && val==0) gated_off[index]++;
+    if (off==0xe4 && val==1 && bad_gate==index+1) val=2;
     assert(off==0 || off==4 || off==8 || off==0x38 || off==0x40 ||
            off==0x48 || off==0x50 || (off>=0x54 && off<=0x60) || off==0xe4);
     if (off==0x50) {
@@ -187,16 +190,19 @@ static void store(unsigned val, void *addr)
 static void init(void)
 {
     memset(ram,0,sizeof(ram));
-    commands=writes=wrong_id=0;
+    memset(gated_off,0,sizeof(gated_off));
+    memset(tc_writes,0,sizeof(tc_writes));
+    commands=writes=wrong_id=bad_gate=0;
     for(unsigned i=0;i<3;i++) readl(rg_tc(banks,i)+0x40)=0x03020100;
 }
 int main(void)
 {
     struct rg_lvts_cal cal={.golden=50};
     struct rg_lvts combined={0}, sample={0};
-    unsigned claimed=0,seen=0;
+    struct rg_tc_owned owned={0};
+    unsigned seen=0;
     init();
-    assert(rg_tc_start(banks,&cal,&claimed)==-EINVAL && !writes);
+    assert(rg_tc_start(banks,&cal,&owned)==-EINVAL && !writes);
     for (unsigned i=0;i<11;i++) cal.r[i]=35200+i;
     for(unsigned i=0;i<11;i++) {
         sample.edata[i]=cal.r[i];
@@ -217,13 +223,25 @@ int main(void)
         for (unsigned j=0;j<ARRAY_SIZE(offsets);j++) {
             init();
             readl(rg_tc(banks,tc)+offsets[j])=0x10000;
-            assert(rg_tc_start(banks,&cal,&claimed)==-EBUSY && !writes && !claimed);
+            assert(rg_tc_start(banks,&cal,&owned)==-EBUSY && !writes && !owned.clocked);
         }
         init();
         wrong_id=tc+1;
-        assert(rg_tc_start(banks,&cal,&claimed)==-ENODEV && claimed==tc+1);
-        assert(!rg_tc_stop(banks,claimed));
-        claimed=0;
+        assert(rg_tc_start(banks,&cal,&owned)==-ENODEV && owned.started==tc+1);
+        assert(!rg_tc_stop(banks,&owned));
+        owned=(struct rg_tc_owned){0};
+
+        init();
+        bad_gate=tc+1;
+        assert(rg_tc_start(banks,&cal,&owned)==-EIO);
+        assert(owned.clocked==tc+1 && owned.started==tc);
+        assert(!rg_tc_stop(banks,&owned));
+        assert(tc_writes[tc]==2 && !readl(rg_tc(banks,tc)+0xe4));
+        for (unsigned i=0;i<3;i++) {
+            assert(gated_off[i]==(i<=tc));
+            if (i>tc) assert(!tc_writes[i]);
+        }
+        owned=(struct rg_tc_owned){0};
     }
     init();
     void *previous = rg_tc(banks,0);
@@ -232,10 +250,12 @@ int main(void)
     readl(previous+0x4c)=0x81;
     readl(previous+0x50)=0xc103ffff;
     readl(previous+0x90)=0x13f40;
-    assert(rg_tc_start(banks,&cal,&claimed)==-ETIMEDOUT && !claimed && !commands);
-    assert(!readl(previous+0xe4));
+    assert(rg_tc_start(banks,&cal,&owned)==-ETIMEDOUT && owned.clocked==1 && !owned.started);
+    assert(!rg_tc_stop(banks,&owned) && !commands);
+    assert(!readl(previous+0xe4) && tc_writes[0]==2 && !tc_writes[1] && !tc_writes[2]);
     init();
-    assert(!rg_tc_start(banks,&cal,&claimed) && claimed==3 && commands==36);
+    owned=(struct rg_tc_owned){0};
+    assert(!rg_tc_start(banks,&cal,&owned) && owned.started==3 && commands==36);
     for(unsigned i=0;i<3;i++) {
         void *b=rg_tc(banks,i);
         assert(readl(b)==(i==2 ? 0x207 : 0x20f));
@@ -243,7 +263,7 @@ int main(void)
         for (unsigned j=0;j<4;j++)
             assert(readl(b+0x54+j*4)==(i==2 && j==3 ? 0 : cal.r[4*i+j]));
     }
-    assert(!rg_tc_stop(banks,claimed) && commands==39);
+    assert(!rg_tc_stop(banks,&owned) && commands==39);
     for (unsigned i=0;i<3;i++) assert(!rg_tc_idle(rg_tc(banks,i),i));
 }
 """)

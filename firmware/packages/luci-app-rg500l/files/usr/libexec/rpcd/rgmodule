@@ -1,0 +1,70 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+
+const dir = '/tmp/rg500l/';
+const cli = 'timeout -s KILL 4 chroot /modemroot /usr/bin/mipc_wan_cli ';
+const methods = { info:{}, imei:{} };
+
+function answer(kind) {
+	const args = { model:"--at_cmd 'AT+CGMM'", revision:"--at_cmd 'AT+CGMR'", imei:'--get_imei' };
+	const pipe = fs.popen(cli + args[kind] + ' 2>/dev/null', 'r');
+	if (!pipe) return null;
+	const raw = pipe.read(4097), rc = pipe.close();
+	if (rc !== 0 || !raw || length(raw) > 4096) return null;
+	const lines = filter(map(split(raw, '\n'), s => trim(s)), s => length(s));
+	if (kind == 'imei')
+		return length(lines) == 1 && match(lines[0], /^[0-9]{15}$/) ? lines[0] : null;
+	if (length(lines) != 3 || lines[0] != 'AT response:' || lines[2] != 'OK') return null;
+	let value = lines[1];
+	if (kind == 'revision') {
+		if (index(value, '+CGMR:') !== 0) return null;
+		value = trim(substr(value, 6));
+	}
+	return match(value, /^[ -~]{1,160}$/) ? value : null;
+}
+
+function cached_info() {
+	const raw = fs.readfile(dir + 'module-info.json');
+	if (!raw || length(raw) > 1024) return null;
+	try {
+		let v = json(raw);
+		if (type(v) == 'object' && type(v.model) == 'string' && type(v.revision) == 'string' &&
+		    match(v.model, /^[ -~]{1,160}$/) && match(v.revision, /^[ -~]{1,160}$/)) return v;
+	} catch {}
+	return null;
+}
+
+function read_module(method) {
+	let cached = method == 'info' ? cached_info() : null;
+	if (cached) return { ok:true, model:cached.model, revision:cached.revision };
+	if (trim(fs.readfile(dir + 'modem') ?? '') != 'ready') return { ok:false, error:'unavailable' };
+	const lock = fs.open(dir + 'at.lock', 'a', 0600);
+	if (!lock || !lock.lock('xn')) return { ok:false, error:'busy' };
+	let result;
+	if (method == 'imei') {
+		const imei = answer('imei');
+		result = imei ? { ok:true, imei } : { ok:false, error:'not_reported' };
+	} else {
+		cached = cached_info();
+		const model = cached?.model ?? answer('model'), revision = cached?.revision ?? answer('revision');
+		if (!cached && model && revision) {
+			const raw = sprintf('%J\n', { model, revision });
+			const file = fs.open(dir + 'module-info.new', 'w', 0600);
+			if (file) {
+				const count = file.write(raw), closed = file.close();
+				if (count == length(raw) && closed === true) {
+					const move = fs.popen('mv -f ' + dir + 'module-info.new ' + dir + 'module-info.json', 'r');
+					if (move) move.close();
+				}
+			}
+		}
+		result = { ok:!!(model || revision), model, revision };
+	}
+	lock.close();
+	return result;
+}
+
+if (ARGV[0] == 'list') print(sprintf('%J\n', methods));
+else if (ARGV[0] == 'call' && exists(methods, ARGV[1])) print(sprintf('%J\n', read_module(ARGV[1])));
+else exit(2);

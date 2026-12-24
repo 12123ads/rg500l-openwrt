@@ -1,0 +1,17 @@
+#!/bin/sh
+# A new cellular /64 can arrive while a client still prefers its old IA_NA.
+# Keep DNS and other DHCPv6 information. Let RA PIOs govern address lifetimes.
+[ "$(uci -q get network.wan.proto)" = rg500l ] || exit 0
+[ "$(uci -q get dhcp.lan.interface)" = lan ] || exit 0
+[ "$(uci -q get dhcp.lan.ra)" = server ] || exit 0
+[ "$(uci -q get dhcp.lan.dhcpv6)" = server ] || exit 0
+[ "$(uci -q get dhcp.lan.ra_slaac)" = 1 ] || exit 0
+[ -z "$(uci -q get dhcp.lan.dhcpv6_na)" ] || exit 0
+case "$(uci -q get dhcp.lan.dhcpv6_pd_preferred)" in ''|0) ;; *) exit 0 ;; esac
+case "$(uci -q get dhcp.lan.ra_flags)" in
+	'managed-config other-config'|'other-config managed-config') ;;
+	*) exit 0 ;;
+esac
+uci set dhcp.lan.dhcpv6_na=0 &&
+	uci del_list dhcp.lan.ra_flags=managed-config &&
+	uci commit dhcp

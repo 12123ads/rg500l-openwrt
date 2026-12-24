@@ -3,7 +3,6 @@
 #include "abtxn.h"
 #include <fcntl.h>
 #include <limits.h>
-#include <mbedtls/sha256.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,21 +33,13 @@ int ab_uuid(const char *s)
 static int valid(const struct ab_txn *t)
 {
     const char *p=t->phase,*q=t->purpose;
-    return t->serial>=8 && t->serial<=INT_MAX && hexstr(t->batch,32) &&
+    return t->serial>=10 && t->serial<=INT_MAX && hexstr(t->batch,32) &&
         ab_uuid(t->boot_id) && hexstr(t->config_sha256,64) &&
         hexstr(t->manifest_sha256,64) && hexstr(t->control,16) &&
         ((t->source=='a' && t->target=='b') || (t->source=='b' && t->target=='a')) &&
-        (!strcmp(p,"prepared") || !strcmp(p,"writing") || !strcmp(p,"pending") ||
-         !strcmp(p,"confirmed") || !strcmp(p,"await-return") || !strcmp(p,"syncing") ||
-         !strcmp(p,"complete") || !strcmp(p,"failed") ||
-         (!strcmp(p,"standby") && t->serial>=10 &&
-          (!strcmp(q,"mirror") || !strcmp(q,"repair")))) &&
-        (!strcmp(q,"upgrade") || !strcmp(q,"mirror") || !strcmp(q,"repair") ||
-         (!strcmp(q,AB_RESIDENT_PURPOSE) && t->serial>=AB_RESIDENT_MIN && t->target=='a' &&
-          !strcmp(p,"pending") && !strcmp(t->control,AB_RESIDENT_TRIAL) &&
-          !strcmp(t->config_sha256,AB_RESET_SHA256)) ||
-         (( !strcmp(q,"bootstrap") || !strcmp(q,"rollback-test")) &&
-          t->serial==8 && t->target=='a'));
+        ((!strcmp(q,"upgrade") && !strcmp(p,"pending")) ||
+         ((!strcmp(q,"mirror") || !strcmp(q,"repair")) &&
+          (!strcmp(p,"standby") || !strcmp(p,"complete"))));
 }
 
 static int encode(const struct ab_txn *t, char *s)
@@ -170,7 +161,7 @@ int ab_factory_slots(const char *control,char active)
  * the source's copy; LK may later select it after either slot has failed. */
 int ab_factory_seed(const struct ab_txn *t)
 {
-    if (!valid(t) || t->serial<10) return 0;
+    if (!valid(t)) return 0;
     const char *src=t->control+8*(t->source=='b');
     const char *dst=t->control+8*(t->target=='b');
     if (!strcmp(t->purpose,"upgrade"))
@@ -181,40 +172,15 @@ int ab_factory_seed(const struct ab_txn *t)
 }
 
 const char *ab_seed_mode(const struct ab_txn *t, const struct ab_release *r, char active,
-                         const char *id, const char *control, int rollback)
+                         const char *id, const char *control)
 {
-    if (r->version==2) {
-        if (!strcmp(t->purpose,AB_RESIDENT_PURPOSE))
-            return valid(t) && ab_txn_matches(t,r) && !rollback && active=='a' &&
-                ab_uuid(id) && strcmp(t->boot_id,id) &&
-                (!strcmp(control,AB_RESIDENT_TRIAL) || !strcmp(control,AB_RESIDENT_LAST))
-                ? "reset" : NULL;
-        if (rollback || active!=t->target || !ab_txn_matches(t,r) ||
-            !ab_factory_seed(t) || !ab_uuid(id) || !strcmp(id,t->boot_id) ||
-            !ab_factory_slots(control,active)) return NULL;
-        if (!strcmp(t->phase,"pending")) {
-            unsigned i=8*(active=='b');
-            if (memcmp(control+i+4,"0000",4) || memcmp(control+8-i+4,"0100",4))
-                return NULL;
-        }
-        return "keep";
+    if (r->version!=2 || active!=t->target || !ab_txn_matches(t,r) ||
+        !ab_factory_seed(t) || !ab_uuid(id) || !strcmp(id,t->boot_id) ||
+        !ab_factory_slots(control,active)) return NULL;
+    if (!strcmp(t->phase,"pending")) {
+        unsigned i=8*(active=='b');
+        if (memcmp(control+i+4,"0000",4) || memcmp(control+8-i+4,"0100",4))
+            return NULL;
     }
-    const char *a="0f0500000e000100", *b="0e0001000f050000";
-    if (!valid(t) || !ab_txn_matches(t,r) || strcmp(t->phase,"pending") ||
-        t->target!=active || !ab_uuid(id) || !strcmp(t->boot_id,id) ||
-        strcmp(t->control,active=='a'?a:b) ||
-        (strcmp(control,t->control) &&
-         strcmp(control,active=='a'?"0f0600000e000100":"0e0001000f060000")) ||
-        rollback!=(!strcmp(t->purpose,"rollback-test")))
-        return NULL;
-    unsigned char hash[32];
-    if (mbedtls_sha256((const unsigned char *)"reset\n",6,hash,0))
-        return NULL;
-    char reset[65];
-    for (int i=0;i<32;i++)
-        snprintf(reset+2*i,3,"%02x",hash[i]);
-    int initial=rollback || !strcmp(t->purpose,"bootstrap");
-    if (initial != !strcmp(reset,t->config_sha256))
-        return NULL;
-    return initial ? "reset" : "keep";
+    return "keep";
 }

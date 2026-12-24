@@ -1,0 +1,190 @@
+--- a/file.c
++++ b/file.c
+@@ -733,100 +733,121 @@
+ 	return filename;
+ }
+ 
+-static void uci_file_commit(struct uci_context *ctx, struct uci_package **package, bool overwrite)
++struct commit_file {
++	FILE *old, *out;
++	char *target, *parent, *tmp, *name, *path;
++	int fd, dirfd;
++	bool created;
++};
++
++/* A waiter can have opened the old inode before the previous writer's
++ * rename. Check the locked fd against the current target before importing
++ * the baseline or consuming a delta. Different aliases share the inode. */
++static void uci_file_commit_locked(struct uci_context *ctx, struct uci_package **package,
++				   bool overwrite, struct commit_file *io)
+ {
+ 	struct uci_package *p = *package;
+-	FILE *f1, *f2 = NULL;
+-	char *volatile name = NULL;
+-	char *volatile path = NULL;
+-	char *filename = NULL;
+-	struct stat statbuf;
+-	volatile bool do_rename = false;
+-	const char *confdir;
+-	int fd, sz;
++	struct stat locked, current;
++	const char *slash;
++	char *tmp;
+ 
+ 	if (!p->path && overwrite)
+ 		p->path = uci_config_path(ctx, p->e.name, p->uses_conf2);
+ 	if (!p->path)
+ 		UCI_THROW(ctx, UCI_ERR_INVAL);
+ 
+-	confdir = p->uses_conf2 ? ctx->conf2dir : ctx->confdir;
+-	sz = snprintf(NULL, 0, "%s/.%s.uci-XXXXXX", confdir, p->e.name);
+-	filename = alloca(sz + 1);
+-	snprintf(filename, sz + 1, "%s/.%s.uci-XXXXXX", confdir, p->e.name);
++	for (;;) {
++		io->old = uci_open_stream(ctx, p->path, NULL, SEEK_SET, true, true);
++		io->target = realpath(p->path, NULL);
++		if (!io->target || fstat(fileno(io->old), &locked) || stat(io->target, &current))
++			UCI_THROW(ctx, UCI_ERR_IO);
++		if (locked.st_dev == current.st_dev && locked.st_ino == current.st_ino)
++			break;
++		uci_close_stream(io->old);
++		io->old = NULL;
++		free(io->target);
++		io->target = NULL;
++	}
+ 
+-	/* open the config file for writing now, so that it is locked */
+-	f1 = uci_open_stream(ctx, p->path, NULL, SEEK_SET, true, true);
+-
+-	/* flush unsaved changes and reload from delta file */
+-	UCI_TRAP_SAVE(ctx, done);
+ 	if (p->has_delta) {
+ 		if (!overwrite) {
+-			name = uci_strdup(ctx, p->e.name);
+-			path = uci_strdup(ctx, p->path);
+-			/* dump our own changes to the delta file */
++			io->name = uci_strdup(ctx, p->e.name);
++			io->path = uci_strdup(ctx, p->path);
+ 			if (!uci_list_empty(&p->delta))
+ 				UCI_INTERNAL(uci_save, ctx, p);
+-
+-			/*
+-			 * other processes might have modified the config
+-			 * as well. dump and reload
+-			 */
+ 			uci_free_package(&p);
+ 			uci_cleanup(ctx);
+-			UCI_INTERNAL(uci_import, ctx, f1, name, &p, true);
+-
+-			p->path = path;
++			UCI_INTERNAL(uci_import, ctx, io->old, io->name, &p, true);
++			p->path = io->path;
++			io->path = NULL;
+ 			p->has_delta = true;
+ 			*package = p;
+-
+-			/* freed together with the uci_package */
+-			path = NULL;
+ 		}
+-
+-		/* flush delta */
+ 		if (!uci_load_delta(ctx, p, true))
+-			goto done;
++			return;
+ 	}
+ 
+-	fd = mkstemp(filename);
+-	if (fd == -1)
++	slash = strrchr(io->target, '/');
++	io->parent = strndup(io->target, slash == io->target ? 1 : (size_t)(slash - io->target));
++	if (!io->parent || asprintf(&tmp, "%s/.%s.uci-XXXXXX", io->parent, p->e.name) < 0)
++		UCI_THROW(ctx, UCI_ERR_MEM);
++	io->tmp = tmp;
++	io->dirfd = open(io->parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++	if (io->dirfd < 0)
+ 		UCI_THROW(ctx, UCI_ERR_IO);
+-
+-	if ((flock(fd, LOCK_EX) < 0) && (errno != ENOSYS))
++	io->fd = mkstemp(io->tmp);
++	if (io->fd < 0)
+ 		UCI_THROW(ctx, UCI_ERR_IO);
+-
+-	if (lseek(fd, 0, SEEK_SET) < 0)
++	io->created = true;
++	if (flock(io->fd, LOCK_EX) && errno != ENOSYS)
+ 		UCI_THROW(ctx, UCI_ERR_IO);
+-
+-	f2 = fdopen(fd, "w+");
+-	if (!f2)
++	if (fchmod(io->fd, locked.st_mode & 07777))
+ 		UCI_THROW(ctx, UCI_ERR_IO);
++	io->out = fdopen(io->fd, "w");
++	if (!io->out)
++		UCI_THROW(ctx, UCI_ERR_IO);
++	io->fd = -1;
++	UCI_INTERNAL(uci_export, ctx, io->out, p, false);
++	if (ferror(io->out) || fflush(io->out) || fsync(fileno(io->out)))
++		UCI_THROW(ctx, UCI_ERR_IO);
++	if (rename(io->tmp, io->target))
++		UCI_THROW(ctx, UCI_ERR_IO);
++	io->created = false;
++	if (fsync(io->dirfd))
++		UCI_THROW(ctx, UCI_ERR_IO);
++}
+ 
+-	uci_export(ctx, f2, p, false);
+-
+-	fflush(f2);
+-	fsync(fileno(f2));
+-	uci_close_stream(f2);
+-
+-	do_rename = true;
+-
++static int uci_try_file_commit(struct uci_context *ctx, struct uci_package **p,
++			       bool overwrite, struct commit_file *io)
++{
++	UCI_TRAP_SAVE(ctx, failed);
++	uci_file_commit_locked(ctx, p, overwrite, io);
+ 	UCI_TRAP_RESTORE(ctx);
++	return 0;
++failed:
++	return ctx->err;
++}
+ 
+-done:
+-	free(name);
+-	free(path);
+-	uci_close_stream(f1);
+-	if (do_rename) {
+-		path = realpath(p->path, NULL);
+-		if (!path || stat(path, &statbuf) || chmod(filename, statbuf.st_mode) || rename(filename, path)) {
+-			unlink(filename);
+-			UCI_THROW(ctx, UCI_ERR_IO);
+-		}
+-		free(path);
+-	}
+-	if (ctx->err)
+-		UCI_THROW(ctx, ctx->err);
++static void uci_file_commit(struct uci_context *ctx, struct uci_package **package, bool overwrite)
++{
++	struct commit_file io = { .fd = -1, .dirfd = -1 };
++	int error = uci_try_file_commit(ctx, package, overwrite, &io);
++
++	if (io.created)
++		unlink(io.tmp);
++	uci_close_stream(io.out);
++	if (io.fd >= 0)
++		close(io.fd);
++	if (io.dirfd >= 0)
++		close(io.dirfd);
++	uci_close_stream(io.old);
++	free(io.tmp);
++	free(io.parent);
++	free(io.target);
++	free(io.name);
++	free(io.path);
++	if (error)
++		UCI_THROW(ctx, error);
+ }
+ 
+ 

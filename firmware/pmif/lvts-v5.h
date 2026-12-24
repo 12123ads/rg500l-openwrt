@@ -75,14 +75,24 @@ static inline void rg_tc_command(void __iomem *tc, unsigned command)
 	udelay(5);
 }
 
-static inline int rg_tc_stop(void __iomem **banks, unsigned claimed)
+struct rg_tc_owned {
+	unsigned clocked;
+	unsigned started;
+};
+
+static inline int rg_tc_stop(void __iomem **banks, const struct rg_tc_owned *owned)
 {
+	unsigned count = owned->clocked;
 	int ret = 0;
 
-	while (claimed) {
-		unsigned index = --claimed;
+	while (count) {
+		unsigned index = --count;
 		void __iomem *tc = rg_tc(banks, index);
 		unsigned i;
+
+		/* No sensor command was issued if the clock handshake failed. */
+		if (index >= owned->started)
+			goto disable_clock;
 
 		writel(0x200, tc);
 		usleep_range(20000, 24000);
@@ -111,6 +121,7 @@ static inline int rg_tc_stop(void __iomem **banks, unsigned claimed)
 		writel(0, tc + 0x08);
 		writel(0x03020100, tc + 0x40);
 		writel(0, tc + 0x48);
+disable_clock:
 		writel(0, tc + 0xe4);
 		if (readl(tc + 0xe4))
 			ret = -EIO;
@@ -119,7 +130,7 @@ static inline int rg_tc_stop(void __iomem **banks, unsigned claimed)
 }
 
 static inline int rg_tc_start(void __iomem **banks, const struct rg_lvts_cal *cal,
-			      unsigned *claimed)
+			      struct rg_tc_owned *owned)
 {
 	static const unsigned commands[] = {
 		0xc1030300, 0xc10307a6, 0xc1030500, 0xc1030420,
@@ -128,7 +139,7 @@ static inline int rg_tc_start(void __iomem **banks, const struct rg_lvts_cal *ca
 	};
 	unsigned i, j;
 
-	if (*claimed || cal->golden < 38 || cal->golden > 60)
+	if (owned->clocked || cal->golden < 38 || cal->golden > 60)
 		return -EINVAL;
 	for (i = 0; i < RG_LVTS_CHANNELS; i++)
 		if (!cal->r[i] || cal->r[i] >= 0xffff)
@@ -141,6 +152,7 @@ static inline int rg_tc_start(void __iomem **banks, const struct rg_lvts_cal *ca
 
 		if (rg_tc_idle(tc, i))
 			return -EBUSY;
+		owned->clocked = i + 1;
 		writel(1, tc + 0xe4);
 		if (readl(tc + 0xe4) != 1)
 			return -EIO;
@@ -150,11 +162,9 @@ static inline int rg_tc_start(void __iomem **banks, const struct rg_lvts_cal *ca
 				break;
 			usleep_range(100, 200);
 		}
-		if (j == 200) {
-			writel(0, tc + 0xe4);
+		if (j == 200)
 			return -ETIMEDOUT;
-		}
-		*claimed = i + 1;
+		owned->started = i + 1;
 		writel(0x200, tc);
 		for (j = 0; j < rg_tc_count(i); j++)
 			(void)readl(tc + 0x90 + 4*j);

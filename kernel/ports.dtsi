@@ -1,10 +1,109 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// No confirmed endpoint, clock/reset sequence or MT6880 host/PHY driver.
-&{/pcie@11280000} { status = "disabled"; };
-&{/phy0@11e40000} { status = "disabled"; };
-&{/pcie@11288000} { status = "disabled"; };
-&{/phy1@11e60000} { status = "disabled"; };
-&{/pcie@11290000} { status = "disabled"; };
-&{/phy2@11e80000} { status = "disabled"; };
-&{/pcie@11298000} { status = "disabled"; };
-&{/phy3@11ea0000} { status = "disabled"; };
+// A single-port preset exposes only the required devices and domain roots.
+// The optional domain provider accepts only a fully OFF subtree.
+&rg_power {
+	pcie_phy0_pd: power-domain@11 {
+		reg = <17>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#power-domain-cells = <1>;
+		status = "disabled";
+		power-domain@1 { reg = <1>; #power-domain-cells = <0>; };
+	};
+	pcie_phy1_pd: power-domain@12 {
+		reg = <18>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#power-domain-cells = <1>;
+		status = "disabled";
+		power-domain@2 { reg = <2>; #power-domain-cells = <0>; };
+	};
+	pcie_phy2_pd: power-domain@13 {
+		reg = <19>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#power-domain-cells = <1>;
+		status = "disabled";
+		// Both single-lane ports use MAC domain 3, whose parent is 19.
+		power-domain@3 { reg = <3>; #power-domain-cells = <0>; };
+	};
+	pcie_phy3_pd: power-domain@14 {
+		reg = <20>;
+		#power-domain-cells = <0>;
+		status = "disabled";
+	};
+};
+
+&{/pcie@11280000} {
+	device_type = "pci";
+	mediatek,pcie-mode = <&{/pinctrl@10005000}>;
+	clock-names = "tl_26m", "tl_96m", "tl_32k", "peri_26m", "top_133m";
+	power-domains = <&rg_power 1>;
+	status = "disabled";
+};
+
+&{/pcie@11288000} {
+	device_type = "pci";
+	mediatek,pcie-mode = <&{/pinctrl@10005000}>;
+	clock-names = "tl_26m", "tl_96m", "tl_32k", "top_133m", "peri_26m";
+	power-domains = <&rg_power 2>;
+	status = "disabled";
+};
+
+&{/pcie@11290000} {
+	device_type = "pci";
+	mediatek,pcie-mode = <&{/pinctrl@10005000}>;
+	clock-names = "tl_26m", "tl_96m", "tl_32k", "top_133m", "peri_26m";
+	power-domains = <&rg_power 3>;
+	status = "disabled";
+};
+
+&{/pcie@11298000} {
+	device_type = "pci";
+	mediatek,pcie-mode = <&{/pinctrl@10005000}>;
+	clock-names = "tl_26m", "tl_96m", "tl_32k", "top_133m", "peri_26m";
+	power-domains = <&rg_power 3>;
+	status = "disabled";
+};
+
+// The MT6880 PHY obtains its port's logical trim words from LK devinfo.
+// The factory segment cell is not the PCIe calibration or a provider for it.
+&{/phy0@11e40000} {
+	mediatek,port-id = <0>;
+	power-domains = <&rg_power 17>;
+	/delete-property/ nvmem;
+	/delete-property/ nvmem-names;
+	/delete-property/ nvmem-cells;
+	/delete-property/ nvmem-cell-names;
+	status = "disabled";
+};
+
+&{/phy1@11e60000} {
+	mediatek,port-id = <1>;
+	power-domains = <&rg_power 18>;
+	/delete-property/ nvmem;
+	/delete-property/ nvmem-names;
+	/delete-property/ nvmem-cells;
+	/delete-property/ nvmem-cell-names;
+	status = "disabled";
+};
+
+&{/phy2@11e80000} {
+	mediatek,port-id = <2>;
+	power-domains = <&rg_power 19>;
+	/delete-property/ nvmem;
+	/delete-property/ nvmem-names;
+	/delete-property/ nvmem-cells;
+	/delete-property/ nvmem-cell-names;
+	status = "disabled";
+};
+
+&{/phy3@11ea0000} {
+	mediatek,port-id = <3>;
+	power-domains = <&rg_power 20>;
+	/delete-property/ nvmem;
+	/delete-property/ nvmem-names;
+	/delete-property/ nvmem-cells;
+	/delete-property/ nvmem-cell-names;
+	status = "disabled";
+};

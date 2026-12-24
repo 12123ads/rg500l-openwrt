@@ -167,7 +167,7 @@ static int properties(const void *dt, int node, const char **keys,
     return offset == -FDT_ERR_NOTFOUND && seen == (1u<<count)-1;
 }
 
-static int partitions_ok(const void *dt, int nand, unsigned slot, unsigned serial)
+static int partitions_ok(const void *dt, int nand, unsigned slot)
 {
     int parts = fdt_subnode_offset(dt, nand, "partitions");
     if (parts < 0 || fdt_node_check_compatible(dt, parts, "fixed-partitions"))
@@ -199,7 +199,7 @@ static int partitions_ok(const void *dt, int nand, unsigned slot, unsigned seria
             if (!strcmp(name, "label") && !seen && len > 1 && len <= 64 &&
                 memchr(p, 0, len) == (const byte *)p + len - 1) {
                 seen = 1;
-                writable = ab_partition_writable(i, p, slot, serial, 0);
+                writable = ab_partition_writable(i, p, slot);
             } else if (!strcmp(name, "reg") && seen == 1 && len == 8) {
                 char unit[32];
                 snprintf(unit, sizeof(unit), "partition@%x", fdt32_ld(p));
@@ -241,7 +241,7 @@ static int tree_ok(const void *dt, unsigned size, const struct ab_release *relea
     const char *selector = slot ? "rg500l,ab-b" : "rg500l,ab-a", *empty = NULL;
     int nand = fdt_path_offset(dt, "/nfi@11005000/nand@0");
     return properties(dt, fdt_path_offset(dt, "/chosen"), keys, values, 7) &&
-        properties(dt, nand, &selector, &empty, 1) && partitions_ok(dt, nand, slot, release->serial);
+        properties(dt, nand, &selector, &empty, 1) && partitions_ok(dt, nand, slot);
 }
 
 /* Recreate kernel.pack.unsigned on the little-endian ARM64 target. */

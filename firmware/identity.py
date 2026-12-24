@@ -1,4 +1,4 @@
-"""Initial root login for new trial and model 7 images. Never modify a live account."""
+"""Provision the native management login and build-only SSH identity."""
 from functools import cache
 import hashlib
 import os
@@ -8,7 +8,6 @@ import subprocess
 import tempfile
 
 from . import TOP, PRIVATE, WORK
-from .full.install import put
 
 # Initial root login for new images. Upgrades inherit the active account.
 DEFAULT_LOGIN = "password"
@@ -37,6 +36,8 @@ def root_shadow(template):
 
 
 def provision():
+    from .upgrade import put
+
     os.umask(0o077)
     shadow = WORK / "openwrt/package/base-files/files/etc/shadow"
     data = root_shadow(shadow.read_bytes())
@@ -60,7 +61,7 @@ def provision():
     for port in ("eth0","eth1","usb0","host"):
         mac = b"\x02"+hashlib.sha256(seed + b"/" + port.encode()).digest()[:5]
         (files / "rg500l" / port).write_text(mac.hex(":") + "\n")
-    print("PASS: trial SSH identity and LuCI account installed in build overlay")
+    print("PASS: management SSH identity and LuCI account installed in build overlay")
 
 
 if __name__ == "__main__":

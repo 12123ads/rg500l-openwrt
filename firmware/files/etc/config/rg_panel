@@ -1,0 +1,17 @@
+config buttons 'buttons'
+	option reset_short 'none'
+	option reset_long 'none'
+	option wps_short 'none'
+	option wps_long 'none'
+
+config lamp 'sim'
+	option mode 'native'
+
+config lamp 'voice'
+	option mode 'native'
+
+config lamp 'wifi_mesh'
+	option mode 'native'
+
+config lamp 'net_mode'
+	option mode 'native'

@@ -94,7 +94,7 @@ int main(void)
 	struct ccci_rpc_queue_mapping remap;
 
 	/* The port table and the RPC remap must select the same TX queue. */
-#if defined(_DPMAIF_GEN98_CODA_) || defined(_DPMAIF_MED_SUPPORT_)
+#if defined(_DPMAIF_GEN98_CODA_)
 	assert(DATA_TX_Q == 2);
 	assert(DATA_TX_ACK_Q == 2);
 	assert(DATA1_TX_Q == 2);
@@ -342,7 +342,6 @@ class DpmaifQueues(unittest.TestCase):
         remap = definition(RPC.read_text(), "ccci_rpc_remap_queue")
         code = QUEUES.replace("@MACROS@", macros).replace("@FUNCTION@", remap)
         for name, flags in (("gen98", ("-D_DPMAIF_GEN98_CODA_",)),
-                            ("med", ("-D_DPMAIF_MED_SUPPORT_",)),
                             ("legacy", ())):
             compile_harness(cls.directory, code, name, *flags)
 
@@ -358,11 +357,60 @@ class DpmaifQueues(unittest.TestCase):
     def test_gen98_data_and_ack_use_queue_two(self):
         self.run_case("gen98")
 
-    def test_med_mapping_unchanged(self):
-        self.run_case("med")
-
     def test_legacy_mapping_unchanged(self):
         self.run_case("legacy")
 
     def test_network_queue_status_dispatch(self):
         self.run_case("dispatch")
+
+
+class RegisterDump(unittest.TestCase):
+    def test_aligned_dpmaif_mmio(self):
+        from tests.test_nand_ubi import run_c
+        WORK.mkdir(exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=WORK) as name:
+            tmp = Path(name)
+            dma = TOP / "kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c"
+            code = dma.read_text()
+            body = code[code.index("static void dpmaif_dump_register("):
+                        code.index("void dpmaif_dump_reg(void)")]
+            self.assertNotIn("ccci_util_mem_dump(", body)
+            self.assertIn("dpmaif_pd_wdma_base, 0x58 + 4", body)
+            helper = code[code.index("static void dpmaif_dump_mmio("):
+                          code.index("static void dpmaif_dump_register(")]
+            run_c(tmp, r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint32_t u32;
+#define __iomem
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define IS_ALIGNED(n,a) (!((n)% (a)))
+static void ccci_dump_write(int id, int t, int f, const char *format, ...)
+{
+    (void)id; (void)t; (void)f; (void)format;
+}
+static int pos, limit;
+static unsigned int read32(void *base, int off)
+{
+    assert(base == (void *)0x1000 && !(off & 3) && off == pos && off+4 <= limit);
+    pos += 4;
+    return pos;
+}
+#define dpmaif_read32 read32
+""" + helper + r"""
+int main(void)
+{
+    int lengths[] = {4, 12, 16, 0x5c, 0xc4, 0x200};
+    for (unsigned i=0; i<ARRAY_SIZE(lengths); i++) {
+        pos=0; limit=lengths[i];
+        dpmaif_dump_mmio(0,5,(void *)0x1000,limit);
+        assert(pos==limit);
+    }
+    pos=0;
+    dpmaif_dump_mmio(0,5,NULL,4);
+    dpmaif_dump_mmio(0,5,(void *)0x1001,4);
+    dpmaif_dump_mmio(0,5,(void *)0x1000,15);
+    assert(!pos);
+}
+""")

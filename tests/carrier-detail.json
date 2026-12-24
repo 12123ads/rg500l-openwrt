@@ -1,0 +1,38 @@
+{
+  "available": {
+    "ok": true,
+    "cells": [
+      {"rat":"LTE","pci":42,"arfcn":250,"rsrp":-99,"rsrq":-11,"sinr":12,"band":3,"role":"serving"},
+      {"rat":"NR","pci":33,"arfcn":240,"rsrp":-99,"rsrq":-11,"sinr":12,"band":78,"role":"serving"},
+      {"rat":"NR","pci":33,"arfcn":200,"rsrp":-112,"rsrq":-15,"sinr":3,"band":78,"role":"secondary"},
+      {"rat":"NR","pci":44,"arfcn":200,"rsrp":-119,"rsrq":-20,"sinr":-4},
+      {"rat":"NR","pci":44,"arfcn":627264,"rsrp":-109,"rsrq":-16,"sinr":0,"role":"neighbor"}
+    ],
+    "carriers": [
+      {"rat":"LTE","role":"PCC","band":3,"pci":42,"arfcn":250},
+      {"rat":"NR","role":"PCC","band":78,"pci":33,"arfcn":240},
+      {"rat":"NR","role":"SCC","band":78,"pci":33,"arfcn":200,"state":2}
+    ]
+  },
+  "empty": {
+    "ok": true,
+    "cells": [
+      {"rat":"LTE","pci":42,"arfcn":250,"rsrp":-99,"rsrq":-11,"sinr":12},
+      {"rat":"NR","pci":33,"arfcn":240,"rsrp":-99,"rsrq":-11,"sinr":12},
+      {"rat":"NR","pci":33,"arfcn":200,"rsrp":-112,"rsrq":-15,"sinr":3},
+      {"rat":"NR","pci":44,"arfcn":200,"rsrp":-119,"rsrq":-20,"sinr":-4},
+      {"rat":"NR","pci":44,"arfcn":627264,"rsrp":-109,"rsrq":-16,"sinr":0}
+    ],
+    "carriers": []
+  },
+  "unavailable": {
+    "ok": true,
+    "cells": [
+      {"rat":"LTE","pci":42,"arfcn":250,"rsrp":-99,"rsrq":-11,"sinr":12,"band":3},
+      {"rat":"NR","pci":33,"arfcn":240,"rsrp":-99,"rsrq":-11,"sinr":12,"band":78},
+      {"rat":"NR","pci":33,"arfcn":200,"rsrp":-112,"rsrq":-15,"sinr":3},
+      {"rat":"NR","pci":44,"arfcn":200,"rsrp":-119,"rsrq":-20,"sinr":-4},
+      {"rat":"NR","pci":44,"arfcn":627264,"rsrp":-109,"rsrq":-16,"sinr":0}
+    ]
+  }
+}

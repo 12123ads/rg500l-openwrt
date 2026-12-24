@@ -1,62 +1,25 @@
-"""Create two throwaway signed AB256 factory releases and source configuration media."""
-from concurrent.futures import ThreadPoolExecutor
+"""Seed the virtual NAND from a verified v2 release and private guest settings."""
 from dataclasses import replace
-import os
 from pathlib import Path
-import secrets
 import subprocess
-import sys
 import tempfile
 import uuid
 
 from kernel.mtk import require
-from firmware import TOP, WORK, abhealth, abrelease as ar, abseed, fullimage, mtdpolicy, ubi, upgrade
-from firmware.full import inputs, install
-
-
-def build(folder, package, accepted, backup):
-    """No signing keys, plain credentials or simulated components leave the fixture directory."""
-    mtdpolicy.private_dir(folder)
-    pub = folder / "public"
-    with tempfile.TemporaryDirectory(dir=folder) as name:
-        transient = Path(name)
-        key = transient / "test.key"
-        subprocess.run([upgrade.USIGN, "-G", "-s", key, "-p", pub], check=True)
-        component = transient / "MCF_OTA_1.img"
-        content = b"QEMU-only AB256 MCF fixture\n" + secrets.token_bytes(4096)
-        install.put(component, content, 0o600)
-        login = secrets.token_hex(24)
-        def produce(serial):
-            dest = folder / f"{serial}.ota"
-            cmd = [sys.executable, "-B", "-m", "firmware.abrelease", "build", package, accepted,
-                   backup, pub, key, dest, "--serial", str(serial)]
-            if serial == 12:
-                cmd += ["--payload", component, fullimage.sha(content)]
-            trace = folder / f"build-{serial}.log"
-            with trace.open("xb") as log:
-                rc = subprocess.run(cmd, cwd=TOP, env=dict(os.environ, JOBS="8", RG500L_TRIAL_SECRET=login),
-                                    stdout=log, stderr=subprocess.STDOUT).returncode
-            if rc:
-                with trace.open("rb") as log:
-                    log.seek(max(0, trace.stat().st_size - 4096))
-                    lines = log.read().decode(errors="replace").splitlines()
-                reason = lines[-1] if lines else f"exit {rc}"
-                raise ValueError(f"release {serial} build failed: {reason}")
-            print("Verified simulation release", serial, flush=True)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(produce, (10, 12)))
+from firmware import WORK, abrelease as ar, abseed, absysupgrade, fullimage, ubi, upgrade
+from firmware.root import read_file
 
 
 def config_seed(root, volume):
     """Prepare fresh per-lab service identities and a validated keep-mode snapshot."""
     etc = root / "etc"
-    root.mkdir(mode=0o700)
+    root.mkdir(mode=0o755, exist_ok=True)
     etc.mkdir(mode=0o755)
     etc.chmod(0o755)
     for name in ("config", "rg500l", "dropbear"):
         (etc / name).mkdir(mode=0o700)
     macs = ("02:00:00:00:78:01", "02:00:00:00:78:02", "02:00:00:00:77:01", "02:00:00:00:77:02")
-    system = "config system\n option hostname 'AB256-factory-test'\n option timezone 'UTC'\n"
+    system = "config system\n option rg500l_defaults '1'\n option hostname 'AB256-factory-test'\n option timezone 'UTC'\n"
     network = """config interface 'loopback'
  option device 'lo'
  option proto 'static'
@@ -88,12 +51,12 @@ config interface 'usb'
     for name, data in (("config/system", system), ("config/network", network), ("config/dhcp", dhcp),
                        ("config/firewall", firewall), ("config/dropbear", dropbear),
                        ("rg500l/macs", " ".join(macs)+"\n")):
-        install.put(etc / name, data.encode(), 0o600)
+        upgrade.put(etc / name, data.encode(), 0o600)
     with upgrade.memory(ubi.payload(volume)) as fd:
-        shadow = inputs._read(fd, "etc/shadow", 8192)
+        shadow = read_file(fd, "etc/shadow", 8192)
     account, = [line.split(b":") for line in shadow.splitlines() if line.startswith(b"root:")]
     require(len(account) == 9 and account[1].startswith(b"$6$"), "invalid test root credential")
-    install.put(etc / "shadow.root", account[1]+b"\n", 0o600)
+    upgrade.put(etc / "shadow", shadow, 0o600)
     tree, = (WORK / "openwrt/build_dir").glob("target-aarch64*/root-mediatek")
     qemu = ["qemu-aarch64", "-L", tree, "-E", f"LD_LIBRARY_PATH={tree}/usr/lib:{tree}/lib"]
     subprocess.run([*qemu, tree / "usr/bin/dropbearkey", "-t", "ed25519", "-f",
@@ -109,18 +72,13 @@ config interface 'usb'
         path.chmod(0o600)
         sums.append(f"{fullimage.sha(path.read_bytes())}  {path.relative_to(root)}\n")
     data = "".join(sums).encode()
-    install.put(root / "SHA256SUMS", data, 0o600)
     return fullimage.sha(data)
 
 
-def load(folder, package, accepted, backup):
-    refs = abhealth.references(package, accepted, backup)
+def load(folder, old_path, old_pin, new_path, new_pin, public, backup):
     pins = ar.pins_from_backup(backup)
-    def read(serial):
-        archive = folder / f"{serial}.ota"
-        pin = ar._read(folder / f"{serial}.ota.pin", 65).decode().strip()
-        return ar.verify(archive, folder/"public", pin, backup)
-    old, new = read(10), read(12)
+    old = ar.verify(old_path, public, old_pin, backup)
+    new = ar.verify(new_path, public, new_pin, backup)
     manifest, pair = old
     raw = abseed._json(manifest)
     seeded = []
@@ -132,26 +90,27 @@ def load(folder, package, accepted, backup):
         (seed / ".fs_state").symlink_to("2")
         state = seed / "rg-ab"
         state.mkdir(mode=0o700)
-        abseed._cache(folder / "10.ota", state / "current", raw, old)
+        abseed._cache(old_path, state / "current", raw, old)
         (state / "previous").mkdir(mode=0o700)
         for leaf in ("manifest.json", "manifest.sig"):
-            install.put(state / "previous" / leaf, (state / "current" / leaf).read_bytes(), 0o600)
-        digest = config_seed(state / "config", pair[0].volume)
+            upgrade.put(state / "previous" / leaf, (state / "current" / leaf).read_bytes(), 0o600)
+        digest = config_seed(seed / "upper", pair[0].volume)
+        upgrade.put(state / "applied", f'{manifest["batch"]} {digest}\n'.encode(), 0o600)
         for slot, candidate in zip("ab", pair, strict=True):
             source = "b" if slot == "a" else "a"
-            t = dict(serial=10, batch=manifest["batch"], manifest_sha256=fullimage.sha(raw),
+            t = dict(serial=manifest["serial"], batch=manifest["batch"], manifest_sha256=fullimage.sha(raw),
                      purpose="mirror", phase="standby", source=source, target=slot,
                      control="0e0001000f000100" if slot == "a" else "0f0001000e000100",
                      boot_id=str(uuid.uuid4()), config_sha256=digest)
-            install.put(state / "transaction.json", abseed._json(t), 0o600)
+            upgrade.put(state / "transaction.json", abseed._json(t), 0o600)
             # Keep the output outside the input tree given to mkfs.ubifs.
             with tempfile.TemporaryDirectory(dir=folder) as output:
                 media = Path(output) / "rootfs.ubi"
                 ar.materialize(old, slot, seed, media)
                 seeded.append(replace(candidate, bundle=replace(candidate.bundle, media=media.read_bytes())))
-    return dict(refs=refs, pins=pins, old=old, new=new, seeded=seeded, archive=folder/"12.ota")
-
-
-def prepare(folder, package, accepted, backup):
-    build(folder, package, accepted, backup)
-    return load(folder, package, accepted, backup)
+    container = folder / "sysupgrade.bin"
+    if not container.exists():
+        absysupgrade.wrap(new_path, container)
+    require(absysupgrade.verify(container) == (new_path).read_bytes(),
+            "changed simulation sysupgrade container")
+    return dict(pins=pins, old=old, new=new, seeded=seeded, archive=container)

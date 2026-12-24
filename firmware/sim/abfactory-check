@@ -4,13 +4,23 @@ set -eu
 umask 077
 export PATH=/rom/bin:/rom/sbin:/rom/usr/bin:/rom/usr/sbin
 [ "$(tr -d '\000' </proc/device-tree/model)" = linux,dummy-virt ]
+# This diskless board emulator exercises the production platform admission.
+printf 'cyber,rg500l-eu-aa\n' >/tmp/sysinfo/board_name
 token=$(cat /mnt/token)
 case "$token" in ab-*) ;; *) exit 1 ;; esac
 grep -qw "rgtest=$token" /proc/cmdline
 [ "$(cat /sys/class/mtd/mtd3/name)" = 'NAND simulator partition 3' ]
 [ "$(cat /proc/1/comm)" = procd ]
 exec >/dev/console 2>&1
-trap 'echo "ABFACTORY STOP"; poweroff -f' EXIT
+failed() {
+    echo "ABFACTORY STOP phase=$phase"
+    ls -ld /tmp/rg500l-slot.lock /tmp/rg500l-resident-state /tmp/rg500l/management-ready
+    awk '$2=="/" || $2=="/overlay" || $2=="/rom" || $2=="/tmp" {print "ABFACTORY MOUNT", $2, $3, $4}' /proc/mounts
+    /rom/usr/sbin/rg-ab check-seed >/dev/null
+    poweroff -f
+}
+phase=mounts
+trap 'set +e; failed' EXIT
 control() {
     local i value first=
     for i in 0 1 2 3; do
@@ -32,7 +42,11 @@ read -r applied digest </overlay/rg-ab/applied
 grep -q ' /rom squashfs ro,' /proc/mounts
 grep -q ' /overlay ubifs rw,' /proc/mounts
 [ "$(readlink /overlay/.fs_state)" = 2 ]
+phase=identity
 [ -f /tmp/rg500l/management-ready ]
+phase=config
+[ "$(uci -q get system.@system[0].hostname)" = AB256-factory-test ]
+phase=state
 state=$(cat /tmp/rg500l-resident-state)
 initial=$(control)
 action=$(cat /mnt/action)
@@ -44,7 +58,8 @@ esac
 case "$action:$state" in factory-submit:confirmed|factory-confirm:pending) ;; *) exit 1 ;; esac
 echo "ABFACTORY BOOT $slot $serial $batch $id $state $initial $digest"
 (
-    trap 'echo "ABFACTORY STOP"; poweroff -f' EXIT
+    phase=s99
+    trap 'set +e; failed' EXIT
     # Wait outside rc.local so procd can run the installed S99 instance.
     for i in $(seq 1 420); do
         [ ! -s /tmp/abfactory-s99 ] || break
@@ -62,8 +77,9 @@ echo "ABFACTORY BOOT $slot $serial $batch $id $state $initial $digest"
         fi
         [ "$(control)" = "$good" ]
         echo "ABFACTORY APPLY $good"
-        /sbin/sysupgrade /mnt/ota.tar
-        exit 1
+        # Successful ubus handoff can return before stage2 terminates this shell.
+        trap - EXIT
+        exec /sbin/sysupgrade /mnt/ota.tar
     fi
     echo "ABFACTORY STATUS $status"
     sync

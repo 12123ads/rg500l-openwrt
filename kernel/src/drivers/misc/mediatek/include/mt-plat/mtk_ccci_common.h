@@ -561,10 +561,10 @@ enum SMEM_USER_ID {
 	SMEM_USER_32K_LOW_POWER,
 	SMEM_USER_MD_NVRAM_CACHE,
 	SMEM_USER_LOW_POWER,
-	SMEM_USER_USB_DATA,
-	//SMEM_USER_RAW_USIP,
+	/* LK's cache-layout IDs are an external ABI; 34 is not USB_DATA. */
+	SMEM_USER_USB_DATA = 35,
 	/* CDMR:Crash Dump Memory Region/MIDR:Modem Internals Dump Region */
-	SMEM_USER_MD_CDMR,
+	SMEM_USER_MD_CDMR = 36,
 	SMEM_USER_MAX,
 };
 

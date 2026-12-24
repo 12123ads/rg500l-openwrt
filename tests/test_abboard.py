@@ -4,8 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import HERE, WORK, abhealth, abrelease, image, ubiprobe
-from firmware.full import install
+from firmware import HERE, WORK, mtdpolicy, abrelease, image
 
 
 class Board(unittest.TestCase):
@@ -23,12 +22,13 @@ class Board(unittest.TestCase):
             folder = Path(tmp)
             pins = {n: "1"*64 for n in abrelease.slot_pairs() if n not in abrelease.SYSTEM}
             (folder / "abparts.h").write_bytes(abrelease.header(pins))
-            (folder / "abrefs.h").write_text(abhealth.header(
-                {i: "2"*64 for i in (0, 40, 41, 49)}, "3"*64, abhealth.KERNEL))
+            rows = "".join(f'{{"{n}","{start}","{size}"}},\n' for n, start, size in mtdpolicy.geometry())
+            (folder / "abrefs.h").write_text(
+                'static const struct region { const char *name,*offset,*size; } regions[]={' + rows + '};\n')
             (folder / "abunit.h").write_text('#define AB_UNIT_SHA256 "' + '4'*64 + '"\n')
             src = HERE / "nand"
-            cc, env = ubiprobe.toolchain()
-            usr = image.TREE / "staging_dir" / install.TARGET / "usr"
+            cc, env = image.toolchain()
+            usr = image.TREE / "staging_dir" / image.TARGET / "usr"
             env["TMPDIR"] = tmp
             main = folder / "policy.c"
             main.write_text(r"""
@@ -62,7 +62,7 @@ int main(void)
     assert(!release_info(&l,"08\n0123456789abcdef0123456789abcdef\na\n"));
     assert(!release_info(&l,"7\n0123456789abcdef0123456789abcdef\na\n"));
     assert(!release_info(&l,"8\n0123456789abcdef0123456789abcdef\nb\nextra"));
-    assert(release_info(&l,"8\n0123456789abcdef0123456789abcdef\nb\n") && l.active);
+    assert(release_info(&l,"10\n0123456789abcdef0123456789abcdef\nb\n") && l.active);
     char duplicate[]="bootslot=a bootslot=a",owner[]="bootslot=b ubi.mtd=42";
     assert(!command_ok(duplicate,0) && !command_ok(owner,1));
     strcpy(l.state,"confirmed");
@@ -72,12 +72,9 @@ int main(void)
         cmd[sizeof(cmd)-2]+=b;
         assert(command_ok(cmd,b));
         for (int i=0;i<50;i++) {
-            int want=i==3 || i==29 || i==42 || (b?(i==27 || i==28):(i==40 || i==41));
-            assert(ab_partition_writable(i,regions[i].name,b,9,0)==want);
-            assert(ab_partition_writable(i,regions[i].name,0,8,1)==(i==3 || i==29));
             int peer=b ? i==10 || i==11 || (i>=17 && i<=29) || i==43
                        : i==12 || i==13 || (i>=30 && i<=42) || i==44;
-            assert(ab_partition_writable(i,regions[i].name,b,10,0)==(i==3 || i==(b?42:29) || peer));
+            assert(ab_partition_writable(i,regions[i].name,b)==(i==3 || i==(b?42:29) || peer));
         }
         strcpy(l.control,b?"0e0301000f040100":"0f0401000e030100");
         l.uptime=300;
@@ -101,7 +98,7 @@ int main(void)
     l.active=2;
     assert(ab_check_seed(&l,&r)==-1);
     l.active=1;
-    l.rollback=1;
+    l.serial=9;
     assert(ab_check_seed(&l,&r)==-1);
     assert(ab_services(&l)==-1);
     assert(ab_download_ready(&l)==-1);

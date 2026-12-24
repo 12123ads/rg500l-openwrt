@@ -37,15 +37,13 @@ HARNESS = r"""
 enum { TABLE_IO = 24576 };
 
 extern int overlay_cmdline_physical(const char *cmd);
-extern int overlay_cmdline_simulated(const char *cmd);
 extern uint32_t overlay_crc32(const unsigned char *data, size_t length);
 extern int overlay_digest_hex(const unsigned char digest[32], const char *hex);
-extern int overlay_trial_marker(const char *text, size_t length);
+extern int overlay_model_marker(const char *text, size_t length);
 extern int overlay_vid_ok(const unsigned char vid[64]);
 extern int overlay_vid_data(const unsigned char vid[64]);
 extern int overlay_vid_layout(const unsigned char vid[64], uint64_t *sqnum);
 extern int overlay_table_state(const unsigned char *leb);
-extern int overlay_table_initial(const unsigned char *leb);
 extern int overlay_layout_scan(unsigned peb, const unsigned char vid[64],
                                const unsigned char *leb,
                                unsigned char best[2][TABLE_IO],
@@ -99,8 +97,6 @@ int main(int argc, char **argv)
         return 2;
     if (!strcmp(argv[1], "cmdline-physical")) {
         printf("%d\n", overlay_cmdline_physical(argv[2]));
-    } else if (!strcmp(argv[1], "cmdline-simulated")) {
-        printf("%d\n", overlay_cmdline_simulated(argv[2]));
     } else if (!strcmp(argv[1], "crc")) {
         length = load_all(argv[2], buffer, sizeof(buffer));
         if (length == (size_t)-1)
@@ -114,7 +110,7 @@ int main(int argc, char **argv)
         length = load_all(argv[2], buffer, sizeof(buffer));
         if (length == (size_t)-1)
             return 3;
-        printf("%d\n", overlay_trial_marker((const char *)buffer, length));
+        printf("%d\n", overlay_model_marker((const char *)buffer, length));
     } else if (!strcmp(argv[1], "vid")) {
         int layout;
 
@@ -126,8 +122,7 @@ int main(int argc, char **argv)
     } else if (!strcmp(argv[1], "table")) {
         if (!load(argv[2], leb, sizeof(leb)))
             return 3;
-        printf("%d %d\n", overlay_table_state(leb),
-               overlay_table_initial(leb));
+        printf("%d\n", overlay_table_state(leb));
     } else if (!strcmp(argv[1], "layout")) {
         FILE *file = fopen(argv[2], "rb");
 
@@ -189,13 +184,12 @@ class Build(unittest.TestCase):
         cls.cc, cls.user = toolchain()
         cls.staging = TOP / "work/firmware/openwrt/staging_dir"
 
-    def build(self, simulated):
+    def build(self, slot):
         with tempfile.TemporaryDirectory(dir=WORK) as directory:
             binary = Path(directory) / "init"
             flags = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Os",
-                     "-static", "-s", "-I", str(self.user / "include")]
-            if simulated:
-                flags.append("-DSIMULATED")
+                     "-static", "-s", "-I", str(self.user / "include"),
+                     *release_defines(slot), "-DRG_AB_PID1"]
             subprocess.run(
                 [str(self.cc), *flags, f'-DROOT_DIGEST="{DIGEST}"',
                  f"-DROOT_BYTES={ROOT_BYTES}", str(SRC),
@@ -205,41 +199,9 @@ class Build(unittest.TestCase):
             return binary.read_bytes()
 
     def test_static_aarch64_pair(self):
-        for simulated in (False, True):
-            with self.subTest(simulated=simulated):
-                self.assertEqual(elf(self.build(simulated)), (2, 183, False))
-
-    def test_variants_are_built_from_the_same_source(self):
-        physical, simulated = self.build(False), self.build(True)
-        self.assertNotEqual(physical, simulated)
-        self.assertGreater(len(physical), 30000)
-
-
-def production_inputs():
-    try:
-        from firmware import disk, image
-        rootfs = image.kernel_dir().parent / "root-mediatek"
-        needed = (disk.KERNEL / "usr/initramfs_inc_data",
-                  disk.KERNEL / "usr/gen_init_cpio",
-                  rootfs / "bin/busybox", rootfs / "lib/libc.so",
-                  rootfs / "lib/libgcc_s.so.1")
-        return toolchain() is not None and all(path.is_file() for path in needed)
-    except (OSError, ValueError):
-        return False
-
-
-@unittest.skipUnless(production_inputs(), "needs the prepared trial root and kernel")
-class EntryPoint(unittest.TestCase):
-    def test_persistimage_builds_both_initramfs(self):
-        from firmware import persistimage, ubi
-
-        volume = bytes(24 * ubi.LEB)
-        for simulated in (False, True):
-            with self.subTest(simulated=simulated):
-                with tempfile.TemporaryDirectory(dir=WORK) as directory:
-                    data = persistimage.initramfs(Path(directory), volume,
-                                                  simulated=simulated)
-                self.assertGreater(len(data), 100000)
+        for slot in "ab":
+            with self.subTest(slot=slot):
+                self.assertEqual(elf(self.build(slot)), (2, 183, False))
 
 
 @unittest.skipUnless(shutil.which("cc"), "needs a host C compiler")
@@ -253,7 +215,8 @@ class Policy(unittest.TestCase):
         cls.binary = cls.path / "policy"
         subprocess.run(
             ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Os",
-             "-DPERSIST_HOST_POLICY", f'-DROOT_DIGEST="{DIGEST}"',
+             "-DPERSIST_HOST_POLICY", *release_defines("a"),
+             f'-DROOT_DIGEST="{DIGEST}"',
              f"-DROOT_BYTES={ROOT_BYTES}", str(SRC), str(source),
              "-o", str(cls.binary)], check=True)
 
@@ -290,21 +253,6 @@ class Policy(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.cmdline("physical", text), 0)
 
-    def test_simulated_cmdline_is_qemu_only(self):
-        for text in ("rgtest=qemu rdinit=/persist",
-                     "console=ttyAMA0 earlycon panic=2 rgtest=qemu rdinit=/persist"):
-            with self.subTest(text=text):
-                self.assertEqual(self.cmdline("simulated", text), 1)
-        for text in ("", "rgtest=qemu", "rdinit=/persist",
-                     "rgtest=seed rdinit=/persist",
-                     "rgtest=qemu rdinit=/sbin/init",
-                     "rgtest=qemu rdinit=/persist rdinit=/persist",
-                     "rgtest=qemu rgtest=qemu rdinit=/persist",
-                     "rgtest=qemu rdinit=/persist ubi.mtd=0",
-                     "xrgtest=qemu rdinit=/persist"):
-            with self.subTest(text=text):
-                self.assertEqual(self.cmdline("simulated", text), 0)
-
     def test_crc_matches_zlib(self):
         vectors = [b"", b"123456789", bytes(range(60)),
                    bytes((i * 37 + 11) & 0xff for i in range(256))]
@@ -326,9 +274,12 @@ class Policy(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(int(self.run_tool("digest", str(path), bad)), 0)
 
-    def test_trial_marker_is_exactly_ram(self):
-        for text, expected in ((b"RAM\n", 1), (b"RAM", 0), (b"ram\n", 0),
-                               (b"RAM\n\n", 0), (b"", 0), (b"RAM\r\n", 0)):
+    def test_release_marker_is_exactly_model_eight(self):
+        for text, expected in ((b"cellular\ngeneric\n8\n", 1),
+                               (b"cellular\ngeneric\n8", 0),
+                               (b"cellular\ngeneric\n7\n", 0),
+                               (b"cellular\ngeneric\n8\n\n", 0),
+                               (b"", 0), (b"RAM\n", 0)):
             with self.subTest(text=text):
                 path = self.put("marker", text)
                 self.assertEqual(int(self.run_tool("marker", str(path))), expected)
@@ -349,17 +300,17 @@ class Policy(unittest.TestCase):
 
     def test_current_table_shape(self):
         cases = (
-            (current_table(), "0 0"),
-            (initial_table(), "1 1"),
-            (volume_table(5, data_flags=0), "1 0"),
-            (current_table(data_flags=1), "1 0"),
-            (current_table(data_updating=1), "1 0"),
-            (volume_table(917), "1 0"),
-            (volume_table(24, root=23), "2 0"),
-            (current_table(root_updating=1), "2 0"),
-            (current_table(root_flags=1), "2 0"),
-            (table_with_extra(), "2 0"),
-            (broken_record_crc(), "2 0"),
+            (current_table(), "0"),
+            (initial_table(), "1"),
+            (volume_table(5, data_flags=0), "1"),
+            (current_table(data_flags=1), "1"),
+            (current_table(data_updating=1), "1"),
+            (volume_table(917), "1"),
+            (volume_table(24, root=23), "2"),
+            (current_table(root_updating=1), "2"),
+            (current_table(root_flags=1), "2"),
+            (table_with_extra(), "2"),
+            (broken_record_crc(), "2"),
         )
         for data, expected in cases:
             with self.subTest(expected=expected):
@@ -367,14 +318,11 @@ class Policy(unittest.TestCase):
                                  expected)
         self.assertEqual(
             self.run_tool("table", str(self.table(current_table(), pad=b"\x00"))),
-            "0 0")
+            "0")
 
     def test_seed_site_tables_pass_before_probe_marker(self):
         new = current_table()
-        old = initial_table()
         entries = [
-            (0, mock_vid(LAYOUT, 0, data_size=0, sqnum=0), old),
-            (1, mock_vid(LAYOUT, 1, data_size=0, sqnum=0), old),
             (26, copied_vid(0, new, sqnum=1), new),
             (27, copied_vid(1, new, sqnum=2), new),
         ]
@@ -383,50 +331,30 @@ class Policy(unittest.TestCase):
     def test_uninitialized_and_malformed_layouts_are_rejected(self):
         old, new = initial_table(), current_table()
         cases = {
-            "only-old": [(0, mock_vid(LAYOUT, 0, data_size=0), old),
-                         (1, mock_vid(LAYOUT, 1, data_size=0), old)],
-            "missing-copy": [(0, mock_vid(LAYOUT, 0, data_size=0), old),
-                             (1, mock_vid(LAYOUT, 1, data_size=0), old),
-                             (26, copied_vid(0, new, sqnum=1), new)],
-            "old-moved": [(5, mock_vid(LAYOUT, 0, data_size=0), old),
-                          (1, mock_vid(LAYOUT, 1, data_size=0), old),
-                          (26, copied_vid(0, new, sqnum=1), new),
-                          (27, copied_vid(1, new, sqnum=2), new)],
-            "old-expanded": [(0, mock_vid(LAYOUT, 0, data_size=0), new),
-                             (1, mock_vid(LAYOUT, 1, data_size=0), old)],
-            "bad-data-crc": [(0, mock_vid(LAYOUT, 0, data_size=0), old),
-                             (1, mock_vid(LAYOUT, 1, data_size=0), old),
-                             (26, copied_vid(0, new, sqnum=1, crc=1), new),
+            # The retired static installer copies (no copy flag, sequence 0)
+            # are no longer current and never authenticate.
+            "only-static": [(0, mock_vid(LAYOUT, 0, data_size=0), new),
+                            (1, mock_vid(LAYOUT, 1, data_size=0), new)],
+            "missing-copy": [(26, copied_vid(0, new, sqnum=1), new)],
+            "bad-data-crc": [(26, copied_vid(0, new, sqnum=1, crc=1), new),
                              (27, copied_vid(1, new, sqnum=2), new)],
-            "bad-size": [(0, mock_vid(LAYOUT, 0, data_size=0), old),
-                         (1, mock_vid(LAYOUT, 1, data_size=0), old),
-                         (26, mock_vid(LAYOUT, 0, copy=1, data_size=0,
+            "bad-size": [(26, mock_vid(LAYOUT, 0, copy=1, data_size=0,
                                        sqnum=1, data_crc=record_crc(new)), new),
                          (27, copied_vid(1, new, sqnum=2), new)],
-            "zero-sequence": [(0, mock_vid(LAYOUT, 0, data_size=0), old),
-                              (1, mock_vid(LAYOUT, 1, data_size=0), old),
-                              (26, copied_vid(0, new, sqnum=0), new),
+            "zero-sequence": [(26, copied_vid(0, new, sqnum=0), new),
                               (27, copied_vid(1, new, sqnum=2), new)],
-            "same-leb-conflict": [(0, mock_vid(LAYOUT, 0, data_size=0), old),
-                                  (1, mock_vid(LAYOUT, 1, data_size=0), old),
-                                  (26, copied_vid(0, new, sqnum=1), new),
+            "same-leb-conflict": [(26, copied_vid(0, new, sqnum=1), new),
                                   (30, copied_vid(0, new, sqnum=1), new),
                                   (27, copied_vid(1, new, sqnum=2), new)],
-            "copies-disagree": [(0, mock_vid(LAYOUT, 0, data_size=0), old),
-                                (1, mock_vid(LAYOUT, 1, data_size=0), old),
-                                (26, copied_vid(0, new, sqnum=1), new),
+            "copies-disagree": [(26, copied_vid(0, new, sqnum=1), new),
                                 (27, copied_vid(1, new, sqnum=2, pad=b"\x00"),
                                  padded(new, b"\x00"))],
-            "uninitialized-newest": [(0, mock_vid(LAYOUT, 0, data_size=0), old),
-                                     (1, mock_vid(LAYOUT, 1, data_size=0), old),
-                                     (26, copied_vid(0, new, sqnum=1), new),
+            "uninitialized-newest": [(26, copied_vid(0, new, sqnum=1), new),
                                      (27, copied_vid(1, old, sqnum=2), old)],
         }
         expected = {
-            "only-old": TABLE_UNINITIALIZED,
+            "only-static": TABLE_BAD,
             "missing-copy": TABLE_BAD,
-            "old-moved": TABLE_BAD,
-            "old-expanded": TABLE_BAD,
             "bad-data-crc": TABLE_BAD,
             "bad-size": TABLE_BAD,
             "zero-sequence": TABLE_BAD,
@@ -441,22 +369,20 @@ class Policy(unittest.TestCase):
         broken = bytearray(copied_vid(0, new, sqnum=1))
         broken[32] ^= 1
         self.assertEqual(self.layout([
-            (0, mock_vid(LAYOUT, 0, data_size=0), old),
-            (1, mock_vid(LAYOUT, 1, data_size=0), old),
             (26, bytes(broken), new),
             (27, copied_vid(1, new, sqnum=2), new),
         ]), TABLE_BAD)
 
-    def test_real_seed_and_verify_layout_copies_pass(self):
-        for name in ("seed", "verify"):
+    def test_real_expanded_layout_copies_pass(self):
+        for name in ("verify",):
             path = TOP / "work/firmware/log/ubi-1" / name / "mtd29"
             if not path.is_file():
-                self.skipTest("no local ubi-1 snapshot")
+                self.skipTest("no local expanded ubi-1 snapshot")
             raw = path.read_bytes()
             entries = []
             for peb in range(1024):
                 vid = raw[peb * 262144 + 4096:peb * 262144 + 4160]
-                if (vid[:6] == b"UBI!\x01\x01"
+                if (vid[:6] == b"UBI!\x01\x01" and vid[6] == 1
                         and ubi_crc(vid[:60]) == struct.unpack(">I", vid[60:64])[0]
                         and struct.unpack(">I", vid[8:12])[0] == LAYOUT):
                     body = raw[peb * 262144 + 8192:
@@ -468,8 +394,6 @@ class Policy(unittest.TestCase):
     def test_equal_sequence_across_layout_lebs_is_not_a_conflict(self):
         new = current_table()
         self.assertEqual(self.layout([
-            (0, mock_vid(LAYOUT, 0, data_size=0), initial_table()),
-            (1, mock_vid(LAYOUT, 1, data_size=0), initial_table()),
             (26, copied_vid(0, new, sqnum=3), new),
             (27, copied_vid(1, new, sqnum=3), new),
         ]), TABLE_OK)
@@ -477,8 +401,6 @@ class Policy(unittest.TestCase):
     def test_newest_copy_wins_over_retired_table(self):
         new = current_table()
         self.assertEqual(self.layout([
-            (0, mock_vid(LAYOUT, 0, data_size=0), initial_table()),
-            (1, mock_vid(LAYOUT, 1, data_size=0), initial_table()),
             (8, copied_vid(0, new, sqnum=1), new),
             (26, copied_vid(0, new, sqnum=5), new),
             (9, copied_vid(1, new, sqnum=2), new),
@@ -491,6 +413,19 @@ class Policy(unittest.TestCase):
             body = padded(leb)
             data += struct.pack("<I", peb) + vid + body
         return int(self.run_tool("layout", str(self.put("layout", bytes(data)))))
+
+
+def release_defines(slot):
+    """The per-slot build inputs the release initramfs supplies."""
+    from firmware import mtdpolicy
+
+    parts = mtdpolicy.release_policy(slot, serial=12)
+    table = ",".join(f'{{"{name}",{start},{size}}}' for name, start, size, _ in parts)
+    return [f'-DRG_SLOT="{slot}"', f"-DRG_SLOT_B={int(slot == 'b')}",
+            f'-DRG_ACTION="ab-{slot}"',
+            f"-DRG_EXPECTED_MASK={mtdpolicy.mask(parts)}",
+            f"-DRESIDENT_WRITABLE_MASK={mtdpolicy.mask(parts)}", f"-DRG_PARTS={{{table}}}",
+            '-DRG_RELEASE="12\\n' + "0" * 32 + '\\n' + slot + '\\n"']
 
 
 def ubi_crc(data):

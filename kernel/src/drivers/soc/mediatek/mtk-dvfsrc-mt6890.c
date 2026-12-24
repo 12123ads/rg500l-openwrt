@@ -18,6 +18,9 @@
 #include <linux/mod_devicetable.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#ifdef CONFIG_RG500L_THERMAL
+#include "rg500l-thermal.h"
+#endif
 
 #define MTK_SIP_VCOREFS_CONTROL		0xC2000506
 #define VCOREFS_CMD_INIT		0
@@ -163,7 +166,11 @@ static int __init mt6890_dvfsrc_start(void)
 	}
 	pr_info("mt6890-dvfsrc: INIT=0 START=0 SW_REQ=2 LEVEL_RAW=%08x\n",
 		readl(dvfsrc_base + DVFSRC_LEVEL));
+#ifdef CONFIG_RG500L_THERMAL
+	return rg500l_cpufreq_register();
+#else
 	return 0;
+#endif
 }
 late_initcall_sync(mt6890_dvfsrc_start);
 

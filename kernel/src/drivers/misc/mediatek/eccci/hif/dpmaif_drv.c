@@ -430,87 +430,6 @@ unsigned int  drv_dpmaif_dl_get_wridx(unsigned char q_num)
 	return widx;
 }
 
-#if defined(_DPMAIF_MED_SUPPORT_)
-static unsigned char med_src_dest_val[][2] = {{1,0}, {0,1}, {2,1}, {0,2}};
-static int med_dl_sw_map_cmd(unsigned char cmd_id, bool frag, unsigned char flush, unsigned int map_idx, unsigned int len)
-{
-	unsigned int cmd, tbl_size,sub_len;
-	unsigned char frag_val;
-	int count = 0;
-
-	frag_val = (frag)? 1:0;
-
-	tbl_size = DPMAIF_DL_BAT_ENTRY_SIZE;
-
-	while(len){
-		sub_len = len<=0x3ff? len: 0x3ff;
-		cmd = (map_idx&0xffff) | (sub_len<<16) | (frag_val<<27) | ((med_src_dest_val[cmd_id][1]&0x3)<<28) | (1<<31);
-
-		DPMA_WRITE_MED_BMP(MEDHW_BMP_FIFO2_SW_PUSH, cmd);
-
-		//POLL_STATUS(DPMA_READ_MED(MEDHW_BMP_FIFO2_SW_PUSH)&(1<<31));
-		while (1) {
-			if ((DPMA_READ_MED_BMP(MEDHW_BMP_FIFO2_SW_PUSH)&(1<<31)) == 0) {
-				break;
-			}
-			if (++count >= 1600000) {
-				CCCI_ERROR_LOG(0, TAG,
-					"med_dl_sw_map_cmd fail,%d, %u, %u\n", frag, map_idx, len);
-				dpmaif_ctrl->ops->dump_status(
-					DPMAIF_HIF_ID, DUMP_FLAG_REG, NULL, -1);
-				return HW_REG_TIME_OUT;
-			}
-		}
-		count = 0;
-
-		map_idx = (map_idx+sub_len)%tbl_size;
-		len = len-sub_len;
-	}
-	return 0;
-}
-
-unsigned int drv_dpmaif_dl_get_med_wridx(unsigned char q_num)
-{
-	unsigned int widx;
-
-	widx = (DPMA_READ_MED_SSR1(MEDHW_SSR1_DST_RB1_WIDX) & 0x3ffff);
-
-	return widx;
-}
-
-int drv_dpamif_med_bat_recycle_cmd(bool frag, unsigned int buf_idx, unsigned int len)
-{
-	return med_dl_sw_map_cmd(2, frag, 0, buf_idx, len);
-}
-
-unsigned int drv_dpamif_med_dl_pit_nat_release(unsigned int pit_num)
-{
-	unsigned int cmd;
-	int count = 0;
-	int ret = 0;
-
-	cmd = (pit_num&0x3ffff) | (1<<31);
-	DPMA_WRITE_MED_SSR1(MEDHW_SSR1_DST_RB1_DEC, cmd);
-
-	//POLL_STATUS(DPMA_READ_MED(MEDHW_SSR1_DST_RB1_DEC)&(1<<31));
-	while (1) {
-		if ((DPMA_READ_MED_SSR1(MEDHW_SSR1_DST_RB1_DEC)&(1<<31)) == 0) {
-			break;
-		}
-		if (++count >= 1600000) {
-			CCCI_ERROR_LOG(0, TAG,
-				"med_dl_pit_nat_release fail\n");
-			dpmaif_ctrl->ops->dump_status(
-				DPMAIF_HIF_ID, DUMP_FLAG_REG, NULL, -1);
-			return HW_REG_TIME_OUT;
-		}
-	}
-	count = 0;
-
-	return ret;
-}
-#endif
-
 #ifdef _E1_SB_SW_WORKAROUND_
 unsigned int drv_dpmaif_dl_get_pit_ridx(unsigned char q_num)
 {
@@ -1643,9 +1562,6 @@ unsigned int drv_dpmaif_ul_idle_check(void)
 int drv_dpmaif_intr_hw_init(void)
 {
 	int count = 0;
-#if defined(_DPMAIF_MED_SUPPORT_)
-	unsigned int sts;
-#endif
 #if defined(MT6297) || defined(_DPMAIF_GEN98_CODA_)
 
 	/* UL/TX interrupt init */
@@ -1690,24 +1606,11 @@ int drv_dpmaif_intr_hw_init(void)
 		}
 	}
 
-#if defined(_DPMAIF_MED_SUPPORT_)
-	/*MED dsiable DL interrupt*/
-	sts = DPMA_READ_AO_UL(NRL2_DPMAIF_AO_UL_AP_L1TIMR0);
-	sts |= AP_L1TIMR0_DL_TOP_INTM;
-	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_L1TIMR0,sts);
-
-	/* Set AP IP busy */
-	/* 1. clear dummy sts*/
-	DPMA_WRITE_PD_MISC(DPMAIF_PD_AP_IP_BUSY, 0xFFFFFFFF);
-	/* 2. mask DL/UL busy*/
-	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_DL_UL_IP_BUSY_MASK, AP_UL_IP_BUSY_MASK);
-#else
 	/* Set AP IP busy */
 	/* 1. clear dummy sts*/
 	DPMA_WRITE_PD_MISC(DPMAIF_PD_AP_IP_BUSY, 0xFFFFFFFF);
 	/* 2. set IP busy unmask*/
 	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_DL_UL_IP_BUSY_MASK, 0);
-#endif
 
 #else
 	/* UL/TX interrupt init */

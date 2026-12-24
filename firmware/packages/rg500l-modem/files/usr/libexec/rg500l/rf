@@ -1,0 +1,198 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import { cursor } from 'uci';
+
+const dir = '/tmp/rg500l/';
+const cli = 'timeout -s KILL 4 chroot /modemroot /usr/bin/mipc_wan_cli --at_cmd ';
+const ril = 'timeout -s KILL 19 chroot /modemroot /usr/bin/rg-ril plmn_set';
+const quota = '/usr/libexec/rg500l/quota ';
+const method = ARGV[0];
+let guard;
+
+function failure(error) { return { ok:false, error }; }
+
+function command(cmd, allowFailure) {
+	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!p) return null;
+	let raw = p.read(4096), rc = p.close();
+	if (raw == null || length(raw) >= 4096 || (rc !== 0 && !(allowFailure && rc === 1))) return null;
+	return raw;
+}
+
+function jsonCommand(cmd, allowFailure) {
+	let raw = command(cmd, allowFailure);
+	if (raw != null) {
+		try {
+			let data = json(raw);
+			if (type(data) == 'object' && type(data.ok) == 'bool') return data;
+		} catch {}
+	}
+	return null;
+}
+
+function at(cmd) {
+	let raw = command(cli + "'" + cmd + "'");
+	if (raw == null) return null;
+	let lines = split(trim(raw), '\n');
+	if (trim(pop(lines)) !== 'OK') return null;
+	for (let i = 0; i < length(lines); i++) {
+		lines[i] = trim(lines[i]);
+		if (match(lines[i], /^(OK$|ERROR$|\+CM[ES] ERROR:)/)) return null;
+	}
+	return lines;
+}
+
+function record(lines, prefix, pattern) {
+	let found = null;
+	for (let line in lines ?? []) {
+		if (index(line, prefix) != 0) continue;
+		if (found) return null;
+		found = match(line, pattern);
+		if (!found) return null;
+	}
+	return found;
+}
+
+function registration() {
+	let m = record(at('AT+COPS?'), '+COPS:', /^\+COPS: *([0-9])(,([0-2])(,"([^"]{0,64})"(,([0-9]{1,3}))?)?)?$/);
+	if (!m) return failure('not_reported');
+	return { ok:true, mode:(m[1] == '0' || m[1] == '1') ? int(m[1]) : null,
+		plmn:m[3] == '2' && match(m[5] ?? '', /^[0-9]{5,6}$/) ? m[5] : null,
+		act:match(m[7] ?? '', /^[0-9]{1,3}$/) ? int(m[7]) : null };
+}
+
+function cfun() {
+	let m = record(at('AT+CFUN?'), '+CFUN:', /^\+CFUN: *([0-9]{1,3})$/);
+	return m ? int(m[1]) : null;
+}
+
+function config() {
+	let u = cursor();
+	// Absolute-path loading reads the committed package without UCI deltas.
+	if (!u || !u.load('/etc/config/rg500l')) return null;
+	let flight = u.get('rg500l', 'radio', 'flight_mode') ?? '0';
+	if (flight !== '0' && flight !== '1') return null;
+	return { desired:int(flight), writable:!match(u.get('rg500l', 'mobile', 'rf') ?? '1', /^(0|false|off|no)$/) };
+}
+
+function intentCursor(directory) {
+	let u = directory ? cursor('/etc/config', directory, '') : cursor();
+	if (!u || !u.load('rg500l')) return null;
+	let pending = u.changes('rg500l'), section = u.get('rg500l', 'radio');
+	return pending && !length(pending.rg500l) && (section == null || section == 'radio') ? u : null;
+}
+
+function saveIntent(enabled) {
+	// A failed commit must not leave a pending flight change visible to
+	// the admission policy's normal cursor.
+	let tmp = fs.mkdtemp(dir + 'flight-XXXXXX');
+	if (!tmp) return false;
+	let u = intentCursor(tmp);
+	let saved = u && (u.get('rg500l', 'radio') || u.set('rg500l', 'radio', 'radio')) &&
+		u.set('rg500l', 'radio', 'flight_mode', '' + enabled) && u.commit('rg500l');
+	fs.unlink(tmp + '/rg500l');
+	fs.rmdir(tmp);
+	return !!saved;
+}
+
+function admission(result, reconcile) {
+	// netifd may start a session during reconciliation and needs at.lock.
+	guard.close();
+	guard = null;
+	let p = jsonCommand(quota + (reconcile ? 'reconcile' : 'quota'), true);
+	let same = p && p.flight_mode === result.desired;
+	result.gate = same && (p.gate == 'hold' || p.gate == 'open') ? p.gate : null;
+	result.network = same && p.ok === true && type(p.network) == 'string' ? p.network : null;
+	if (reconcile && (!same || !p.ok)) {
+		result.ok = false;
+		result.error = 'policy_unconfirmed';
+	}
+	return result;
+}
+
+function currentRestore(cfg) {
+	return cfg.desired === 1 && trim(fs.readfile(dir + 'modem.generation') ?? '') === ARGV[1];
+}
+
+function flight(cfg) {
+	let result = { ok:true, desired:cfg.desired, cfun:cfun() };
+	if (method == 'flight') {
+		if (result.cfun == null) { result.ok = false; result.error = 'not_reported'; }
+		return admission(result, false);
+	}
+	// The CFUN query can take four seconds. Recheck the committed intent
+	// and epoch before applying anything observed in that interval.
+	if (method == 'restore') {
+		let latest = config();
+		if (!latest) return failure('config');
+		if (!currentRestore(latest)) return { ok:true, desired:latest.desired };
+		if (trim(fs.readfile(dir + 'modem') ?? '') != 'ready') return failure('unavailable');
+	}
+	let enabled = method == 'restore' ? 1 : int(ARGV[1]);
+	let target = enabled ? 4 : 1;
+	if (result.cfun == null) return { ...result, ...failure('not_reported') };
+	if (enabled != cfg.desired && !intentCursor()) return { ...result, ...failure('config_pending') };
+	if (result.cfun !== target) {
+		// Interactive changes already passed the write switch. A readiness
+		// restore can only reapply committed flight mode 1 for its generation.
+		let ack = at('AT+CFUN=' + target) != null;
+		result.cfun = cfun();
+		if (!ack || result.cfun !== target) return { ...result, ...failure('unconfirmed') };
+	}
+	if (enabled != cfg.desired) {
+		let saved = saveIntent(enabled);
+		result.desired = config()?.desired ?? null;
+		if (!saved || result.desired !== enabled) return { ...result, ...failure('save_failed') };
+	}
+	result.saved = true;
+	return admission(result, true);
+}
+
+function execute() {
+	let argc = length(ARGV), line;
+	switch (method) {
+	case 'plmn': case 'flight':
+		if (argc != 1) return failure('invalid');
+		break;
+	case 'plmn_set':
+		if (argc == 2 && ARGV[1] == 'auto') line = 'auto';
+		else if (argc == 4 && ARGV[1] == 'manual' && (length(ARGV[2]) == 5 || length(ARGV[2]) == 6) &&
+		         !match(ARGV[2], /[^0-9]/) &&
+		         index(['0','7','12','13'], ARGV[3]) >= 0) line = join(' ', slice(ARGV, 1));
+		else return failure('invalid');
+		break;
+	case 'flight_set':
+		if (argc != 2 || (ARGV[1] !== '0' && ARGV[1] !== '1')) return failure('invalid');
+		break;
+	case 'restore':
+		if (argc != 2 || !match(ARGV[1], /^[0-9a-f-]{36}$/)) return failure('invalid');
+		// Default/off leaves the modem's power state alone on every boot.
+		if (config()?.desired === 0) return { ok:true, desired:0 };
+		break;
+	default: return failure('invalid');
+	}
+	guard = fs.open(dir + 'at.lock', 'a', 0600);
+	if (!guard) return failure('unavailable');
+	if (!guard.lock('xn')) return failure('busy');
+	let cfg = config();
+	if (!cfg) return failure('config');
+	if (method == 'restore' && !currentRestore(cfg)) return { ok:true, desired:cfg.desired };
+	if ((method == 'plmn_set' || method == 'flight_set') && !cfg.writable) return failure('disabled');
+	if (trim(fs.readfile(dir + 'modem') ?? '') != 'ready')
+		return method == 'flight' ? { ...failure('unavailable'), desired:cfg.desired, cfun:null } : failure('unavailable');
+	if (method == 'plmn') return registration();
+	if (method == 'plmn_set') {
+		if (!fs.access('/modemroot/usr/bin/rg-ril', 'x')) return failure('unsupported');
+		return jsonCommand("printf '%s\\n' '" + line + "' | " + ril) ??
+			{ ...failure('unconfirmed'), callback_status:null };
+	}
+	return flight(cfg);
+}
+
+let result = execute();
+if (guard) guard.close();
+printf('%J\n', result);
+// The readiness watcher can defer a contended lock. Every dispatched
+// operation, including a lost reply, consumes this readiness generation.
+if (method == 'restore' && !result.ok) exit(result.error == 'busy' ? 75 : 1);

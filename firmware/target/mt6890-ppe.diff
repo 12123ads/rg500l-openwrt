@@ -1,9 +1,10 @@
 --- a/drivers/net/ethernet/mediatek/Makefile
 +++ b/drivers/net/ethernet/mediatek/Makefile
-@@ -6,4 +6,5 @@
+@@ -6,4 +6,6 @@
  obj-$(CONFIG_NET_MEDIATEK_SOC) += mtk_eth.o
  mtk_eth-y := mtk_eth_soc.o mtk_sgmii_mt6890.o mtk_eth_path.o mtk_ppe.o mtk_ppe_debugfs.o mtk_ppe_offload.o
 +mtk_eth-y += mt6890_ppe.o
++CFLAGS_mt6890_ppe.o += -DRG500L_PPE_RESIDENT=1
  mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed.o mtk_wed_mcu.o mtk_wed_wo.o
  ifdef CONFIG_DEBUG_FS
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
@@ -186,33 +187,75 @@
 +#include <linux/mt6890_ppe.h>
  #include <linux/if_ether.h>
  #include <net/gso.h>
-@@ -409,4 +410,15 @@
+@@ -378,2 +379,28 @@
++static bool nf_flow_ppe_forward(struct nf_flowtable_ctx *ctx,
++				struct nf_flowtable *table, struct flow_offload *flow,
++				enum flow_offload_tuple_dir dir, struct sk_buff *skb)
++{
++	bool account = table->flags & NF_FLOWTABLE_COUNTER;
++	unsigned int len = skb->len;
++
++	if (ctx->offset || skb->rg_ppe_accounted || !nf_flowtable_hw_offload(table))
++		return false;
++	if (!mt6890_ppe_xmit(flow, dir, skb, account))
++		return false;
++
++	if (account)
++		nf_ct_acct_update(flow->ct, dir, len);
++	return true;
++}
++
++static void nf_flow_ppe_account(struct nf_flowtable *table, struct flow_offload *flow,
++				enum flow_offload_tuple_dir dir, struct sk_buff *skb)
++{
++	if ((table->flags & NF_FLOWTABLE_COUNTER) && !skb->rg_ppe_accounted)
++		nf_ct_acct_update(flow->ct, dir, skb->len);
++
++	skb->rg_ppe_accounted = 0;
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+@@ -409,4 +427,7 @@
  	flow_offload_refresh(flow_table, flow, false);
 +
-+	if (!ctx->offset && !skb->rg_ppe_accounted && nf_flowtable_hw_offload(flow_table)) {
-+		bool account = flow_table->flags & NF_FLOWTABLE_COUNTER;
-+		unsigned int len = skb->len;
-+
-+		if (mt6890_ppe_xmit(flow, dir, skb, account)) {
-+			if (account)
-+				nf_ct_acct_update(flow->ct, dir, len);
-+			return -EINPROGRESS;
-+		}
-+	}
++	if (nf_flow_ppe_forward(ctx, flow_table, flow, dir, skb))
++		return -EINPROGRESS;
  
  	nf_flow_encap_pop(skb, tuplehash);
  	thoff -= ctx->offset;
-@@ -426,6 +438,7 @@
+@@ -426,6 +456,5 @@
  
 -	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
-+	if ((flow_table->flags & NF_FLOWTABLE_COUNTER) && !skb->rg_ppe_accounted)
- 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
-+	skb->rg_ppe_accounted = 0;
+-		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
++	nf_flow_ppe_account(flow_table, flow, dir, skb);
  
  	return 1;
  }
 @@ -453,3 +466,5 @@
  	ret = nf_flow_offload_forward(&ctx, flow_table, tuplehash, skb);
++	if (ret == -EINPROGRESS)
++		return NF_STOLEN;
+ 	if (ret < 0)
+ 		return NF_DROP;
+@@ -705,4 +730,7 @@
+ 	flow_offload_refresh(flow_table, flow, false);
++
++	if (nf_flow_ppe_forward(ctx, flow_table, flow, dir, skb))
++		return -EINPROGRESS;
+ 
+ 	nf_flow_encap_pop(skb, tuplehash);
+ 	skb_set_transport_header(skb, sizeof(*ip6h));
+@@ -719,6 +753,5 @@
+ 
+-	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+-		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
++	nf_flow_ppe_account(flow_table, flow, dir, skb);
+ 
+ 	return 1;
+ }
+@@ -762,3 +791,5 @@
+ 	ret = nf_flow_offload_ipv6_forward(&ctx, flow_table, tuplehash, skb);
 +	if (ret == -EINPROGRESS)
 +		return NF_STOLEN;
  	if (ret < 0)

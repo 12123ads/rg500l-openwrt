@@ -1,0 +1,7 @@
+{
+  "rg500l-lan-speed": {
+    "description": "Configure the native LAN speed test endpoint",
+    "read": { "ubus": { "network.interface.lan": ["status"] }, "uci": ["librespeed-go"] },
+    "write": { "uci": ["librespeed-go"] }
+  }
+}

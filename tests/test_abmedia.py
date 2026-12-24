@@ -5,8 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import WORK, abmedia, ubi, upgrade
-from firmware.sim import expanded
+from firmware import WORK, abmedia, persistcheck as pc, ubi, upgrade
 
 
 class ReleaseMedia(unittest.TestCase):
@@ -14,10 +13,28 @@ class ReleaseMedia(unittest.TestCase):
         for blocks in (23, 33):
             with self.assertRaises(ValueError):
                 abmedia.template(b"", "a", blocks)
-        with self.assertRaises(ValueError):
-            expanded.prepare_release(b"", bytes(33 * ubi.LEB))
-        with self.assertRaises(ValueError):
-            expanded.prepare(b"", bytes(25 * ubi.LEB))
+        for blocks in (23, 33):
+            with self.assertRaises(ValueError):
+                abmedia.layout(bytes(blocks * ubi.LEB))
+
+    def test_atomic_layout_boundary(self):
+        """Fresh tables are valid Linux atomic copies, not just accepted bytes."""
+        volume = bytes(24 * ubi.LEB)
+        media = abmedia.layout(volume)
+        self.assertEqual(len(media), 2 * ubi.PEB)
+        sequences = []
+        for lnum in range(2):
+            peb = media[lnum * ubi.PEB:(lnum + 1) * ubi.PEB]
+            vid = peb[ubi.PAGE:ubi.PAGE + 64]
+            table = peb[2 * ubi.PAGE:]
+            self.assertEqual(pc._ec_header(peb, lnum), abmedia._sequence(volume))
+            self.assertEqual((vid[6], vid[7]), (1, pc.LAYOUT_COMPAT))
+            vol, index, sqnum = pc._vid_header(vid, table, lnum, installed=True)
+            self.assertEqual((vol, index), (ubi.LAYOUT, lnum))
+            self.assertEqual(int.from_bytes(table[:4], "big"), 24)
+            sequences.append(sqnum)
+        # Small non-zero sequence numbers keep the global counter far from wrap.
+        self.assertEqual(sequences, [1, 2])
 
     def test_real_media(self):
         with tempfile.TemporaryDirectory(dir=WORK) as name:

@@ -65,7 +65,7 @@ def payload(volume):
 
 
 def original(slot, original_dir=PRIVATE / "original"):
-    from kernel.trial import B_VOLUME
+    from .fullimage import B_VOLUME
     index, expected = {"a": (29, A_VOLUME), "b": (42, B_VOLUME)}[slot]
     volume = root_volume((original_dir / f"mtd{index}").read_bytes())
     sig = (original_dir / f"mtd{index-1}").read_bytes()

@@ -39,11 +39,9 @@
 #include "ccci_platform.h"
 #include "md_sys1_platform.h"
 #include "modem_reg_base.h"
+#include "modem_secure_base.h"
 #include "ccci_debug.h"
 #include <linux/syscore_ops.h>
-#ifndef M2_SERIAL_PRODUCT
-#include "hif/ccci_hif_cldma.h"
-#endif
 #if (MD_GENERATION >= 6293)
 #include "hif/ccci_hif_ccif.h"
 #endif
@@ -183,25 +181,6 @@ static void md_cd_exception(struct ccci_modem *md, enum HIF_EX_STAGE stage)
 #else
 static void md_cd_ccif_delayed_work(struct ccci_modem *md)
 {
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	if (md->hif_flag & (1<<CLDMA_HIF_ID))  {
-		/* stop CLDMA, we don't want to get CLDMA IRQ when MD is
-		 * resetting CLDMA after it got cleaq_ack
-		 */
-		cldma_stop(CLDMA_HIF_ID);
-		CCCI_NORMAL_LOG(md->index, TAG,
-			"%s: stop cldma done\n", __func__);
-		/*dump rxq after cldma stop to avoid race condition*/
-		ccci_hif_dump_status(1 << CLDMA_HIF_ID, DUMP_FLAG_QUEUE_0_1,
-			1 << IN);
-		CCCI_NORMAL_LOG(md->index, TAG,
-			"%s: dump queue0-1 done\n", __func__);
-		md_cldma_hw_reset(md->index);
-		CCCI_NORMAL_LOG(md->index, TAG,
-			"%s: hw reset done\n", __func__);
-		md_cd_clear_all_queue(CLDMA_HIF_ID, IN);
-	}
-#endif
 #if (MD_GENERATION >= 6293)
 	md_ccif_switch_ringbuf(CCIF_HIF_ID, RB_EXP);
 	md_ccif_reset_queue(CCIF_HIF_ID, 0);
@@ -233,18 +212,6 @@ static void md_cd_exception(struct ccci_modem *md, enum HIF_EX_STAGE stage)
 			CCCI_ERROR_LOG(md->index, TAG,
 				"MD found wrong sequence number\n");
 		}
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-		if (md->hif_flag & (1<<CLDMA_HIF_ID))  {
-			CCCI_ERROR_LOG(md->index, TAG,
-				"dump cldma on ccif hs0\n");
-			ccci_hif_dump_status(1 << CLDMA_HIF_ID,
-				DUMP_FLAG_CLDMA, -1);
-			/* disable CLDMA except un-stop queues */
-			cldma_stop_for_ee(CLDMA_HIF_ID);
-			/* purge Tx queue */
-			md_cd_clear_all_queue(CLDMA_HIF_ID, OUT);
-		}
-#endif
 		ccci_hif_md_exception(md->hif_flag, stage);
 		/* Rx dispatch does NOT depend on queue index
 		 * in port structure, so it still can find right port.
@@ -261,10 +228,6 @@ static void md_cd_exception(struct ccci_modem *md, enum HIF_EX_STAGE stage)
 		break;
 	case HIF_EX_ALLQ_RESET:
 		md->per_md_data.is_in_ee_dump = 1;
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-		if (md->hif_flag & (1<<CLDMA_HIF_ID))
-			md_cd_ccif_allQreset_work(CLDMA_HIF_ID);
-#endif
 		ccci_hif_md_exception(md->hif_flag, stage);
 		break;
 	default:
@@ -414,25 +377,10 @@ static int ccci_md_hif_start(struct ccci_modem *md, int stage)
 				md_info->ap_ccif_base, md_info->md_ccif_base);
 #endif
 		}
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-		if (md->hif_flag & (1 << CLDMA_HIF_ID)) {
-			/* 2. clearring buffer, just in case */
-			md_cd_clear_all_queue(CLDMA_HIF_ID, OUT);
-			md_cd_clear_all_queue(CLDMA_HIF_ID, IN);
-			md_cldma_hw_reset(md->index);
-		}
-#endif
 		break;
 	case 2:
 		if (md->hif_flag & (1 << CCIF_HIF_ID))
 			ccif_enable_irq(md);
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-		if (md->hif_flag & (1 << CLDMA_HIF_ID)) {
-			/* 8. start CLDMA */
-			cldma_reset(CLDMA_HIF_ID);
-			cldma_start(CLDMA_HIF_ID);
-		}
-#endif
 		break;
 	default:
 		break;
@@ -448,6 +396,7 @@ int __weak md_start_platform(struct ccci_modem *md)
 
 static int md_cd_start(struct ccci_modem *md)
 {
+	struct arm_smccc_res remap;
 	int ret = 0;
 
 	if (md->per_md_data.config.setting & MD_SETTING_FIRST_BOOT) {
@@ -491,6 +440,14 @@ static int md_cd_start(struct ccci_modem *md)
 #endif
 
 	ccci_md_hif_start(md, 1);
+	/* Stock publishes the already-configured remap words to PCCIF1
+	 * after CCIF reset, on both first and subsequent modem starts.
+	 * The installed BL31 implements selector 8; it does not change
+	 * the hardware remap registers or wait for a modem acknowledgment. */
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_HW_REMAP_SYNC,
+			0, 0, 0, 0, 0, 0, &remap);
+	CCCI_BOOTUP_LOG(md->index, TAG,
+		"sync hw remap config in pccif1: 0x%lx\n", remap.a0);
 	/* 4. power on modem, do NOT touch MD register before this */
 	ret = md_cd_power_on(md);
 	if (ret) {
@@ -611,7 +568,6 @@ static int md_cd_pre_stop(struct ccci_modem *md, unsigned int stop_type)
 						mdss_dbg->size);
 					}
 					md_cd_dump_debug_register(md);
-					/* cldma_dump_register(CLDMA_HIF_ID);*/
 #if defined(CONFIG_MTK_AEE_FEATURE)
 					aed_md_exception_api(
 					mdss_dbg->base_ap_view_vir,
@@ -648,7 +604,6 @@ static int md_cd_pre_stop(struct ccci_modem *md, unsigned int stop_type)
 			}
 
 			md_cd_dump_debug_register(md);
-			/* cldma_dump_register(CLDMA_HIF_ID);*/
 #if defined(CONFIG_MTK_AEE_FEATURE)
 			aed_md_exception_api(NULL, 0, NULL, 0,
 				"WDT IRQ occur.", DB_OPT_DEFAULT);
@@ -679,10 +634,6 @@ static int md_cd_stop(struct ccci_modem *md, unsigned int stop_type)
 		stop_type == MD_FLIGHT_MODE_ENTER ? 100 : 0);
 	CCCI_NORMAL_LOG(md->index, TAG,
 		"modem is power off done, %d\n", ret);
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	if (md->hif_flag & (1<<CLDMA_HIF_ID))
-		md_cldma_clear(CLDMA_HIF_ID);
-#endif
 	/* ACK CCIF for MD. while entering flight mode,
 	 * we may send something after MD slept
 	 */
@@ -892,41 +843,12 @@ static void config_ap_runtime_data_v2_1(struct ccci_modem *md,
 	ap_feature->tail_pattern = AP_FEATURE_QUERY_PATTERN;
 }
 
-#if (MD_GENERATION <= 6292)
-static struct sk_buff *md_cd_init_rt_header(struct ccci_modem *md,
-	int packet_size, unsigned int tx_ch, int skb_from_pool)
-{
-	struct ccci_header *ccci_h;
-	struct sk_buff *skb = NULL;
-
-	skb = ccci_alloc_skb(packet_size, skb_from_pool, 1);
-	CCCI_BOOTUP_LOG(md->index, TAG,
-		"runtime feature skb size: 0x%x\n", packet_size);
-
-	if (!skb)
-		return NULL;
-	ccci_h = (struct ccci_header *)skb->data;
-
-	/*header */
-	ccci_h->data[0] = 0x00;
-	ccci_h->data[1] = packet_size;
-	ccci_h->reserved = MD_INIT_CHK_ID;
-	ccci_h->channel = tx_ch;
-
-	return skb;
-}
-#endif
-
 static int md_cd_send_runtime_data_v2(struct ccci_modem *md,
 	unsigned int tx_ch, unsigned int txqno, int skb_from_pool)
 {
 	int packet_size;
-#if (MD_GENERATION <= 6292)
-	struct sk_buff *skb = NULL;
-#endif
 	struct ap_query_md_feature *ap_rt_data;
 	struct ap_query_md_feature_v2_1 *ap_rt_data_v2_1;
-	int ret;
 
 	if (md->runtime_version < AP_MD_HS_V2) {
 		CCCI_ERROR_LOG(md->index, TAG,
@@ -938,35 +860,19 @@ static int md_cd_send_runtime_data_v2(struct ccci_modem *md,
 	if (md->multi_md_mpu_support) {
 		packet_size = sizeof(struct ap_query_md_feature_v2_1) +
 			sizeof(struct ccci_header);
-#if (MD_GENERATION <= 6292)
-		skb = md_cd_init_rt_header(md, packet_size, tx_ch,
-				skb_from_pool);
-		ap_rt_data_v2_1 =
-			(struct ap_query_md_feature_v2_1 *)(skb->data +
-			sizeof(struct ccci_header));
-#else
 		ap_rt_data_v2_1 = (struct ap_query_md_feature_v2_1 *)
 			ccif_hif_fill_rt_header(CCIF_HIF_ID, packet_size,
 			tx_ch, txqno);
-#endif
 		memset_io(ap_rt_data_v2_1, 0,
 			sizeof(struct ap_query_md_feature_v2_1));
 		config_ap_runtime_data_v2_1(md, ap_rt_data_v2_1);
 		dump_runtime_data_v2_1(md, ap_rt_data_v2_1);
 	} else {
-		/* infactly, 6292 should not be this else condition */
 		packet_size = sizeof(struct ap_query_md_feature) +
 			sizeof(struct ccci_header);
-#if (MD_GENERATION <= 6292)
-		skb = md_cd_init_rt_header(md, packet_size, tx_ch,
-			skb_from_pool);
-		ap_rt_data = (struct ap_query_md_feature *)(skb->data +
-			sizeof(struct ccci_header));
-#else
 		ap_rt_data = (struct ap_query_md_feature *)
 			ccif_hif_fill_rt_header(CCIF_HIF_ID, packet_size,
 			tx_ch, txqno);
-#endif
 		memset_io(ap_rt_data, 0, sizeof(struct ap_query_md_feature));
 		config_ap_runtime_data_v2(md, ap_rt_data);
 		dump_runtime_data_v2(md, ap_rt_data);
@@ -974,14 +880,7 @@ static int md_cd_send_runtime_data_v2(struct ccci_modem *md,
 
 	md_cd_smem_sub_region_init(md);
 
-#if (MD_GENERATION <= 6292)
-	skb_put(skb, packet_size);
-	ret = ccci_hif_send_skb(CLDMA_HIF_ID, txqno, skb,
-		skb_from_pool, 1);
-#else
-	ret = md_ccif_send(CCIF_HIF_ID, H2D_SRAM);
-#endif
-	return ret;
+	return md_ccif_send(CCIF_HIF_ID, H2D_SRAM);
 }
 
 static int md_cd_force_assert(struct ccci_modem *md, enum MD_COMM_TYPE type)
@@ -1327,7 +1226,7 @@ static ssize_t md_cd_dump_show(struct ccci_modem *md, char *buf)
 	int count = 0;
 
 	count = snprintf(buf, 256,
-		"support: ccif cldma register smem image layout\n");
+		"support: ccif register smem image layout\n");
 	return count;
 }
 
@@ -1342,10 +1241,6 @@ static ssize_t md_cd_dump_store(struct ccci_modem *md,
 		if (strncmp(buf, "ccif", count - 1) == 0)
 			ccci_hif_dump_status(1 << CCIF_HIF_ID,
 				DUMP_FLAG_CCIF_REG | DUMP_FLAG_CCIF, NULL, 0);
-		if ((strncmp(buf, "cldma", count - 1) == 0) &&
-			(md->hif_flag&(1<<CLDMA_HIF_ID)))
-			ccci_hif_dump_status(1 << CLDMA_HIF_ID,
-				DUMP_FLAG_CLDMA, NULL, -1);
 		if (strncmp(buf, "register", count - 1) == 0)
 			md->ops->dump_info(md, DUMP_FLAG_REG, NULL, 0);
 		if (strncmp(buf, "smem_exp", count-1) == 0)
@@ -1380,7 +1275,7 @@ static ssize_t md_cd_control_show(struct ccci_modem *md, char *buf)
 	int count = 0;
 
 	count = snprintf(buf, 256,
-		"support: cldma_reset cldma_stop ccif_assert md_type trace_sample\n");
+		"support: ccif_assert md_type\n");
 	return count;
 }
 
@@ -1388,26 +1283,6 @@ static ssize_t md_cd_control_store(struct ccci_modem *md,
 	const char *buf, size_t count)
 {
 	int size = 0;
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	if (md->hif_flag&(1<<CLDMA_HIF_ID)) {
-		if (strncmp(buf, "cldma_reset", count - 1) == 0) {
-			CCCI_NORMAL_LOG(md->index, TAG, "reset CLDMA\n");
-			md_cd_lock_cldma_clock_src(1);
-			cldma_stop(CLDMA_HIF_ID);
-			md_cd_clear_all_queue(CLDMA_HIF_ID, OUT);
-			md_cd_clear_all_queue(CLDMA_HIF_ID, IN);
-			cldma_reset(CLDMA_HIF_ID);
-			cldma_start(CLDMA_HIF_ID);
-			md_cd_lock_cldma_clock_src(0);
-		}
-		if (strncmp(buf, "cldma_stop", count - 1) == 0) {
-			CCCI_NORMAL_LOG(md->index, TAG, "stop CLDMA\n");
-			md_cd_lock_cldma_clock_src(1);
-			cldma_stop(CLDMA_HIF_ID);
-			md_cd_lock_cldma_clock_src(0);
-		}
-	}
-#endif
 	if (strncmp(buf, "ccif_assert", count - 1) == 0) {
 		CCCI_NORMAL_LOG(md->index, TAG,
 			"use CCIF to force MD assert\n");
@@ -1436,14 +1311,6 @@ static ssize_t md_cd_control_store(struct ccci_modem *md,
 		 * CCCI_MD_MSG_STORE_NVRAM_MD_TYPE, 0);
 		 */
 	}
-#ifdef CONFIG_MTK_ECCCI_CLDMA
-	size = strlen("trace_sample=");
-	if (strncmp(buf, "trace_sample=", size) == 0) {
-		trace_sample_time = (buf[size] - '0') * 100000000;
-		CCCI_NORMAL_LOG(md->index, TAG,
-			"trace_sample_time %u\n", trace_sample_time);
-	}
-#endif
 	size = strlen("md_dbg_dump=");
 	if (strncmp(buf, "md_dbg_dump=", size)
 		== 0 && size < count - 1) {

@@ -2,9 +2,9 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 
 const source = readFileSync(process.argv[2], 'utf8');
-const { regions, verifyFiles, expected, layout } = Function('window',
-	source.split('return view.extend')[0].replace("const readSlots = rpc.declare", "const readSlots = Boolean") +
-	'return {regions,verifyFiles,expected,layout};')({crypto:globalThis.crypto});
+const { regions, verifyFiles, expected, layout } = Function('window', 'rpc',
+	source.split('return view.extend')[0] +
+	'return {regions,verifyFiles,expected,layout};')({crypto:globalThis.crypto}, { declare: () => async () => ({}) });
 
 const a = { action:'resident',automatic_confirm:false,fallback:'original-b',writable:[3,29] };
 const b = { action:'peer-trial',confirmable:false,fallback:'a',timeout_s:300,
@@ -40,25 +40,45 @@ await assert.rejects(verifyFiles([new File([],files[0].name),...files.slice(1)],
 // Exercise the LuCI render and refresh callbacks with a minimal element tree.
 function element(tag, attrs, children = []) {
 	return {
-		tag, attrs, children,
+		tag, attrs, children, dataset:{}, textContent:'',
 		appendChild(child) { children.push(child); },
-		replaceChildren() { children.length = 0; },
+		replaceChildren(...next) { children.splice(0, children.length, ...next); },
 		addEventListener(event, listener) { this[event] = listener; },
-		toString() { return children.join(' '); }
+		toString() { return this.textContent || children.join(' '); }
 	};
 }
 let current;
-const view = Function('view', 'rpc', 'E', source)({ extend: v => v }, {
-	declare: spec => {
-		assert.equal(spec.method, 'status');
-		return async () => current;
+const queries = [];
+const view = Function('view', 'rpc', 'E', 'L', source)({ extend: v => v }, {
+	declare: spec => async () => {
+		queries.push(spec.method);
+		switch (spec.method) {
+		case 'status': return current;
+		case 'access': return true;
+		case 'info': return {ok:true,model:'Module-EU',revision:'Candidate version'};
+		case 'imei': return {ok:true,imei:'100000000000009'};
+		default: throw Error(spec.method);
+		}
 	}
-}, element);
+}, element, { url: (...segments) => '/'+segments.join('/') });
 const release = { result:'ok', model:8, active:'a', state:'confirmed', control:'0f0101000e000100',
 	serial:9, batch:'ab'.repeat(16), phase:'complete', reason:'', matched_pairs:null, evidence:'receipt',
 	trust:'verified', pair:null, online_upgrade:false };
 const page = view.render(release);
 const refresh = page.children.find(child => child.tag === 'button');
+await Promise.resolve();
+const moduleSection = page.children.find(e => e.tag === 'section');
+assert(moduleSection && !queries.includes('info') && !queries.includes('imei'));
+const infoButton = moduleSection.children.find(e => e.tag === 'p' && e.children.some(x => x.tag === 'button')).children[0];
+await infoButton.click();
+assert.match(String(moduleSection), /Module-EU/);
+assert(!queries.includes('imei'));
+const idButton = moduleSection.children.find(e => e.tag === 'button');
+await idButton.click();
+assert.match(String(moduleSection), /100000000000009/);
+await idButton.click();
+assert.doesNotMatch(String(moduleSection), /100000000000009/);
+assert.equal(queries.filter(q => q === 'imei').length,1);
 assert.match(String(page), /清单签名已验证.*未回读.*双槽启动与同步事务已完成/);
 assert.doesNotMatch(String(page), /原 B|候选文件|16 对|未完成/);
 async function change(value, expected) {

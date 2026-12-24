@@ -186,7 +186,7 @@ static int record_ok(const unsigned char h[4][32], unsigned serial, unsigned act
 static void layout(unsigned i,const struct ab_live *l)
 {
     char dev[32];
-    int writable=ab_partition_writable(i,regions[i].name,l->active,l->serial,l->rollback);
+    int writable=ab_partition_writable(i,regions[i].name,l->active);
     snprintf(dev,sizeof(dev),"90:%u",2*i);
     property(i,"dev",dev);
     property(i,"name",regions[i].name);
@@ -219,7 +219,7 @@ static int release_info(struct ab_live *l,const char *s)
 {
     char buf[64],slot;
     if (sscanf(s,"%10u\n%32[0123456789abcdef]\n%c",&l->serial,l->batch,&slot)!=3 ||
-        l->serial<8 || l->serial>INT_MAX || strlen(l->batch)!=32 ||
+        l->serial<10 || l->serial>INT_MAX || strlen(l->batch)!=32 ||
         (slot!='a' && slot!='b')) return 0;
     l->active=slot=='b';
     snprintf(buf,sizeof(buf),"%u\n%s\n%c\n",l->serial,l->batch,slot);
@@ -267,28 +267,22 @@ static void live_read(struct ab_live *l)
 {
     char buf[4096],action[32],path[128];
     struct timespec now;
-    /* A timer can fire before fstools pivots. Require the actual read-only
-     * ubiblock device in either location, never a writable /etc fallback. */
     struct statvfs fs;
     struct stat dev,root;
-    CHECK(!lstat("/dev/ubiblock0_0",&dev) && S_ISBLK(dev.st_mode) && !stat("/",&root));
-    int early=root.st_dev==dev.st_rdev;
-    const char *rom=early?"/":"/rom";
-    CHECK(!lstat(rom,&root) && S_ISDIR(root.st_mode) && root.st_dev==dev.st_rdev &&
-          !statvfs(rom,&fs) && (fs.f_flag & ST_RDONLY));
-    if (!early)
-        TEXT("/tmp/sysinfo/board_name","cyber,rg500l-eu-aa");
+    CHECK(!lstat("/dev/ubiblock0_0",&dev) && S_ISBLK(dev.st_mode));
+    CHECK(!lstat("/rom",&root) && S_ISDIR(root.st_mode) && root.st_dev==dev.st_rdev &&
+          !statvfs("/rom",&fs) && (fs.f_flag & ST_RDONLY));
+    TEXT("/tmp/sysinfo/board_name","cyber,rg500l-eu-aa");
     PROP(DT "model","MediaTek evb6890v1_64_cpe");
     unit();
-    TEXT((early?"/etc/rg500l/model":"/rom/etc/rg500l/model"),"cellular\ngeneric\n8");
-    size_t n=read_small(early?"/etc/rg500l/release":"/rom/etc/rg500l/release",buf,sizeof(buf));
+    TEXT("/rom/etc/rg500l/model","cellular\ngeneric\n8");
+    size_t n=read_small("/rom/etc/rg500l/release",buf,sizeof(buf));
     CHECK(n==strlen(buf) && release_info(l,buf));
     line("/proc/cmdline",buf,sizeof(buf));
     CHECK(command_ok(buf,l->active));
     n=read_small(CHOSEN "rg500l,action",action,sizeof(action));
     CHECK(n==strlen(action)+1);
-    l->rollback=!strcmp(action,"ab-rollback");
-    CHECK(l->rollback ? !l->active && l->serial==8 : !strcmp(action,l->active?"ab-b":"ab-a"));
+    CHECK(!strcmp(action,l->active?"ab-b":"ab-a"));
     selectors(CHOSEN,NULL);
     selectors(NAND,action);
     snprintf(path,sizeof(path),NAND "rg500l,%s",action);
@@ -301,7 +295,6 @@ static void live_read(struct ab_live *l)
     strcpy(l->state,buf);
     CHECK(!clock_gettime(CLOCK_BOOTTIME,&now) && now.tv_sec>=0 && now.tv_sec<=UINT_MAX);
     l->uptime=now.tv_sec;
-    CHECK(!early || (l->uptime>=300 && !strcmp(l->state,"pending")));
     expect(UBI "ubi0/mtd_num",l->active?"42\n":"29\n",3);
     control(l);
 }
@@ -342,7 +335,7 @@ enum probe { LIVE, SEED, SERVICES, DOWNLOAD };
 
 static void verify_seed(const struct ab_live *l,const struct ab_release *r)
 {
-    CHECK(l->active<2 && !l->rollback && l->serial==r->serial && !strcmp(l->batch,r->batch));
+    CHECK(l->active<2 && r->version==2 && l->serial==r->serial && !strcmp(l->batch,r->batch));
     geometry(l);
     const struct ab_slot *s=&r->slots[l->active];
     char buf[32],identity[64];
@@ -366,7 +359,7 @@ static void verify_seed(const struct ab_live *l,const struct ab_release *r)
 static int download_ok(const struct ab_live *l)
 {
     const char *a=l->control+8*l->active,*b=l->control+8*(1-l->active);
-    return !l->rollback && !strcmp(l->state,"confirmed") && l->uptime>300 &&
+    return l->serial>=10 && !strcmp(l->state,"confirmed") && l->uptime>300 &&
            !memcmp(a,"0f0",3) && a[3]>='0' && a[3]<='4' && !memcmp(a+4,"0100",4) &&
            !memcmp(b,"0e0",3) && b[3]>='0' && b[3]<='3' && !memcmp(b+4,"0100",4);
 }
@@ -429,10 +422,21 @@ static void adb(void)
     }
 }
 
+static const char *checked_adb(void)
+{
+    struct stat st;
+    if (!lstat("/tmp/rg500l/adbd.pid",&st)) {
+        adb();
+        return "1";
+    }
+    CHECK(errno==ENOENT);
+    return "0";
+}
+
 static void services(const struct ab_live *l)
 {
     char sha[65];
-    CHECK(!l->rollback);
+    CHECK(l->serial>=10);
     expect("/tmp/rg500l/management-ready","",0);
     absent("/etc/rg500l-restore");
     absent("/etc/rg500l-restore.running");
@@ -440,7 +444,7 @@ static void services(const struct ab_live *l)
     absent("/tmp/sysupgrade.tgz");
     absent("/tmp/rg500l-confirm-failed");
     CHECK(!ab_capture(sha));
-    adb();
+    const char *adb_on=checked_adb();
     unsigned ports=0;
     sockets("/proc/net/tcp",&ports);
     sockets("/proc/net/tcp6",&ports);
@@ -454,8 +458,29 @@ static void services(const struct ab_live *l)
         "cd /sys/kernel/config/usb_gadget/rg\n"
         "read -r udc < UDC\n"
         "test -n \"$udc\" && test -d \"/sys/class/udc/$udc\" || exit 1\n"
-        "test -L configs/c.1/ffs.adb\n"
-        "test -L configs/c.1/ecm.usb0\n"
+        "want_adb=$(uci -q get rg_ports.usb.adb || echo 1)\n"
+        "test \"$want_adb\" = \"$1\"\n"
+        "case \"$want_adb\" in\n"
+        "  1) test -L configs/c.1/ffs.adb && test -s /tmp/rg500l/adbd.pid || exit 1;;\n"
+        "  0) test ! -d functions/ffs.adb && test ! -e /tmp/rg500l/adbd.pid || exit 1\n"
+        "     if grep -q ' /dev/usb-ffs/adb functionfs ' /proc/mounts || pidof adbd adbd_usb; then exit 1; fi;;\n"
+        "  *) exit 1;;\n"
+        "esac\n"
+        "mode=$(uci -q get rg_ports.usb.mode || echo ecm)\n"
+        "case \"$mode\" in ecm|ncm|rndis) ;; *) exit 1;; esac\n"
+        "for net in ecm ncm rndis; do\n"
+        "  if test \"$net\" = \"$mode\"; then\n"
+        "    test \"$(readlink -f configs/c.1/$net.usb0)\" = \"$PWD/functions/$net.usb0\"\n"
+        "    test \"$(cat functions/$net.usb0/ifname)\" = usb0\n"
+        "  else test ! -L configs/c.1/$net.usb0; fi\n"
+        "done\n"
+        "test \"$(uci -q get network.usb.device)\" = usb0\n"
+        "ip link show dev usb0\n"
+        "if test \"$(cat /sys/class/udc/$udc/state)\" = configured; then\n"
+        "  state=$(ubus -t 3 call network.interface.usb status)\n"
+        "  test \"$(jsonfilter -s \"$state\" -e '@.l3_device')\" = usb0\n"
+        "  test -n \"$(jsonfilter -s \"$state\" -e '@[\"ipv4-address\"][0].address')\"\n"
+        "fi\n"
         "ubus -t 3 call system board\n"
         "for name in dropbear uhttpd; do\n"
         "  reply=$(ubus -t 3 call service list \"{\\\"name\\\":\\\"$name\\\"}\")\n"
@@ -477,7 +502,7 @@ static void services(const struct ab_live *l)
         "test \"$actual\" = \"$expected\"\n"
         "log=$(dmesg)\n"
         "if echo \"$log\" | grep -Ei 'kernel panic|(^|[^[:alnum:]_])Oops:|BUG:|UBIFS error|UBI error|I/O error|uncorrectable ECC'; then exit 1; fi\n";
-    execle("/rom/bin/sh","sh","-c",script,(char *)NULL,
+    execle("/rom/bin/sh","sh","-c",script,"rg-services",adb_on,(char *)NULL,
            (char *[]){"PATH=/rom/bin:/rom/sbin:/rom/usr/bin:/rom/usr/sbin","LC_ALL=C",NULL});
     _exit(1);
 }

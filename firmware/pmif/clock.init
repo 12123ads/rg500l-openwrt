@@ -4,6 +4,16 @@ START=11
 EXTRA_COMMANDS="check"
 EXTRA_HELP="        check    Compare RTC to UTC without setting either clock"
 
+rg_clock_bank() {
+    local action mtd
+    action=$(tr -d '\000' < /proc/device-tree/chosen/rg500l,action) &&
+        read -r mtd < /sys/class/ubi/ubi0/mtd_num || return 1
+    case "$action:$mtd" in
+        resident:29|ab-a:29|ab-b:42) printf '%s\n' "$action" ;;
+        *) return 1 ;;
+    esac
+}
+
 rg_clock_ready() {
     local seconds rest daemon routes header
     read -r seconds rest </proc/uptime || return 1
@@ -11,7 +21,7 @@ rg_clock_ready() {
     case "$seconds" in ''|*[!0-9]*) return 1 ;; esac
     [ "$seconds" -lt 120 ] && [ -f /tmp/rg500l/management-ready ] &&
         [ "$(cat /tmp/rg500l-resident-state)" = confirmed ] &&
-        [ "$(cat /sys/class/ubi/ubi0/mtd_num)" = 29 ] &&
+        rg_clock_bank >/dev/null &&
         [ ! -e /tmp/rg500l-rtc-applied ] && [ ! -L /tmp/rg500l-rtc-applied ] || return 1
     # Before the IPv4 main table exists procfs can be entirely empty.
     routes=$(wc -l </proc/net/route) || return 1
@@ -21,18 +31,25 @@ rg_clock_ready() {
         *) return 1 ;;
     esac
     command -v pidof >/dev/null || return 1
-    for daemon in netifd ntpd chronyd sysntpd; do
+    if [ -r /proc/net/ipv6_route ]; then
+        awk 'NF && $NF != "lo" {exit 1}' /proc/net/ipv6_route || return 1
+    fi
+    for daemon in netifd ntpd chronyd sysntpd netagent adbd_usb; do
         if pidof "$daemon" >/dev/null; then return 1; fi
     done
 }
 
 rg_clock_read() {
-    local rtc name epoch
+    local rtc name epoch driver
     rtc=/sys/class/rtc/rtc0
-    [ "$(readlink -f "$rtc/device/driver")" = /sys/bus/platform/drivers/rg500l-rtc-ro ] &&
-        read -r name <"$rtc/name" &&
-        [ "$name" = 'rg500l-rtc-ro 10026000.spmi:mt6330:mt6330rtc' ] &&
-        read -r epoch <"$rtc/since_epoch" || return 1
+    read -r name <"$rtc/name" && driver=$(readlink -f "$rtc/device/driver") || return 1
+    if [ "$driver" = /sys/bus/platform/drivers/rg500l-mt6330-rtc ]; then
+        [ "$name" = 'rg500l-mt6330-rtc 10026000.spmi:mt6330:mt6330rtc' ] || return 1
+    else
+        [ "$driver" = /sys/bus/platform/drivers/rg500l-rtc-ro ] &&
+            [ "$name" = 'rg500l-rtc-ro 10026000.spmi:mt6330:mt6330rtc' ] || return 1
+    fi
+    read -r epoch <"$rtc/since_epoch" || return 1
     case "$epoch" in *[!0-9]*|0*) return 1 ;; ??????????) ;; *) return 1 ;; esac
     [ "$epoch" -ge 1797201928 ] && [ "$epoch" -le 3976214399 ] || return 1
     printf '%s\n' "$epoch"
@@ -56,12 +73,19 @@ rg_clock_compare() {
     fi
     [ "$1" = boot ] && rg_clock_ready || return 1
     if [ "$gap" -le 2 ]; then
+        if [ "$gap" -ge -2 ] && [ -x /usr/libexec/rg-schedule ]; then
+            /usr/libexec/rg-schedule rtc || logger -t rg-rtc 'schedule clock trust unavailable'
+        fi
         logger -t rg-rtc "kept system UTC, delta_s=$gap"
         return 0
     fi
     mkdir /tmp/rg500l-rtc-applied || return 1
     now=$(date -u +%s) && [ "$((second - now))" -gt 2 ] || return 1
     date -u -s "@$second" >/dev/null || return 1
+    printf 'system_before=%s\nrtc_epoch=%s\n' "$now" "$second" > /tmp/rg500l-rtc-applied/receipt
+    if [ -x /usr/libexec/rg-schedule ]; then
+        /usr/libexec/rg-schedule rtc || logger -t rg-rtc 'schedule clock trust unavailable'
+    fi
     logger -t rg-rtc "advanced system UTC from MT6330, delta_s=$gap"
 }
 
@@ -72,7 +96,12 @@ check() {
 boot() (
     umask 077
     rg_clock_ready || exit 0
-    [ -x /etc/init.d/rg-observe ] && /etc/init.d/rg-observe enabled &&
-        /etc/init.d/rg-observe prepare_rtc && rg_clock_compare boot ||
-        logger -t rg-rtc 'offline clock unavailable, keep system time'
+    if [ "$(rg_clock_bank)" = resident ]; then
+        [ -x /etc/init.d/rg-observe ] && /etc/init.d/rg-observe enabled &&
+            /etc/init.d/rg-observe prepare_rtc || {
+            logger -t rg-rtc 'legacy RTC provider unavailable'
+            exit 0
+        }
+    fi
+    rg_clock_compare boot || logger -t rg-rtc 'offline clock unavailable, keep system time'
 )

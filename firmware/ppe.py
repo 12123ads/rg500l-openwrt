@@ -1,6 +1,7 @@
 """Decode one saved rg_ppe, rg_ppe_probe or rg_ppe_verify sample offline. No packet generation."""
 import argparse
 import json
+from ipaddress import IPv6Address
 import re
 import sys
 
@@ -18,10 +19,14 @@ def fields(line, names):
     values = {}
     for item, name in zip(items, names, strict=True):
         label, sep, value = item.partition("=")
-        require(sep and label == name and re.fullmatch(r"0x[0-9a-f]{1,8}|0|[1-9][0-9]{0,19}", value),
-                "invalid or duplicate counter")
+        require(sep and label == name, "invalid or duplicate field")
+        if name in ("src", "dst"):
+            values[name] = str(IPv6Address(value))
+            continue
+        require(re.fullmatch(r"0x[0-9a-f]{1,8}|0|[1-9][0-9]{0,19}", value), "invalid counter")
         n = int(value, 0)
-        if name in ("running", "failed", "rx_valid", "mib_valid", "rx", "same_bucket", "ready", "same_flow"):
+        if name in ("running", "failed", "rx_valid", "mib_valid", "rx", "same_bucket",
+                    "ready", "same_flow", "same_flow6"):
             require(n <= 1, "bad status flag")
         if name in ("slot", "learned", "matched_slot", "rx_index", "bound_slot"):
             require(n < 32768, "out-of-range table slot")
@@ -130,7 +135,7 @@ def learning(line):
 
 def snapshot(text):
     lines = text.strip().splitlines()
-    require(0 < len(lines) <= 4, "expected one sysfs snapshot")
+    require(0 < len(lines) <= 6, "expected one sysfs snapshot")
     if len(lines) == 1:
         if lines[0].startswith("bound_slot="):
             return translation(lines[0])
@@ -141,11 +146,15 @@ def snapshot(text):
         header.append("bridge_submitted")
         if " same_flow=" in lines[0]:
             header.append("same_flow")
+    directions = ("up", "down")
+    if " same_flow6=" in lines[0]:
+        header.append("same_flow6")
+        directions += ("up6", "down6")
     result = fields(lines[0], header)
     if modern and result["discarded"]:
         result.update(fields(lines.pop(1), ["last_drop_rxd4"]))
-    require(len(lines) == 3, "expected one record per direction")
-    for direction, line in zip(("up", "down"), lines[1:], strict=True):
+    require(len(lines) == len(directions) + 1, "expected one record per direction")
+    for direction, line in zip(directions, lines[1:], strict=True):
         label, _, raw = line.partition(" ")
         require(label == direction, "wrong direction")
         names = ["submitted", "misses", "failed", "slot", "mib_valid", "packets"]
@@ -153,6 +162,8 @@ def snapshot(text):
             names += ["fallback", "rx_valid"]
             if " flow_packets=" in line:
                 names += ["flow_packets", "before", "translated", "ready"]
+                if direction.endswith("6"):
+                    names += ["proto", "src", "src_port", "dst", "dst_port", "probe_hlim", "return_hlim"]
             if " rx_valid=1 " in line:
                 names += ["rxd4", "reason", "sport", "rx_index", "matched_slot"]
         v = fields(raw, names)
@@ -164,8 +175,12 @@ def snapshot(text):
         if "flow_packets" in v:
             require(0 < v["flow_packets"] <= v["submitted"] and v["before"] < 2**40 and
                     v["translated"] <= v["flow_packets"] and
-                    (not v["translated"] if direction == "down" else
+                    (not v["translated"] if direction.startswith("down") else
                      v["translated"] <= result["returned"]), "inconsistent per-flow counters")
+            if direction.endswith("6"):
+                require(v["proto"] in (6, 17) and max(v["src_port"], v["dst_port"]) <= 65535
+                        and 1 < v["probe_hlim"] <= 255 and v["return_hlim"] <= 255,
+                        "invalid IPv6 flow fields")
             if v["mib_valid"]:
                 v["delta"] = (v["packets"] - v["before"]) % 2**40
         if not result["running"]:
@@ -181,8 +196,10 @@ def snapshot(text):
                 status = "probe-pending"
             elif result["discarded"] or not (0 < v["delta"] <= v["flow_packets"]):
                 status = "counter-unconfirmed"
-            elif direction == "up" and not v["translated"]:
+            elif direction.startswith("up") and not v["translated"]:
                 status = "missing-translation"
+            elif direction == "up6" and v["probe_hlim"] != v["return_hlim"] + 1:
+                status = "hop-limit-mismatch"
             else:
                 status = "flow-counter-advanced"
         else:
@@ -192,6 +209,9 @@ def snapshot(text):
     if "same_flow" in result:
         result["bidirectional_counter_evidence"] = bool(result["same_flow"] and all(
             result[direction]["result"] == "flow-counter-advanced" for direction in ("up", "down")))
+    if "same_flow6" in result:
+        result["bidirectional_counter_evidence6"] = bool(result["same_flow6"] and all(
+            result[direction]["result"] == "flow-counter-advanced" for direction in ("up6", "down6")))
     return result
 
 

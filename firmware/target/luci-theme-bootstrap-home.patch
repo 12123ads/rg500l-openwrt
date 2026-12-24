@@ -1,0 +1,19 @@
+--- a/Makefile
++++ b/Makefile
+@@ -11,2 +11,4 @@
+ PKG_PROVIDES:=luci-theme-openwrt
++PKG_VERSION:=0
++PKG_RELEASE:=1
+ 
+@@ -25 +27 @@
+-include ../../luci.mk
++include $(TOPDIR)/feeds/luci/luci.mk
+--- a/ucode/template/themes/bootstrap/header.ut
++++ b/ucode/template/themes/bootstrap/header.ut
+@@ -49,5 +49,5 @@
+ 		{% if (!blank_page): %}
+ 		<header>
+-			<a class="brand" href="/">{{ striptags(boardinfo.hostname ?? '?') }}</a>
++			<a class="brand" href="{{ dispatcher.build_url() }}">{{ striptags(boardinfo.hostname ?? '?') }}</a>
+ 			<ul class="nav" id="topmenu" style="display:none"></ul>
+ 			<div id="indicators" class="pull-right"></div>

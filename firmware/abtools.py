@@ -5,8 +5,7 @@ import subprocess
 import tempfile
 
 from kernel.mtk import require
-from . import WORK, image, ubiprobe, upgrade
-from .full.install import TARGET
+from . import WORK, image, upgrade
 
 PREFIX = "usr/lib/rg-ab"
 PROGRAMS = ("mkfs.ubifs", "ubinize")
@@ -18,10 +17,10 @@ def arm64(data):
 
 
 def files():
-    cc, env = ubiprobe.toolchain()
-    target = image.TREE / "staging_dir" / TARGET
+    cc, env = image.toolchain()
+    target = image.TREE / "staging_dir" / image.TARGET
     runtime = cc.parent.parent / "lib"
-    programs = image.TREE / "build_dir" / TARGET / "mtd-utils-2.3.1/ipkg-install/usr/sbin"
+    programs = image.TREE / "build_dir" / image.TARGET / "mtd-utils-2.3.1/ipkg-install/usr/sbin"
     pending = {name: programs / name for name in PROGRAMS}
     result = {}
     seen = set()

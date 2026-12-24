@@ -173,37 +173,17 @@ def guest(cmd, env, sshport, log, seconds=135, *, transport=None):
                     proc.wait()
 
 
-def qemu(image, seconds=135, *, volume=None, reject=None):
+def qemu(image, seconds=135):
     cmd, env, sshport, https_port = qemu_command(image)
-    if volume is not None:
-        cmd += ["-drive",f"if=none,id=root,readonly=on,format=raw,file={volume}",
-                "-device","virtio-blk-device,drive=root"]
-    logdir = WORK/"log"
-    logdir.mkdir(parents=True, exist_ok=True)
-    if reject is not None:
-        reasons = {"missing": b"/dev/vda", "corrupt": b"!strcmp(hex,ROOT_DIGEST)",
-                   "short": b"bytes==ROOT_BYTES"}
-        require(reject in reasons and (volume is None)==(reject=="missing"), "invalid rejection test")
-        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=seconds, env=env, check=True)
-        (logdir/f"qemu-reject-{reject}.log").write_bytes(result.stdout)
-        require(b"RG500L-ROOT rejected "+reasons[reject]+b" (errno " in result.stdout
-                and b"RG500L-ROOT verified" not in result.stdout and b"Kernel panic" not in result.stdout,
-                f"expected early root rejection: {reject}")
-        print("PASS: QEMU rejected",reject,"root before switch_root")
-        return
-    log = logdir / ("qemu.log" if volume is None else "qemu-installed.log")
+    log = Path(tempfile.mkdtemp(prefix="management-", dir=WORK)) / "console.log"
+    print("QEMU console:", log, flush=True)
     with guest(cmd, env, sshport, log, seconds) as run:
-        if volume is not None:
-            run("grep -q ' /rom squashfs ro,' /proc/mounts && "
-                "grep -q ' / overlay rw,' /proc/mounts && grep -q ' /overlay tmpfs ' /proc/mounts")
-            print("PASS: verified SquashFS mounted with temporary overlay")
         service_checks(run)
         login(https_port)
         run("set -e; uci set network.lan.ipaddr=192.168.78.9; "
             "test $(uci get network.lan.ipaddr) = 192.168.78.9; "
             "uci revert network.lan.ipaddr; test $(uci get network.lan.ipaddr) = 192.168.78.1; "
-            "test -f /etc/rg500l-trial; ! sysupgrade -T /etc/banner >/dev/null 2>&1")
+            "! sysupgrade -T /etc/banner >/dev/null 2>&1")
         print("PASS: UCI edit/revert and invalid upgrade rejection")
         print("PASS: QEMU smoke tests",hashlib.sha256(Path(image).read_bytes()).hexdigest())
 

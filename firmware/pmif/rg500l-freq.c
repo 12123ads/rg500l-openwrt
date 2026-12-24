@@ -16,13 +16,20 @@
 #error "Never compete with the upstream CPUFreq driver"
 #endif
 
+#ifdef MODULE
 static bool activate;
 module_param(activate, bool, 0400);
 MODULE_PARM_DESC(activate, "Permit the verified CPU frequency table and temperature limit");
+#else
+#include "../rg500l-thermal.h"
+#define activate true
+#endif
 
 struct rg_domain {
 	void __iomem *base;
 	struct platform_device *lvts;
+	struct module *lvts_owner;
+	struct rg_freq_state initial;
 	struct cpufreq_frequency_table table[RG_LEVELS + 1];
 	struct freq_qos_request ceiling;
 	struct delayed_work monitor;
@@ -62,8 +69,12 @@ static void rg_watch(struct work_struct *work)
 			pr_err_ratelimited("rg500l: CPU thermal limit update failed\n");
 		else {
 			d->limited = limit;
-			pr_info_ratelimited("rg500l: CPU cap=%u sample=%d error=%d\n",
-					    limit ? rg_mhz[RG_LEVELS-1] : rg_mhz[0], temp, err);
+			if (err)
+				pr_warn_ratelimited("rg500l: CPU capped at %u MHz, LVTS unavailable (%d)\n",
+						    rg_mhz[RG_LEVELS - 1], err);
+			else
+				pr_info_ratelimited("rg500l: CPU cap %s at %d mC\n",
+						    limit ? "applied" : "released", temp);
 		}
 	}
 	schedule_delayed_work(&d->monitor, msecs_to_jiffies(100));
@@ -87,23 +98,39 @@ static int rg_target(struct cpufreq_policy *policy, unsigned int index)
 	return rg_select(d->base, index);
 }
 
+static int rg_restore_domain(struct rg_domain *d)
+{
+	int err = rg_freq_restore(d->base, &d->initial);
+
+	if (err)
+		pr_err("rg500l: CPU controller restore failed (%d)\n", err);
+	else
+		pr_info("rg500l: CPU controller restored enable=%u request=%u\n",
+			d->initial.enabled, d->initial.index);
+	return err;
+}
+
 static int rg_init_policy(struct cpufreq_policy *policy)
 {
 	struct rg_domain *d = domain;
 	unsigned int status, i;
 	int temp, err;
 
-	if (!d || readl(d->base + 0x84) || !rg_table_ok(d->base) ||
-	    readl(d->base + 0x88) >= RG_LEVELS || rg_peak(d, &temp) ||
-	    rg_limit(1, 0, temp))
+	if (!d)
+		return -ENODEV;
+	err = rg_freq_capture(d->base, &d->initial);
+	if (err)
+		return err;
+	if (rg_peak(d, &temp) || rg_limit(1, 0, temp))
 		return -EAGAIN;
 
+	pr_info("rg500l: CPU controller initial enable=%u request=%u status=%#x\n",
+		d->initial.enabled, d->initial.index, readl(d->base + 0x8c));
 	writel(1, d->base + 0x84);
 	err = readl_poll_timeout(d->base + 0x8c, status, (status & 3) == 3, 1000, 300000);
-	if (err || !rg_get(policy->cpu) || !rg_table_ok(d->base)) {
-		writel(0, d->base + 0x84);
-		return -EHOSTDOWN;
-	}
+	if (err || !rg_get(policy->cpu) || !rg_table_ok(d->base))
+		return rg_restore_domain(d) ?: -EHOSTDOWN;
+	pr_info("rg500l: CPU controller ready status=%#x\n", status);
 	for (i = 0; i < RG_LEVELS; i++)
 		d->table[i].frequency = rg_mhz[i] * 1000;
 	d->table[i].frequency = CPUFREQ_TABLE_END;
@@ -115,10 +142,8 @@ static int rg_init_policy(struct cpufreq_policy *policy)
 	INIT_DELAYED_WORK(&d->monitor, rg_watch);
 	err = freq_qos_add_request(&policy->constraints, &d->ceiling, FREQ_QOS_MAX,
 				   FREQ_QOS_MAX_DEFAULT_VALUE);
-	if (err < 0) {
-		writel(0, d->base + 0x84);
-		return err;
-	}
+	if (err < 0)
+		return rg_restore_domain(d) ?: err;
 	schedule_delayed_work(&d->monitor, msecs_to_jiffies(100));
 	return 0;
 }
@@ -129,7 +154,7 @@ static void rg_exit_policy(struct cpufreq_policy *policy)
 
 	cancel_delayed_work_sync(&d->monitor);
 	freq_qos_remove_request(&d->ceiling);
-	writel(0, d->base + 0x84);
+	rg_restore_domain(d);
 }
 
 static struct cpufreq_driver rg_driver = {
@@ -195,11 +220,25 @@ static int rg_freq_probe(struct platform_device *pdev)
 	d->lvts = sensor ? of_find_device_by_node(sensor) : NULL;
 	of_node_put(sensor);
 	if (!d->lvts)
-		return -ENODEV;
+		return -EPROBE_DEFER;
+	device_lock(&d->lvts->dev);
+	if (d->lvts->dev.driver && !strcmp(d->lvts->dev.driver->name, "rg500l-soc-ro") &&
+	    try_module_get(d->lvts->dev.driver->owner)) {
+		d->lvts_owner = d->lvts->dev.driver->owner;
+		err = 0;
+	} else {
+		err = -EPROBE_DEFER;
+	}
+	device_unlock(&d->lvts->dev);
+	if (err) {
+		put_device(&d->lvts->dev);
+		return err;
+	}
 	domain = d;
 	err = cpufreq_register_driver(&rg_driver);
 	if (err) {
 		domain = NULL;
+		module_put(d->lvts_owner);
 		put_device(&d->lvts->dev);
 	}
 	return err;
@@ -208,6 +247,7 @@ static int rg_freq_probe(struct platform_device *pdev)
 static void rg_freq_remove(struct platform_device *pdev)
 {
 	cpufreq_unregister_driver(&rg_driver);
+	module_put(domain->lvts_owner);
 	put_device(&domain->lvts->dev);
 	domain = NULL;
 }
@@ -229,6 +269,7 @@ static int __init rg_freq_init(void)
 		return err ? err : -EINVAL;
 	return platform_driver_register(&rg_platform);
 }
+#ifdef MODULE
 module_init(rg_freq_init);
 
 static void __exit rg_freq_exit(void)
@@ -236,5 +277,12 @@ static void __exit rg_freq_exit(void)
 	platform_driver_unregister(&rg_platform);
 }
 module_exit(rg_freq_exit);
+#else
+/* Firmware has completed DVFSRC INIT and START before this registration. */
+int __init rg500l_cpufreq_register(void)
+{
+	return rg_freq_init();
+}
+#endif
 MODULE_INFO(description, "RG500L-EU AA shared CPUFreq with LVTS limit");
 MODULE_LICENSE("GPL");

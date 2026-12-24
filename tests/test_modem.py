@@ -1,4 +1,5 @@
 """Run the WAN session offline with fake netifd, modem, time and network devices."""
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,6 +9,10 @@ import unittest
 FILES = Path(__file__).resolve().parents[1] / "firmware/packages/rg500l-modem/files"
 SESSION = FILES / "usr/libexec/rg500l/session"
 PROTO = FILES / "lib/netifd/proto/rg500l.sh"
+# Fixed vendor protocol token. Its bytes were compared with ql_datacall rodata
+# 0x8892 in this change's evidence; the test needs no vendor binary.
+ABSENT_TOKEN = bytes.fromhex(
+    "514c5f53494d5f5354415455535f4e4f545f494e53455254").decode("ascii")
 
 # Record the actual netifd calls, including the entire set of routes and DNS
 # servers on each update. A down update must have an empty payload.
@@ -16,10 +21,10 @@ export session_pid=$$
 log() { echo "$*" >> trace; }
 init_proto() { :; }
 add_protocol() { :; }
-json_init() { :; }
-json_add_int() { :; }
-json_add_string() { :; }
-json_dump() { echo args; }
+json_init() { json="{"; }
+json_add_int() { json="$json\"$1\":$2,"; }
+json_add_string() { json="$json\"$1\":\"$2\","; }
+json_dump() { echo "${json%,}}"; }
 proto_kill_command() { log kill "$@"; }
 proto_notify_error() { log error "$@"; }
 proto_block_restart() { log block "$@"; }
@@ -61,7 +66,7 @@ ip() {
     case "$*" in
         'link set dev '*up) [ "$fault" != mtu ];;
         '-4 addr show dev '*)
-            [ "$fault" != cycles ] || return 1
+            case "$fault" in cycles|quota_after_drop) return 1;; esac
             echo "inet 192.0.2.2/32 scope global";;
         '-6 -o addr show dev ccmni2 scope link')
             echo '4: ccmni2 inet6 fe80::abcd/64 scope link proto kernel_ll'
@@ -89,7 +94,9 @@ case "$0" in
         echo "sleep $1" >> trace
         case "$fault:$1" in
             carrier:12) echo 0 >net/ccmni2/carrier; exit 0;;
-            cycles:12|roam:12|down:12) exit 0;;
+            cycles:12|roam:12|down:12|quota_after_drop:12) exit 0;;
+            quota_after_drop:2) echo hold > work/rgquota; exit 0;;
+            quota_resume:32|first_meter:32) echo open > work/rgquota; exit 0;;
             cycles:2) [ "$(cat calls)" -lt 11 ] && exit 0;;
             backoff:*) [ "$1" = 32 ] || exit 0;;
             recover:2) exit 0;;
@@ -109,7 +116,10 @@ case "$0" in
         stop_session;;
 esac
 case "$7" in
-    --show_sim_status) echo "QL_SIM_STATUS_$sim";;
+    --show_sim_status)
+        [ "$sim_rc" = 0 ] || exit "$sim_rc"
+        if [ -n "$sim_raw" ]; then printf '%s\n' "$sim_raw"
+        elif [ "$sim_empty" != 1 ]; then echo "QL_SIM_STATUS_$sim"; fi;;
     --check_nw_status)
         if [ "$fault" = roam ] && [ -f calls ]; then
             echo MIPC_NW_REGISTER_STATE_ROAMING
@@ -121,6 +131,7 @@ case "$7" in
         [ "$fault" != cleanup ] || exit 1
         echo "$8" > cleared_apn;;
     --data_call_act)
+        echo "$8" > dial-args
         # Activation must follow successful cleanup of this APN.
         [ "$(cat cleared_apn 2>/dev/null)" = internet ] || exit 1
         rm cleared_apn
@@ -145,7 +156,8 @@ esac
 
 class Modem(unittest.TestCase):
     def simulate(self, fault="", *, apn="-", family="3", roaming="0", routes="1", dns="1",
-                 sim="READY", network="HOME", code=0, teardown=None, generation=None):
+                 sim="READY", sim_rc=0, sim_empty=False, sim_raw="", network="HOME", code=0,
+                 teardown=None, generation=None, auth="0", username="", password=""):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # No real ip, chroot, ubus, timeout or other network tools on PATH.
@@ -167,6 +179,17 @@ class Modem(unittest.TestCase):
                     (root / "net" / name / "accept_ra").write_text("1")
             (root / "work").mkdir()
             (root / "work/modem").write_text("ready")
+            (root / "quota").write_text('#!/bin/sh\n[ ! -f work/rgquota ] && exit 0\n'
+                                       'case "$(cat work/rgquota)" in hold) echo RG_QUOTA_HOLD; exit 1;; '
+                                       'wait) echo RG_QUOTA_WAIT; exit 1;; '
+                                       'flight) echo RG_FLIGHT_HOLD; exit 2;; esac\n')
+            (root / "quota").chmod(0o700)
+            if fault in ("quota_hold", "quota_resume"):
+                (root / "work/rgquota").write_text("hold")
+            if fault == "flight":
+                (root / "work/rgquota").write_text("flight")
+            if fault == "first_meter":
+                (root / "work/rgquota").write_text("wait")
             if generation:
                 (root / "work/modem.generation").write_text(generation)
             source = SESSION.read_text()
@@ -175,11 +198,16 @@ class Modem(unittest.TestCase):
                 source = PROTO.read_text() + "\nproto_rg500l_teardown wan\n"
             source = source.replace(". /lib/functions.sh", NETIFD).replace(". /lib/netifd/netifd-proto.sh", "")
             source = source.replace("/tmp/rg500l", "work").replace("/sys/class/net", "net")
+            source = source.replace("/etc/rgquota", "work/rgquota").replace("/usr/libexec/rg500l/quota", "./quota")
             source = source.replace("/proc/sys/net/ipv6/conf", "net")
-            env = dict(PATH=tmp, TMPDIR=tmp, fault=fault, sim=sim, network=network, ERROR=teardown or "")
+            env = dict(PATH=tmp, TMPDIR=tmp, fault=fault, sim=sim, sim_rc=str(sim_rc),
+                       sim_empty="1" if sim_empty else "", sim_raw=sim_raw, network=network, ERROR=teardown or "",
+                       RG_AUTH=auth, RG_USERNAME=username, RG_PASSWORD=password)
             proc = subprocess.run(["/bin/sh", "-c", source, "session", "wan", apn, family, roaming,
-                                   "0", routes, dns, "23"], env=env, cwd=root, text=True,
-                                  capture_output=True, timeout=6)
+                                   "0", routes, dns, "23"], env=env,
+                                  cwd=root, text=True, capture_output=True, timeout=6)
+            dial = root / "dial-args"
+            self.dial_args = json.loads(dial.read_text()) if dial.exists() else None
             trace = (root / "trace").read_text().splitlines()
             self.assertEqual(proc.returncode, code, (trace, proc.stderr))
             self.assertFalse(list(root.glob("tmp.*")))
@@ -239,18 +267,122 @@ class Modem(unittest.TestCase):
 
     def test_termination_while_dialing_and_in_backoff(self):
         self.assertEqual(self.simulate("interrupt"), (["dial", "deactivate 1"], "offline"))
-        trace, state = self.simulate("backoff", sim="ABSENT")
+        trace, state = self.simulate("backoff", sim="NOT_INSERT")
         self.assertEqual(trace, [event for n in (2, 4, 8, 16, 32)
                                  for event in ("error wan RG_SIM_MISSING", f"sleep {n}")])
         self.assertEqual(state, "offline")
 
+    def test_quota_blocks_initial_and_automatic_dials_until_released(self):
+        held, _ = self.simulate("quota_hold")
+        self.assertEqual(held, ["error wan RG_QUOTA_HOLD", "sleep 32"])
+        flight, _ = self.simulate("flight")
+        self.assertEqual(flight, ["error wan RG_FLIGHT_HOLD", "sleep 32"])
+        first, _ = self.simulate("first_meter")
+        self.assertEqual(first[:3], ["error wan RG_QUOTA_WAIT", "sleep 32", "dial"])
+        resumed, _ = self.simulate("quota_resume")
+        self.assertEqual(resumed[:3], ["error wan RG_QUOTA_HOLD", "sleep 32", "dial"])
+        dropped, _ = self.simulate("quota_after_drop")
+        self.assertEqual(dropped.count("dial"), 1)
+        self.assertEqual(dropped[-2:], ["error wan RG_QUOTA_HOLD", "sleep 32"])
+
+    def test_auth_defaults_pap_chap_and_rejection(self):
+        trace, _ = self.simulate()
+        self.assertEqual(self.dial_args["auth_type"], 0)
+        self.assertEqual((self.dial_args["username"], self.dial_args["password"]), ("", ""))
+        self.simulate(auth="0", username="ignored", password="secret")
+        self.assertEqual((self.dial_args["username"], self.dial_args["password"]), ("", ""))
+        trace, _ = self.simulate(auth="3", username="user name", password="p@ss word")
+        self.assertEqual(self.dial_args["auth_type"], 3)
+        self.assertEqual((self.dial_args["username"], self.dial_args["password"]),
+                         ("user name", "p@ss word"))
+        self.assertNotIn("p@ss", "\n".join(trace))
+        self.simulate(auth="1", username="", password="secret")
+        self.assertEqual(self.dial_args["auth_type"], 1)
+        self.assertEqual(self.dial_args["username"], "")
+        trace, _ = self.simulate(auth="4", username="user", password="secret", code=1)
+        self.assertEqual(trace, ["error wan RG_BAD_AUTH", "block wan"])
+        self.assertNotIn("dial", trace)
+        self.assertNotIn("secret", "\n".join(trace))
+
+    def test_proto_passes_auth_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vendor = root / "ql_datacall"
+            vendor.write_text("#!/bin/sh\nexit 0\n")
+            vendor.chmod(0o700)
+            stubs = r"""
+init_proto() { :; }
+add_protocol() { :; }
+proto_config_add_string() { :; }
+proto_config_add_int() { :; }
+proto_config_add_boolean() { :; }
+proto_config_add_defaults() { :; }
+json_get_vars() {
+    apn="internet"; iptype=3; roaming=0; mtu=1400; auth=3
+    username="user name"; password="p a s s"
+    defaultroute=1; peerdns=1; metric=0
+}
+log() { for arg in "$@"; do printf '%s\n' "$arg"; done >> trace; }
+proto_export() { log export "$@"; }
+proto_run_command() { log "$@"; }
+proto_notify_error() { :; }
+proto_block_restart() { :; }
+"""
+            source = PROTO.read_text().replace(
+                "/opt/rg500l/vendor/usr/bin/ql_datacall", str(vendor))
+            source = source.replace(". /lib/functions.sh", stubs)
+            source = source.replace("/usr/libexec/rg500l/quota dial", "/bin/true")
+            source = source.replace(". /lib/netifd/netifd-proto.sh", "")
+            subprocess.run(["/bin/sh", "-c", source + "\nproto_rg500l_setup wan\n"],
+                           cwd=root, check=True, text=True)
+            args = (root / "trace").read_text().splitlines()
+            self.assertIn("RG_AUTH=3", args)
+            self.assertIn("RG_USERNAME=user name", args)
+            self.assertIn("RG_PASSWORD=p a s s", args)
+            run = args.index("/usr/libexec/rg500l/session")
+            self.assertEqual(args[run - 1], "wan")
+            self.assertNotIn("user name", args[run:])
+            self.assertNotIn("p a s s", args[run:])
+            self.assertEqual(args[-1], "0")
+
     def test_no_dial_before_registration_and_apn(self):
-        for kwargs, reason in ((dict(sim="PIN_REQUIRED"), "RG_SIM_LOCKED"),
+        for kwargs, reason in ((dict(sim="SIM_PIN"), "RG_SIM_LOCKED"),
                                (dict(network="ROAMING"), "RG_ROAMING"),
                                (dict(fault="apn"), "RG_NO_APN")):
             self.assertEqual(self.simulate(**kwargs)[0], ["error wan " + reason, "sleep 2"])
         self.assertEqual(self.simulate(apn="bad apn", code=1),
                          (["error wan RG_BAD_APN", "block wan"], "RG_BAD_APN"))
+    def test_sim_query_failure_is_never_missing(self):
+        # The vendor returns one status token. Only its explicit absence token
+        # may claim the card is gone; a dead, silent or unknown query is a
+        # separate state so the WAN log and UI do not misreport the SIM.
+        absent = ABSENT_TOKEN
+        self.assertTrue(absent)
+        cases = (
+            (dict(sim_raw=absent), "RG_SIM_MISSING"),
+            (dict(sim_raw=absent[:-1]), "RG_SIM_QUERY"),
+            (dict(sim_raw=absent + "X"), "RG_SIM_QUERY"),
+            (dict(sim="SIM_PIN"), "RG_SIM_LOCKED"),
+            (dict(sim="SIM_PUK"), "RG_SIM_LOCKED"),
+            (dict(sim_rc=1), "RG_SIM_QUERY"),
+            (dict(sim_rc=137), "RG_SIM_QUERY"),
+            (dict(sim_empty=True), "RG_SIM_QUERY"),
+            (dict(sim="BUSY"), "RG_SIM_QUERY"),
+            (dict(sim="EMPT_EUICC"), "RG_SIM_QUERY"),
+            (dict(sim="CARD_RESTRICTED"), "RG_SIM_QUERY"),
+        )
+        for kwargs, reason in cases:
+            with self.subTest(**kwargs):
+                trace, state = self.simulate("backoff", **kwargs)
+                self.assertEqual(trace[0], "error wan " + reason)
+                self.assertEqual(trace[1], "sleep 2")
+                self.assertNotIn("dial", trace)
+                self.assertEqual(state, "offline")
+        for sim in ("READY", "COMPLETE_READY"):
+            with self.subTest(sim=sim):
+                trace, _ = self.simulate(sim=sim)
+                self.assertEqual(trace[0], "dial")
+                self.assertFalse(any(line.startswith("error wan RG_SIM") for line in trace))
 
     def test_carrier_prefix_publication(self):
         for family, fault, expected in (("3", "prefix", True), ("2", "prefix", True),

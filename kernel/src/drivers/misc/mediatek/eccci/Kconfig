@@ -9,16 +9,6 @@ config MTK_ECCCI_DRIVER
 	  eccci driver is disabled.
 	  The option default disabled.
 
-config MTK_ECCCI_CLDMA
-	tristate "ECCCI driver using CLDMA HW to communicate wtih LTE modem"
-	depends on MTK_ECCCI_DRIVER
-	default n
-	help
-	  This option enables ECCCI CLDMA driver, if yes,
-	  then modem1 is using cldma hardware, if no,
-	  cldma hardware is disabled.
-	  The option default disabled.
-
 config MTK_ECCCI_CCIF
 	tristate "ECCCI driver using CCIF HW to communicate wtih LTE modem"
 	depends on MTK_ECCCI_DRIVER

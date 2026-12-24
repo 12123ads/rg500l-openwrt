@@ -261,8 +261,6 @@ extern int get_md_customer_val(unsigned char *value, unsigned int len);
 #endif
 extern bool spm_is_md1_sleep(void);
 
-extern unsigned int trace_sample_time;
-
 extern u32 mt_irq_get_pending(unsigned int irq);
 
 #endif	/* __CCCI_MODEM_H__ */

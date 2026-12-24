@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <string.h>
 
-enum ab_kind { AB_PINNED, AB_SYSTEM, AB_PAYLOAD, AB_CLONE };
+enum ab_kind { AB_SYSTEM, AB_PAYLOAD, AB_CLONE };
 
 struct ab_region {
     unsigned mtd, offset, capacity, length;
@@ -31,20 +31,15 @@ struct ab_release {
 
 static inline unsigned ab_full_mask(const struct ab_release *r)
 {
-    return r->version == 2 ? 0xffffu : 0x7000u;
+    return r->version == 2 ? 0xffffu : 0u;
 }
 
 /* Expected boot-time MTD flags on the pinned AB256 map. UBI needs the active
  * rootfs writable. The raw OTA writer separately checks its destination slot. */
-static inline int ab_partition_writable(unsigned mtd, const char *label, unsigned slot,
-                                        unsigned serial, int rollback)
+static inline int ab_partition_writable(unsigned mtd, const char *label, unsigned slot)
 {
     if (mtd == 3 || mtd == (slot ? 42u : 29u))
         return 1;
-    if (rollback)
-        return 0;
-    if (serial < 10)
-        return slot ? (mtd >= 27 && mtd <= 29) : (mtd >= 40 && mtd <= 42);
     size_t len = strlen(label);
     return len >= 2 && label[len-2] == '_' && label[len-1] == (slot ? 'a' : 'b');
 }
@@ -60,7 +55,7 @@ int ab_verify(const char *dir, const char *public_key, struct ab_release *out);
 int ab_verify_manifest(const char *dir, const char *public_key, struct ab_release *out);
 /* Boot identity only. Cached payloads remain untrusted until ab_load. */
 int ab_verify_cached_manifest(const char *dir, const char *public_key, struct ab_release *out);
-/* Same indices as slots[i].regions[j]. Clone and pinned rows have fd -1.
+/* Same indices as slots[i].regions[j]. Clone rows have fd -1.
  * System files belong to their slot; each shared payload is opened for both
  * slots. On success the caller owns every nonnegative read-only CLOEXEC fd
  * at offset zero. Failure leaves both outputs untouched. */

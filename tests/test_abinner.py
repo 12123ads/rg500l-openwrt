@@ -8,12 +8,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from firmware import TOP, WORK, image, mtdpolicy, ubi, ubiprobe
-from firmware.full import early
+from firmware import TOP, WORK, image, mtdpolicy, ubi
 from kernel import mtk, pack
 
 
-BINDING = dict(serial=8, batch="ab"*16, preinit="cd"*32)
+BINDING = dict(serial=12, batch="ab"*16, preinit="cd"*32)
 
 
 HARNESS = r"""
@@ -87,7 +86,7 @@ class Inner(unittest.TestCase):
         cls.volume = bytes(squash).ljust(24 * ubi.LEB, b"\xff")
         cls.signer = mtk.TestSigner(TOP / "private/keys")
         cls.sig = cls.signer.sign_pair(ubi.original("a")[1], ubi.payload(cls.volume), b"")
-        cls.tree = early.release_tree(cls.key, cls.volume, "a", **BINDING)
+        cls.tree = image.release_tree(cls.key, cls.volume, "a", **BINDING)
         cls.boot = image.sign(cls.kernel, cls.tree)
 
     def verify(self, expected, *, boot=None, sig=None, volume=None, slot=0, key=None,
@@ -112,7 +111,7 @@ class Inner(unittest.TestCase):
     def test_profiles(self):
         self.verify(0)
         volume = self.volume.ljust(32*ubi.LEB, b"\xff")
-        tree = early.release_tree(self.key, volume, "b", **BINDING)
+        tree = image.release_tree(self.key, volume, "b", **BINDING)
         self.verify(0, slot=1, volume=volume, boot=image.sign(self.kernel, tree))
         self.verify(1, slot=1)
         self.verify(1, volume=volume)
@@ -121,7 +120,7 @@ class Inner(unittest.TestCase):
         for slot, serial in enumerate((10, 12)):
             active, peer = "ab"[slot], "ba"[slot]
             binding = dict(BINDING, serial=serial)
-            tree = early.release_tree(self.key, self.volume, active, **binding)
+            tree = image.release_tree(self.key, self.volume, active, **binding)
             self.verify(0, slot=slot, binding=binding, boot=image.sign(self.kernel, tree))
 
             # Preserve the peer suffix and permissions but alter its physical label.
@@ -131,14 +130,14 @@ class Inner(unittest.TestCase):
             for version, label, writable in ((serial, "loader_ext_" + peer, False),
                                              (serial, "boot_" + active, True),
                                              (serial, "preloader_backup", True),
-                                             (9, "mcf1_" + peer, True)):
+                                             (serial, "mcf1_" + peer, False)):
                 with self.subTest(slot=active, serial=version, label=label):
                     policy = mtdpolicy.release_policy(active, serial=version)
                     next(row for row in policy if row[0] == label)[3] = writable
                     expected = dict(BINDING, serial=version)
                     # Re-sign exactly one changed permission with canonical node/property order.
-                    with patch.object(mtdpolicy, "boot_policy", return_value=policy):
-                        wrong = early.release_tree(self.key, self.volume, active, **expected)
+                    with patch.object(mtdpolicy, "release_policy", return_value=policy):
+                        wrong = image.release_tree(self.key, self.volume, active, **expected)
                     self.verify(1, slot=slot, binding=expected, boot=image.sign(self.kernel, wrong))
 
     def test_manifest_binding(self):
@@ -146,13 +145,13 @@ class Inner(unittest.TestCase):
             with self.subTest(field=field):
                 self.verify(1, binding=dict(BINDING, **{field: value}))
         other = dict(BINDING, batch="12"*16)
-        boot = image.sign(self.kernel, early.release_tree(self.key, self.volume, "b", **other))
+        boot = image.sign(self.kernel, image.release_tree(self.key, self.volume, "b", **other))
         self.verify(0, slot=1, boot=boot, binding=other)
         self.verify(1, slot=1, boot=boot)
 
     def test_signed_missing_fields_and_permissions(self):
         path = self.tmp / "modified.dtb"
-        parts = ubiprobe.PARTITIONS + "/partition@"
+        parts = image.PARTITIONS_PATH + "/partition@"
         for option, node, prop in (("-d", "/chosen", "rg500l,release"),
                                    ("-d", "/chosen", "rg500l,preinit-sha256"),
                                    ("-d", parts+"0", "read-only"),

@@ -1,0 +1,6 @@
+config librespeed-go 'config'
+	option enabled '0'
+	option bind_address '192.168.78.1'
+	option listen_port '8989'
+	option database_type 'none'
+	option redact_ip_addresses '1'

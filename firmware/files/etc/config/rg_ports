@@ -1,3 +1,4 @@
-# Read-only radio snapshot over USB ACM. Applied at gadget creation.
 config ports 'usb'
+	option mode 'ecm'
+	option adb '1'
 	option at '0'

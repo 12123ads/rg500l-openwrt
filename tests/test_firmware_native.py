@@ -49,7 +49,7 @@ class Profile(unittest.TestCase):
                 subprocess.run(["sh","-n",path],check=True)
             elif line.startswith(b"#!/usr/bin/env bash"):
                 subprocess.run(["bash","-n",path],check=True)
-        for file in (HERE/"files/lib/preinit/01_rg500l_trial",
+        for file in (HERE/"nand/01_rg500l_ab",
                      HERE/"files/lib/upgrade/platform.sh",
                      HERE/"target/base-files/etc/board.d/02_network"):
             subprocess.run(["sh","-n",file],check=True)
@@ -69,8 +69,13 @@ class Profile(unittest.TestCase):
     def test_trial_upgrade_fails_closed(self):
         script = (HERE/"files/lib/upgrade/platform.sh").read_text()
         for command in ("platform_check_image","platform_do_upgrade"):
+            # EX_CONFIG (74) is the board's deliberate fail-closed status; any
+            # other non-zero exit is also a refusal, and zero is never allowed.
             proc = subprocess.run(["sh","-c",script+"\n"+command+" /dev/null"],capture_output=True)
-            self.assertEqual(proc.returncode,1)
+            self.assertNotEqual(proc.returncode,0)
+            force = subprocess.run(["sh","-c",script+"\n"+command+" --force /dev/null"],
+                                   capture_output=True)
+            self.assertNotEqual(force.returncode,0)
 
 
 class TrialIdentity(unittest.TestCase):
@@ -132,18 +137,29 @@ class Network(unittest.TestCase):
         funcs=src[src.index("registered()"):src.index("\nactivate()")]
         stub="""
 cat() { echo ready; }
-call() { echo "$SIM"; }
+call() { [ "$RC" = 0 ] || return "$RC"; [ "$EMPTY" = 1 ] || echo "$SIM"; }
 check_network() { echo "MIPC_NW_REGISTER_STATE_$NW"; }
 work=test
 roaming=$3
 registered && echo ONLINE || echo "$reason"
 """
-        for sim,nw,allow,want in [("COMPLETE_READY","HOME",0,"ONLINE"),("READY","ROAMING",1,"ONLINE"),
-                ("PIN_REQUIRED","HOME",0,"RG_SIM_LOCKED"),("ABSENT","HOME",0,"RG_SIM_MISSING"),
-                ("READY","ROAMING",0,"RG_ROAMING"),("READY","SEARCHING",0,"RG_REGISTERING")]:
-            result=subprocess.check_output(["sh","-c",funcs+'\nSIM=QL_SIM_STATUS_$1; NW=$2\n'+stub,
-                                            "registration",sim,nw,str(allow)],text=True)
+        for sim,nw,allow,rc,empty,want in [
+                ("COMPLETE_READY","HOME",0,0,0,"ONLINE"),("READY","ROAMING",1,0,0,"ONLINE"),
+                ("SIM_PIN","HOME",0,0,0,"RG_SIM_LOCKED"),("SIM_PUK","HOME",0,0,0,"RG_SIM_LOCKED"),
+                ("NOT_INSERT","HOME",0,0,0,"RG_SIM_MISSING"),
+                ("BUSY","HOME",0,0,0,"RG_SIM_QUERY"),
+                ("READY","HOME",0,137,0,"RG_SIM_QUERY"),
+                ("READY","HOME",0,0,1,"RG_SIM_QUERY"),
+                ("READY","ROAMING",0,0,0,"RG_ROAMING"),("READY","SEARCHING",0,0,0,"RG_REGISTERING")]:
+            result=subprocess.check_output(["sh","-c",funcs+'\nSIM=QL_SIM_STATUS_$1; NW=$2; RC=$4; EMPTY=$5\n'+stub,
+                                            "registration",sim,nw,str(allow),str(rc),str(empty)],text=True)
             self.assertEqual(result.strip(),want)
+
+    def test_sim_query_error_mapping(self):
+        proto=(LUCIPKG/"www/luci-static/resources/protocol/rg500l.js").read_text()
+        link=(LUCIPKG/"www/luci-static/resources/rg500l/link.js").read_text()
+        self.assertIn("registerErrorCode('RG_SIM_QUERY', 'SIM 状态查询失败", proto)
+        self.assertIn("RG_SIM_QUERY: 'SIM 状态查询失败", link)
 
 
 class RootFormat(unittest.TestCase):

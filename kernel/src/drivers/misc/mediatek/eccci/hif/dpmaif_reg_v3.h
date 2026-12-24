@@ -9,8 +9,6 @@
 #include <mt-plat/sync_write.h>
 #include "ccci_config.h"
 
-//#define _DPMAIF_MED_SUPPORT_
-
 /* INFRA */
 #define INFRA_RST0_REG_PD (0x0150)/* reset dpmaif reg */
 #define INFRA_RST1_REG_PD (0x0154)/* clear dpmaif reset reg */
@@ -590,32 +588,5 @@
 #define NRL2_DPMAIF_PD_MD_IP_BUSY_MASK		\
 				(BASE_NADDR_NRL2_DPMAIF_PD_MD_MISC + 0x0040)
 // @mt6297 }
-
-#if defined(_DPMAIF_MED_SUPPORT_)
-#define BASE_NADDR_MEDHW_SSR1    0
-#define BASE_NADDR_MEDHW_BMP     0
-
-#define MEDHW_BMP_CFG                (BASE_NADDR_MEDHW_BMP  + 0x00 )
-#define MEDHW_BMP_STS                (BASE_NADDR_MEDHW_BMP  + 0x08 )
-#define MEDHW_BMP_FIFO0_STS          (BASE_NADDR_MEDHW_BMP  + 0x10 )
-#define MEDHW_BMP_FIFO0_SW_PUSH      (BASE_NADDR_MEDHW_BMP  + 0x14 )
-#define MEDHW_BMP_FIFO0_PATH_STS     (BASE_NADDR_MEDHW_BMP  + 0x18 )
-#define MEDHW_BMP_FIFO1_STS          (BASE_NADDR_MEDHW_BMP  + 0x20 )
-#define MEDHW_BMP_FIFO1_SW_PUSH      (BASE_NADDR_MEDHW_BMP  + 0x24 )
-#define MEDHW_BMP_FIFO1_PATH_STS     (BASE_NADDR_MEDHW_BMP  + 0x28 )
-#define MEDHW_BMP_FIFO2_STS          (BASE_NADDR_MEDHW_BMP  + 0x30 )
-#define MEDHW_BMP_FIFO2_SW_PUSH      (BASE_NADDR_MEDHW_BMP  + 0x34 )
-#define MEDHW_BMP_FIFO2_PATH_STS     (BASE_NADDR_MEDHW_BMP  + 0x38 )
-#define MEDHW_BMP_PBAT_RB_BASE       (BASE_NADDR_MEDHW_BMP  + 0x40 )
-#define MEDHW_BMP_PBAT_RB_BASE_HI    (BASE_NADDR_MEDHW_BMP  + 0x44 )
-#define MEDHW_BMP_PBAT_RB_SIZE       (BASE_NADDR_MEDHW_BMP  + 0x48 )
-#define MEDHW_BMP_FBAT_RB_BASE       (BASE_NADDR_MEDHW_BMP  + 0x50 )
-#define MEDHW_BMP_FBAT_RB_BASE_HI    (BASE_NADDR_MEDHW_BMP  + 0x54 )
-#define MEDHW_BMP_FBAT_RB_SIZE       (BASE_NADDR_MEDHW_BMP  + 0x58 )
-#define MEDHW_BMP_CACHE_TRG          (BASE_NADDR_MEDHW_BMP  + 0x80 )
-
-#define MEDHW_SSR1_DST_RB1_DEC       (BASE_NADDR_MEDHW_SSR1  + 0x0F4 )
-#define MEDHW_SSR1_DST_RB1_WIDX      (BASE_NADDR_MEDHW_SSR1  + 0x0D0 )
-#endif
 
 #endif /* __DPMAIF_REG_V3_H__ */

@@ -23,7 +23,6 @@ ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/mt6779/
 ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include
 ccflags-y += -I$(srctree)/drivers/misc/mediatek/conn_md/include/
 ccflags-y += -I$(srctree)/drivers/misc/mediatek/scp/mt6779/
-ccflags-y += -I$(srctree)/drivers/misc/mediatek/medmcu/include/
 ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/
 
 
@@ -31,10 +30,6 @@ ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/
 obj-$(CONFIG_MTK_ECCCI_DRIVER) := ccci_hif_all.o
 ccci_hif_all-y := ccci_hif.o \
 		ccci_hif_dpmaif.o dpmaif_drv.o
-
-ifeq ($(CONFIG_MTK_ECCCI_CLDMA), y)
-ccci_hif_all-y += ccci_hif_cldma.o
-endif
 
 ifeq ($(CONFIG_MTK_ECCCI_C2K), y)
 ccci_hif_all-y += ccci_ringbuf.o ccci_hif_ccif.o

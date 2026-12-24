@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import WORK, abrelease, abupdate, mtdpolicy, ubi, upgrade
+from firmware import WORK, abmedia, abrelease, mtdpolicy, ubi, upgrade
 
 
 VENDOR_INFO = b"PLATFORM=mt6890\r\nQL_ENDC=ENDC_211028\r\n"
@@ -38,9 +38,9 @@ class Manifest(unittest.TestCase):
         d = cls.d = Path(tmp.name).resolve()
         cls.public, cls.secret = d / "key.pub", d / "key.sec"
         subprocess.run([upgrade.USIGN, "-G", "-p", cls.public, "-s", cls.secret], check=True)
-        cls.record = dict(format="rg500l-ab256-release-v1", board=upgrade.BOARD,
+        cls.record = dict(format=abrelease.FORMAT_V2, vendor_info=abrelease.vendor_metadata(VENDOR_INFO), board=upgrade.BOARD,
                           target=upgrade.TARGET, layout=mtdpolicy.AB256_SHA256,
-                          serial=8, batch="ab"*16, slots={})
+                          serial=10, batch="ab"*16, slots={})
         geo = mtdpolicy.geometry()
         files = dict(boot=upgrade.BOOT, rootfs_sig=upgrade.SIG, rootfs=upgrade.ROOT)
         cls.pins = {}
@@ -62,7 +62,7 @@ class Manifest(unittest.TestCase):
                 if not system:
                     cls.pins[base] = pin
                 regions.append(dict(name=name, label=label, offset=offset, capacity=capacity,
-                                    mtd=number, kind="system" if system else "pinned",
+                                    mtd=number, kind="system" if system else "clone",
                                     length=len(data) if system else capacity,
                                     sha256=sha(data) if system else pin))
             cls.record["slots"][slot] = dict(kernel=sha(slot.encode()), preinit="d"*64,
@@ -72,7 +72,7 @@ class Manifest(unittest.TestCase):
         command = f"'{upgrade.USIGN.resolve()}'"
         if cls.target:
             cls.pins = abrelease.pins_from_backup(Path(os.environ["RG_AB_BACKUP"]))
-            root = (stage / "target-aarch64_cortex-a53_musl/root-mediatek").resolve()
+            root = (WORK / "openwrt/build_dir/target-aarch64_cortex-a53_musl/root-mediatek").resolve()
             usign = root / "usr/bin/usign"
             command = f"'{shutil.which('qemu-aarch64')}' -L '{root}' '{usign}'"
             cls.record = json.loads(cls.produce())
@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
             for (int j = 0; j < 16; j++) {
                 int fd = files.fd[i][j];
                 struct ab_region *r = &out.slots[i].regions[j];
-                if (r->kind == AB_CLONE || r->kind == AB_PINNED) {
+                if (r->kind == AB_CLONE) {
                     if (fd != -1) return 4;
                     continue;
                 }
@@ -141,6 +141,7 @@ exec {command} "$@"
             (self.tree / slot).mkdir(0o700)
         for (slot, name), data in self.payloads.items():
             put(self.tree / slot / name, data)
+        put(self.tree / "vendor_info", VENDOR_INFO)
         self.sign(canonical(self.record))
 
     def sign(self, data):
@@ -164,9 +165,9 @@ exec {command} "$@"
                 str(rec["slots"]["b"]["root_lebs"]), sha(self.payloads["a", upgrade.BOOT])])
 
     @classmethod
-    def produce(cls, batch="ab"*16, *, serial=8, payloads=None):
+    def produce(cls, batch="ab"*16, *, serial=10, payloads=None):
         slots = [abrelease.Candidate(
-            abupdate.Bundle(s, *(cls.payloads[s, f] for f in abupdate.NAMES)),
+            abmedia.Bundle(s, *(cls.payloads[s, f] for f in abmedia.NAMES)),
             sha(s.encode()), "d"*64, s.encode()*(24*ubi.LEB)) for s in "ab"]
         return abrelease.record(serial, batch, slots, cls.pins, payloads,
                                 vendor_info=VENDOR_INFO if serial >= 10 else None)
@@ -230,7 +231,7 @@ exec {command} "$@"
                     wrong["slots"][slot]["regions"][index][key] = value
                 self.sign(canonical(wrong))
                 self.check(previous=True)
-        for serial, fmt in [(9, abrelease.FORMAT_V2), (10, abrelease.FORMAT)]:
+        for serial, fmt in [(9, abrelease.FORMAT_V2), (10, "rg500l-ab256-release-v1")]:
             self.sign(canonical(dict(rec, serial=serial, format=fmt)))
             self.check(previous=True)
 
@@ -284,6 +285,7 @@ exec {command} "$@"
         for slot in "ab":
             (self.tree / slot).rename(self.d / slot)
         self.check()
+        (self.tree / "vendor_info").unlink()
         self.check(True, previous=True)
         (self.tree / "manifest.sig").chmod(0o644)
         self.check(previous=True)
@@ -298,9 +300,9 @@ exec {command} "$@"
                 self.sign(canonical(rec))
                 self.check()
         data = canonical(self.record)
-        for bad in [data[:-1], data+b"\0", data+b" "*16384, b'{"serial":8,'+data[1:],
-                    data.replace(b'"serial":8', b'"serial":08'), data.replace(b":8,", b":7,"),
-                    data.replace(b":8,", b":2147483648,"), data.replace(b"ab"*16, b"AB"*16),
+        for bad in [data[:-1], data+b"\0", data+b" "*16384, b'{"serial":10,'+data[1:],
+                    data.replace(b'"serial":10', b'"serial":010'), data.replace(b":10,", b":7,"),
+                    data.replace(b":10,", b":2147483648,"), data.replace(b"ab"*16, b"AB"*16),
                     data.replace(b'":', b'": ', 1), data.replace(b"mt6890", b"mt6880")]:
             self.sign(bad)
             self.check()
@@ -308,7 +310,7 @@ exec {command} "$@"
     def test_sizes(self):
         for size in [24, 25, 32, 33]:
             rec = copy.deepcopy(self.record)
-            rec["serial"] = 9
+            rec["serial"] = 12
             for s in rec["slots"].values():
                 s.update(root_lebs=size, data_lebs=940-size)
             self.sign(canonical(rec))
@@ -337,6 +339,7 @@ exec {command} "$@"
         self.check()
 
     def test_previous_requires_distinct_system_files(self):
+        (self.tree / "vendor_info").unlink()
         for slot in "ab":
             (self.tree / slot).rename(self.d / ("removed-" + slot))
         for index in (12, 13, 14):

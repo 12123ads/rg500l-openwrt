@@ -1,0 +1,57 @@
+.upgrade-modal-open, .upgrade-modal-open body { overflow: hidden; overscroll-behavior: none; }
+.upgrade-page { max-width: 56rem; margin-inline: auto; width: 100%; }
+.upgrade-drop { width: 100%; min-height: 18rem; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: .75rem; border: 1px dashed var(--border); border-radius: var(--card-inner-radius); padding: 2rem var(--card-inset); background: var(--surface-subtle); text-align: center; transition: border-color var(--duration-fast), background var(--duration-fast); }
+.upgrade-drop > span:last-child, .upgrade-file__name > span, .upgrade-note, .upgrade-ready > span, .upgrade-running > p { color: var(--text-secondary); font-size: var(--font-md); }
+.upgrade-drop > strong { font-size: var(--font-base); font-weight: var(--weight-medium); }
+.upgrade-drop.is-dragging { border-color: var(--accent); background: var(--accent-soft); }
+.upgrade-symbol { display: inline-flex; align-items: center; justify-content: center; width: 3.5rem; height: 3.5rem; flex: 0 0 3.5rem; border-radius: var(--radius-md); background: var(--accent-soft); color: var(--accent-text); }
+.upgrade-drop .upgrade-symbol { margin-bottom: .5rem; }
+.upgrade-file { display: flex; align-items: center; gap: 1rem; min-height: 6rem; }
+.upgrade-file__name { display: grid; overflow-wrap:anywhere; gap: .375rem; flex: 1; min-width: 0; }
+.upgrade-file__name > strong { overflow-wrap: anywhere; font-size: var(--font-base); font-weight: var(--weight-medium); }
+.upgrade-file__name > span, .upgrade-percent, .upgrade-time { font-variant-numeric: tabular-nums; }
+.upgrade-ready { display: flex; flex-wrap:wrap; gap: 1rem; align-items: center; justify-content: space-between; border-top: 1px solid var(--divider); margin-top: 1rem; padding-top: 1.25rem; }
+.upgrade-progress { margin-top: 1.25rem; }
+.upgrade-progress > div { display: flex; justify-content: space-between; gap: 1rem; color: var(--text-secondary); font-size: var(--font-md); }
+.upgrade-percent { display: inline-block; min-width: 4ch; text-align: right; }
+.upgrade-progress progress { appearance: none; display: block; width: 100%; height: .375rem; border: 0; border-radius: var(--radius-pill); overflow: hidden; margin-top: .75rem; background: var(--surface-hover); color: var(--accent); }
+.upgrade-progress progress::-webkit-progress-bar { background: var(--surface-hover); }
+.upgrade-progress progress::-webkit-progress-value { background: var(--accent); transition: width var(--duration-fast) linear; }
+.upgrade-progress progress::-moz-progress-bar { background: var(--accent); }
+.upgrade-note { margin-top: 1rem; }
+.upgrade-error { color: var(--danger-text); font-size: var(--font-md); margin-top: 1rem; overflow-wrap: anywhere; }
+:root[data-theme="dark"] .upgrade-error { color: var(--danger-text); }
+.upgrade-running { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1rem; padding: .75rem 0; text-align: center; }
+.upgrade-running > h2 { margin: .5rem 0 0; font-size: var(--font-lg); outline: none; }
+.upgrade-running > p { line-height: 1.7; }
+.upgrade-running > .app-button { margin-top: .25rem; }
+.upgrade-time > strong { display: inline-block; width: 3ch; color: var(--text); font-size: 2.5rem; line-height: 1.2; font-weight: var(--weight-medium); text-align: center; }
+.upgrade-dialog { max-width: min(28rem, calc(100% - 2rem)); width: 100%; max-height: calc(100dvh - 2rem); overflow-y: auto; margin: auto; padding: var(--card-inset); border: 1px solid var(--border); border-radius: var(--card-radius); background: var(--surface); color: var(--text); box-shadow: var(--shadow-popup); }
+.upgrade-dialog::backdrop { background: var(--overlay-backdrop); backdrop-filter: blur(3px); }
+.upgrade-confirm h2 { font-size: var(--font-lg); margin-bottom: 1rem; }
+.upgrade-confirm p { font-size: var(--font-md); color: var(--text-secondary); line-height: 1.7; }
+.upgrade-confirm p + p { margin-top: .75rem; }
+.upgrade-confirm__actions { margin-top: 1.5rem; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .75rem; }
+.upgrade-dialog[open] { animation: upgrade-dialog-in var(--duration-normal) var(--ease) both; }
+.upgrade-dialog[open]::backdrop { animation: upgrade-backdrop-in var(--duration-normal) var(--ease) both; }
+.upgrade-dialog[open].is-closing { animation: upgrade-dialog-out var(--duration-fast) var(--ease) both; }
+.upgrade-dialog[open].is-closing::backdrop { animation: upgrade-backdrop-out var(--duration-fast) both; }
+.upgrade-step-enter-active, .upgrade-step-leave-active { transition: opacity var(--duration-normal), transform var(--duration-normal) var(--ease); }
+.upgrade-step-enter-from, .upgrade-step-leave-to { opacity: 0; transform: translateY(.375rem); }
+@keyframes upgrade-dialog-in { from { opacity: 0; transform: translateY(.5rem) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes upgrade-dialog-out { to { opacity: 0; transform: translateY(.25rem) scale(.98); } }
+@keyframes upgrade-backdrop-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes upgrade-backdrop-out { to { opacity: 0; } }
+@media (hover: hover) { .upgrade-drop:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); } }
+@media (max-width: 600px) { .upgrade-drop { min-height: 15rem; } .upgrade-file { gap: .75rem; flex-wrap: wrap; } .upgrade-file__name { flex-basis: calc(100% - 5rem); } .upgrade-file > .app-button { margin-left: auto; } .upgrade-dialog { padding: var(--card-inset); } .upgrade-running { padding: .5rem 0; } }
+@media (prefers-reduced-motion: reduce) { .upgrade-dialog[open], .upgrade-dialog[open]::backdrop, .upgrade-step-enter-active, .upgrade-step-leave-active, .upgrade-progress progress::-webkit-progress-value { animation: none; transition: none; } }
+
+@container workspace (max-width:20rem) {
+  .upgrade-file { align-items:flex-start; }
+  .upgrade-file__name { flex-basis:100%; }
+  .upgrade-ready > .app-button { margin-inline-start:auto; }
+}
+
+.upgrade-confirm__notes { max-height: 42dvh; overflow-y: auto; margin: 1.2rem 0; padding: .8rem; border: 1px solid var(--border); border-radius: .8rem; }
+.upgrade-dialog.has-notes { max-width: min(46rem, calc(100vw - 2rem)); width: 100%; max-height: calc(100dvh - 2rem); overflow-y: auto; }
+.upgrade-confirm__notes > h3 { text-align: start; margin: 0 0 1rem; }

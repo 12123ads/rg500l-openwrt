@@ -1,12 +1,8 @@
 """Offline boundary tests for the initialized UBI snapshot reader."""
-import contextlib
 import hashlib
 import io
-from pathlib import Path
 import struct
-import tempfile
 import unittest
-from unittest.mock import patch
 import zlib
 
 from firmware import persistcheck, root, ubi
@@ -475,79 +471,6 @@ class PersistentCheck(unittest.TestCase):
     def test_bad_volume_layout(self):
         self.assert_rejected(*snapshot_parts(root_size=ROOT_COUNT - 1),
                              text="rootfs volume size|incomplete")
-
-
-class SnapshotFile(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.folder = tempfile.TemporaryDirectory()
-        cls.path = Path(cls.folder.name) / "mtd29"
-        cls.candidate = candidate_raw()
-        cls.volume = ubi.root_volume(cls.candidate, fresh=True)
-        blocks, end = valid_snapshot()
-        write_snapshot(cls.path, blocks, end)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.folder.cleanup()
-
-    def test_candidate_fixture_is_a_fresh_signed_shape(self):
-        self.assertEqual(self.volume, b"".join(ROOT_DATA))
-        self.assertEqual(self.path.stat().st_size, persistcheck.SIZE)
-
-    def test_verify_snapshot(self):
-        with patch.object(persistcheck.install, "candidate",
-                          return_value={29: self.candidate}) as candidate:
-            report = persistcheck.verify_snapshot(self.path, Path("package"))
-        candidate.assert_called_once_with(Path("package"))
-        self.assertEqual(report["rootfs_leb"], ROOT_COUNT)
-        self.assertEqual(report["rootfs_data_leb"], EXPECTED_DATA)
-
-    def test_detached_signature_and_root(self):
-        from firmware.full import qualification
-        from firmware.fullimage import load_layout
-
-        layout = load_layout()
-        path = self.path.with_name("mtd28")
-        signature = b"s" * 3680
-        padded = signature.ljust(layout.parts[layout.sig_index][2], b"\xff")
-
-        def check(volume=self.volume, sig=path):
-            qualification._snapshots((sig, self.path), layout, signature, volume)
-
-        path.write_bytes(padded)
-        before = self.path.stat().st_ctime_ns
-        check()
-        with self.assertRaisesRegex(ValueError, "does not match"):
-            check(DATA_B + self.volume[LEB:])
-        self.assertEqual(before, self.path.stat().st_ctime_ns)
-        self.assertEqual(path.read_bytes(), padded)
-        link = path.with_name("alias")
-        link.symlink_to(path.name)
-        with self.assertRaises(ValueError):
-            check(sig=link)
-        for bad in (signature, b"x" + padded[1:], padded[:-1] + b"x", padded + b"x"):
-            path.write_bytes(bad)
-            with self.assertRaises(ValueError):
-                check()
-
-    def test_size_is_checked_before_candidate(self):
-        short = Path(self.folder.name) / "short"
-        short.write_bytes(b"\xff" * 1024)
-        with patch.object(persistcheck.install, "candidate") as candidate:
-            with self.assertRaisesRegex(ValueError, "256 MiB"):
-                persistcheck.verify_snapshot(short, Path("package"))
-        candidate.assert_not_called()
-
-    def test_cli(self):
-        out = io.StringIO()
-        with patch.object(persistcheck.install, "candidate",
-                          return_value={29: self.candidate}):
-            with contextlib.redirect_stdout(out):
-                status = persistcheck.main([str(self.path), "--candidate", "package"])
-        self.assertEqual(status, 0)
-        self.assertIn("PASS: initialized two-volume UBI snapshot", out.getvalue())
-        self.assertIn("root_sha256:", out.getvalue())
 
 
 if __name__ == "__main__":

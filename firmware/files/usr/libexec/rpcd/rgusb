@@ -1,0 +1,37 @@
+#!/bin/sh
+# Bound composition and netifd readback. Configuration uses normal UCI apply.
+case "$1:${2-}" in
+	list:) echo '{"status":{}}'; exit 0;;
+	call:status) read -r request || :;;
+	*) exit 2;;
+esac
+
+. /usr/share/libubox/jshn.sh
+base=/sys/kernel/config/usb_gadget/rg
+udc=/sys/class/udc/11201000.usb
+json_init
+if [ "$(cat "$base/UDC" 2>/dev/null)" = 11201000.usb ]; then
+	for mode in ecm ncm rndis; do
+		fn="$base/functions/$mode.usb0"
+		[ "$(readlink -f "$base/configs/c.1/$mode.usb0")" = "$fn" ] || continue
+		[ "$(cat "$fn/ifname" 2>/dev/null)" = usb0 ] || continue
+		json_add_string active "$mode"
+		json_add_string device_mac "$(cat "$fn/dev_addr")"
+		json_add_string host_mac "$(cat "$fn/host_addr")"
+		break
+	done
+	for pair in adb:ffs.adb at:acm.GS0; do
+		if [ -L "$base/configs/c.1/${pair#*:}" ]; then
+			json_add_boolean "${pair%:*}" 1
+		else
+			json_add_boolean "${pair%:*}" 0
+		fi
+	done
+fi
+json_add_string state "$(cat "$udc/state" 2>/dev/null)"
+json_add_string speed "$(cat "$udc/current_speed" 2>/dev/null)"
+if iface=$(ubus -t 2 call network.interface.usb status 2>/dev/null) &&
+   [ "$(jsonfilter -s "$iface" -e '@.l3_device')" = usb0 ]; then
+	json_add_string address "$(jsonfilter -s "$iface" -e '@["ipv4-address"][0].address')"
+fi
+json_dump

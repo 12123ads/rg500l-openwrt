@@ -5,8 +5,25 @@
 #define MT6890_PWR_STATUS_2ND 0x170
 
 #define MTK_SCPD_MT6890_MD BIT(14)
+#define MTK_SCPD_MT6890_PCIE BIT(15)
+
+/* MT6890 SCPSYS: only domains described in the board DT are registered. */
+#define MT6890_PEXTP_DOMAIN(_name, _bit, _con, _pdn, _ack) { \
+	.name = _name, .sta_mask = BIT(_bit), .ctl_offs = _con, \
+	.caps = MTK_SCPD_MT6890_PCIE, \
+	.sram_pdn_bits = _pdn, .sram_pdn_ack_bits = _ack, \
+	.pwr_sta_offs = MT6890_PWR_STATUS, \
+	.pwr_sta2nd_offs = MT6890_PWR_STATUS_2ND, \
+}
 
 static const struct scpsys_domain_data mt6890_domains[] = {
+	[1] = MT6890_PEXTP_DOMAIN("pextp_d_2lx1", 12, 0x330, BIT(8), BIT(12)),
+	[2] = MT6890_PEXTP_DOMAIN("pextp_r_2lx1", 13, 0x334, BIT(8), BIT(12)),
+	[3] = MT6890_PEXTP_DOMAIN("pextp_r_1lx2", 14, 0x338, BIT(8), BIT(12)),
+	[17] = MT6890_PEXTP_DOMAIN("pextp_d_2lx1_phy", 3, 0x30c, 0, 0),
+	[18] = MT6890_PEXTP_DOMAIN("pextp_r_2lx1_phy", 4, 0x310, 0, 0),
+	[19] = MT6890_PEXTP_DOMAIN("pextp_r_1lx2_0p_phy", 5, 0x314, 0, 0),
+	[20] = MT6890_PEXTP_DOMAIN("pextp_r_1lx2_1p_phy", 6, 0x318, 0, 0),
 	[7] = {
 		.name = "md1",
 		.sta_mask = BIT(0),

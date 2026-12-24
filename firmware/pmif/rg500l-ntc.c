@@ -46,12 +46,13 @@ static int rg_ntc_calibration(struct device_node *adc, unsigned trim[3])
 	sdev = spmi_find_device_by_of_node(chip);
 	of_node_put(chip);
 	if (!sdev)
-		return -ENODEV;
+		return -EPROBE_DEFER;
 	/* Only the matched read-only bus can have passed our chip ID check.
 	 * No dependency on the PMIC driver after the trim has been copied. */
 	device_lock(&sdev->dev);
-	if (sdev->usid == RG_MT6330 && sdev->dev.driver &&
-	    !strcmp(sdev->dev.driver->name, "rg500l-mt6330-ro"))
+	if (!sdev->dev.driver)
+		err = -EPROBE_DEFER;
+	else if (sdev->usid == RG_MT6330 && !strcmp(sdev->dev.driver->name, "rg500l-mt6330-ro"))
 		err = rg_ntc_trim(sdev, rg_trim_read, trim);
 	device_unlock(&sdev->dev);
 	spmi_device_put(sdev);

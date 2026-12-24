@@ -116,6 +116,24 @@ class PPEReport(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe_pair(bad)
 
+    def test_ipv6_route_snapshot(self):
+        # Five-line resident sysfs format. Slots and MIB baselines differ by direction.
+        sample = """running=1 returned=7 discarded=0 collisions=0 bridge_submitted=7 same_flow=0 same_flow6=1
+up submitted=0 misses=0 failed=0 slot=0 mib_valid=0 packets=0 fallback=0 rx_valid=0
+down submitted=0 misses=0 failed=0 slot=0 mib_valid=0 packets=0 fallback=0 rx_valid=0
+up6 submitted=7 misses=0 failed=0 slot=11 mib_valid=1 packets=97 fallback=0 rx_valid=1 flow_packets=7 before=90 translated=7 ready=1 proto=17 src=2001:db8::ff12 src_port=41005 dst=2001:db8:400::f dst_port=53 probe_hlim=61 return_hlim=60 rxd4=0x002d800b reason=0x16 sport=5 rx_index=11 matched_slot=11
+down6 submitted=5 misses=0 failed=0 slot=12 mib_valid=1 packets=22 fallback=0 rx_valid=0 flow_packets=5 before=17 translated=0 ready=1 proto=17 src=2001:db8:400::f src_port=53 dst=2001:db8::ff12 dst_port=41005 probe_hlim=58 return_hlim=0"""
+        result = snapshot(sample)
+        self.assertEqual((result["up6"]["delta"], result["down6"]["delta"]), (7, 5))
+        self.assertEqual(result["up6"]["src"], result["down6"]["dst"])
+        self.assertEqual(result["up6"]["src_port"], result["down6"]["dst_port"])
+        self.assertEqual(result["up6"]["return"]["index"], 11)
+        self.assertTrue(result["bidirectional_counter_evidence6"])
+        self.assertFalse(result["bidirectional_counter_evidence"])
+        changed = snapshot(sample.replace("return_hlim=60", "return_hlim=61"))
+        self.assertEqual(changed["up6"]["result"], "hop-limit-mismatch")
+        self.assertFalse(changed["bidirectional_counter_evidence6"])
+
     def test_modern(self):
         header, up, down = LEGACY.splitlines()
         lines = [header + " bridge_submitted=1",

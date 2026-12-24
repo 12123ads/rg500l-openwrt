@@ -3,7 +3,7 @@ ARCH:=aarch64
 SUBTARGET:=mt6890
 BOARDNAME:=MT6890 / RG500L-EU (AB256)
 CPU_TYPE:=cortex-a53
-FEATURES:=fpu gpio nand squashfs usb usbgadget
+FEATURES:=fpu gpio nand pci pcie squashfs usb usbgadget
 KERNELNAME:=Image
 DEFAULT_PROFILE:=quectel_rg500l-eu
 # The other MediaTek boards patch a different Ethernet and NAND interface.

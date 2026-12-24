@@ -15,6 +15,8 @@
 #include <linux/udp.h>
 #include <linux/unaligned.h>
 #include <net/ip.h>
+#include <net/ipv6.h>
+#include <net/dsfield.h>
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_flow_table.h>
 #include "mtk_eth_soc.h"
@@ -24,7 +26,9 @@
 struct rg_slot {
 	const struct flow_offload_tuple *owner; /* identity only, never dereference */
 	int ingress, egress;
-	bool accounted;
+	u8 l4proto; /* retained with orig during return quarantine */
+	u8 probe_hop_limit, return_hop_limit;
+	bool accounted, ipv6;
 	unsigned long reuse_after;
 	u64 submitted, base, translated;
 	bool online, missed;
@@ -44,10 +48,10 @@ struct rg_ppe {
 	dma_addr_t phys, mib_phys;
 	void *mib;
 	struct rg_slot *slots;
-	struct rg_path path[2];
+	struct rg_path path[2][2]; /* IPv4/IPv6, original/reply */
 	u64 returned, discarded, collisions, bridge_submitted;
 	u32 drop_rxd4;
-	bool running, diagnostic, probed, probe_vlan, probe_rx, other_rx;
+	bool running, enabled, diagnostic, probed, probe_vlan, probe_rx, other_rx;
 	u32 probe_rxd4, other_rxd4;
 	struct rg_scan learned;
 	u64 probe_base;
@@ -81,30 +85,37 @@ static bool rg_packets(struct rg_ppe *p, u16 index, u64 *count)
 	return true;
 }
 
+static bool rg_same_flow(struct rg_ppe *p, bool ipv6)
+{
+	struct rg_path *path = p->path[ipv6];
+	const struct flow_offload_tuple *up, *down;
+
+	if (!p->running || !path[0].active || !path[1].active)
+		return false;
+	up = p->slots[path[0].index].owner;
+	down = p->slots[path[1].index].owner;
+	return up && down &&
+		container_of(up, struct flow_offload, tuplehash[0].tuple) ==
+		container_of(down, struct flow_offload, tuplehash[1].tuple);
+}
+
 static ssize_t rg_ppe_show(struct device *dev, struct device_attribute *attr,
 			   char *buf)
 {
 	struct mtk_eth *eth = dev_get_drvdata(dev);
 	struct rg_ppe *p = eth->rg_ppe;
-	bool same_flow = false;
+	static const char * const names[] = { "up", "down", "up6", "down6" };
 	int n, i;
 
 	spin_lock_bh(&eth->page_lock);
-	if (p->running && p->path[0].active && p->path[1].active) {
-		const struct flow_offload_tuple *up = p->slots[p->path[0].index].owner;
-		const struct flow_offload_tuple *down = p->slots[p->path[1].index].owner;
-
-		/* Compare the enclosing flow addresses without dereferencing owners. */
-		same_flow = up && down &&
-			container_of(up, struct flow_offload, tuplehash[0].tuple) ==
-			container_of(down, struct flow_offload, tuplehash[1].tuple);
-	}
-	n = sysfs_emit(buf, "running=%u returned=%llu discarded=%llu collisions=%llu bridge_submitted=%llu same_flow=%u\n",
-		       p->running, p->returned, p->discarded, p->collisions, p->bridge_submitted, same_flow);
+	n = sysfs_emit(buf, "running=%u returned=%llu discarded=%llu collisions=%llu bridge_submitted=%llu same_flow=%u same_flow6=%u\n",
+		       p->running, p->returned, p->discarded, p->collisions, p->bridge_submitted,
+		       rg_same_flow(p, false), rg_same_flow(p, true));
 	if (p->discarded)
 		n += sysfs_emit_at(buf, n, "last_drop_rxd4=0x%08x\n", p->drop_rxd4);
-	for (i = 0; i < 2; i++) {
-		struct rg_path *d = &p->path[i];
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		bool ipv6 = i >= 2;
+		struct rg_path *d = &p->path[ipv6][i % 2];
 		u64 hits = 0;
 		struct rg_slot *s = &p->slots[d->index];
 		bool valid = p->running && d->active && rg_packets(p, d->index, &hits);
@@ -112,11 +123,24 @@ static ssize_t rg_ppe_show(struct device *dev, struct device_attribute *attr,
 		n += sysfs_emit_at(buf, n,
 			"%s submitted=%llu misses=%llu failed=%u slot=%u mib_valid=%u packets=%llu "
 			"fallback=%llu rx_valid=%u",
-			i ? "down" : "up", d->submitted, d->misses, d->failed || (d->active && s->missed),
+			names[i], d->submitted, d->misses, d->failed || (d->active && s->missed),
 			d->index, valid, hits, d->fallback, d->rx_valid);
 		if (d->active)
 			n += sysfs_emit_at(buf, n, " flow_packets=%llu before=%llu translated=%llu ready=%u",
 					   s->submitted, s->base, s->translated, s->online);
+		if (ipv6 && d->active) {
+			const struct rg_tuple6 *key = &p->table[d->index].v6.orig;
+			struct in6_addr src, dst;
+			int j;
+
+			for (j = 0; j < 4; j++) {
+				src.s6_addr32[j] = htonl(key->src[j]);
+				dst.s6_addr32[j] = htonl(key->dst[j]);
+			}
+			n += sysfs_emit_at(buf, n, " proto=%u src=%pI6c src_port=%u dst=%pI6c dst_port=%u probe_hlim=%u return_hlim=%u",
+					   s->l4proto, &src, key->ports >> 16, &dst, key->ports & 0xffff,
+					   s->probe_hop_limit, s->return_hop_limit);
+		}
 		if (d->rx_valid)
 			n += sysfs_emit_at(buf, n,
 				" rxd4=0x%08x reason=0x%02x sport=%u rx_index=%u matched_slot=%u",
@@ -128,6 +152,33 @@ static ssize_t rg_ppe_show(struct device *dev, struct device_attribute *attr,
 	return n;
 }
 static DEVICE_ATTR_RO(rg_ppe);
+
+static ssize_t rg_ppe_enable_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct mtk_eth *eth = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(eth->rg_ppe->enabled));
+}
+
+static ssize_t rg_ppe_enable_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct mtk_eth *eth = dev_get_drvdata(dev);
+	bool enable;
+	int err = kstrtobool(buf, &enable);
+
+	if (err)
+		return err;
+	/* Serialize with submission only. In-flight returns and nft teardown
+	 * still use the existing table when new traffic takes the software path.
+	 */
+	spin_lock_bh(&eth->page_lock);
+	WRITE_ONCE(eth->rg_ppe->enabled, enable);
+	spin_unlock_bh(&eth->page_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(rg_ppe_enable);
 
 /* Publish the control word last. The diagnostic uses either an empty
  * table before transmission or the single learned row after its return. */
@@ -374,6 +425,7 @@ static DEVICE_ATTR_RO(rg_ppe_verify);
 
 static struct attribute *rg_attrs[] = {
 	&dev_attr_rg_ppe.attr,
+	&dev_attr_rg_ppe_enable.attr,
 #ifndef RG500L_PPE_RESIDENT
 	&dev_attr_rg_ppe_probe.attr, &dev_attr_rg_ppe_verify.attr,
 #endif
@@ -410,6 +462,7 @@ void mt6890_ppe_init(struct mtk_eth *eth)
 	p->mib = dmam_alloc_coherent(dev, RG_FOE_COUNT * 16, &p->mib_phys, GFP_KERNEL);
 	if (!p->table || !p->mib || upper_32_bits(p->phys) || upper_32_bits(p->mib_phys))
 		goto unavailable;
+	p->enabled = true;
 	eth->rg_ppe = p;
 	if (devm_device_add_group(dev, &rg_group))
 		dev_warn(dev, "PPE statistics unavailable\n");
@@ -463,7 +516,10 @@ void mt6890_ppe_start(struct mtk_eth *eth)
 	writel(cfg, base + MTK_PPE_TB_CFG);
 	writel(0x12345678, base + MTK_PPE_HASH_SEED);
 	writel(~0U, base + MTK_PPE_IP_PROTO_CHK);
-	writel(MTK_PPE_FLOW_CFG_IP4_NAPT | MTK_PPE_MD_TOAP_BYP_CRSN0 |
+	/* Factory ppe_setfoe_ebl includes bit 9 at FE+0xe04. Only enable
+	 * IPv6 five-tuple routing for the resident path; diagnostics use IPv4. */
+	writel(MTK_PPE_FLOW_CFG_IP4_NAPT | (p->diagnostic ? 0 : MTK_PPE_FLOW_CFG_IP6_5T_ROUTE) |
+	       MTK_PPE_MD_TOAP_BYP_CRSN0 |
 	       MTK_PPE_MD_TOAP_BYP_CRSN1 | MTK_PPE_MD_TOAP_BYP_CRSN2,
 	       base + MTK_PPE_FLOW_CFG);
 	writel(0, base + MTK_PPE_DEFAULT_CPU_PORT);
@@ -513,7 +569,7 @@ void mt6890_ppe_stop(struct mtk_eth *eth)
 	writel(0, p->base + MTK_PPE_MIB_CFG);
 }
 
-static struct rg_tuple rg_key(const struct flow_offload_tuple *t)
+static struct rg_tuple rg_key4(const struct flow_offload_tuple *t)
 {
 	return (struct rg_tuple) {
 		.src = ntohl(t->src_v4.s_addr), .dst = ntohl(t->dst_v4.s_addr),
@@ -521,23 +577,56 @@ static struct rg_tuple rg_key(const struct flow_offload_tuple *t)
 	};
 }
 
+static void rg_key6(struct rg_tuple6 *key, const struct in6_addr *src,
+		    const struct in6_addr *dst, u32 ports)
+{
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		key->src[i] = ntohl(src->s6_addr32[i]);
+		key->dst[i] = ntohl(dst->s6_addr32[i]);
+	}
+	key->ports = ports;
+}
+
+static unsigned int rg_flow_key(const struct flow_offload_tuple *t, union rg_key *key)
+{
+	if (t->l3proto == AF_INET6) {
+		rg_key6(&key->v6, &t->src_v6, &t->dst_v6,
+			(u32)ntohs(t->src_port) << 16 | ntohs(t->dst_port));
+		return rg_hash6(&key->v6);
+	}
+	key->v4 = rg_key4(t);
+	return rg_hash(key->v4);
+}
+
+static bool rg_key_matches(const struct rg_foe *row, const union rg_key *key,
+			   bool ipv6, bool hit)
+{
+	if (ipv6)
+		return !memcmp(&row->v6.orig, &key->v6, sizeof(key->v6));
+	return rg_same(hit ? row->translated : row->orig, key->v4);
+}
+
 static int rg_bind(struct mtk_eth *eth, const struct flow_offload_tuple *t,
 		   const struct flow_offload_tuple *other, unsigned int port,
 		   const u8 *dest, const u8 *src)
 {
 	struct rg_ppe *p = eth->rg_ppe;
-	struct rg_tuple key = rg_key(t);
-	unsigned int index = rg_hash(key), i;
+	bool ipv6 = t->l3proto == AF_INET6;
+	unsigned int ways = ipv6 ? RG_FOE_IPV6_WAYS : RG_FOE_WAYS;
+	union rg_key key;
+	unsigned int index = rg_flow_key(t, &key), i;
 	struct rg_foe entry;
 	int free = -1;
 
-	for (i = index; i < index + RG_FOE_WAYS; i++) {
+	for (i = index; i < index + ways; i++) {
 		struct rg_slot *s = &p->slots[i];
 
 		if (s->owner == t)
 			return i;
 		/* Misses identify their owner by key, not by RX index. The
-		 * quarantine must therefore cover all four ways for that key.
+		 * quarantine must therefore cover every way for that key.
 		 * An unsubmitted entry cannot have a return in flight. */
 		if (!s->owner && (!s->submitted || time_after_eq(jiffies, s->reuse_after))) {
 			if (free < 0)
@@ -545,18 +634,29 @@ static int rg_bind(struct mtk_eth *eth, const struct flow_offload_tuple *t,
 			continue;
 		}
 		/* A hardware key has no input ifindex. Never alias two sessions. */
-		if (rg_same(p->table[i].orig, key))
+		if (s->ipv6 == ipv6 && s->l4proto == t->l4proto &&
+		    rg_key_matches(&p->table[i], &key, ipv6, false))
 			return -1;
 	}
+	/* Existing owners can keep forwarding. A new owner cannot submit a
+	 * probe yet, so avoid occupying a way and flushing the entire cache.
+	 */
+	if (p->path[ipv6][!!port].testing)
+		return -1;
 	if (free < 0) {
 		p->collisions++;
 		return -1;
 	}
-	if (!rg_encode(&entry, key, rg_key(other), t->l4proto, port, dest, src))
+	if (ipv6) {
+		if (!rg_encode6(&entry, &key.v6, t->l4proto, port, dest, src))
+			return -1;
+	} else if (!rg_encode(&entry, key.v4, rg_key4(other), t->l4proto, port, dest, src)) {
 		return -1;
+	}
 	rg_publish(eth, &p->table[free], entry);
 	p->slots[free] = (struct rg_slot) {
 		.owner = t, .ingress = t->iifidx, .egress = other->iifidx,
+		.l4proto = t->l4proto, .ipv6 = ipv6,
 	};
 	return free;
 }
@@ -566,11 +666,12 @@ void mt6890_ppe_forget(struct flow_offload *flow)
 	struct mtk_mac *mac;
 	struct mtk_eth *eth;
 	struct rg_ppe *p;
+	bool ipv6 = flow->tuplehash[0].tuple.l3proto == AF_INET6;
 	bool cleared = false;
 	int dir;
 
 	if (flow->type != NF_FLOW_OFFLOAD_ROUTE ||
-	    flow->tuplehash[0].tuple.l3proto != AF_INET)
+	    (!ipv6 && flow->tuplehash[0].tuple.l3proto != AF_INET))
 		return;
 	rcu_read_lock();
 	mac = mt6890_ppe_mac(dev_get_by_index_rcu(nf_ct_net(flow->ct),
@@ -582,17 +683,20 @@ void mt6890_ppe_forget(struct flow_offload *flow)
 	spin_lock_bh(&eth->page_lock);
 	for (dir = 0; p->running && dir < 2; dir++) {
 		const struct flow_offload_tuple *t = &flow->tuplehash[dir].tuple;
-		unsigned int first = rg_hash(rg_key(t)), i;
+		union rg_key key;
+		unsigned int first = rg_flow_key(t, &key), i;
+		unsigned int ways = ipv6 ? RG_FOE_IPV6_WAYS : RG_FOE_WAYS;
+		struct rg_path *d = &p->path[ipv6][dir];
 
-		for (i = first; i < first + RG_FOE_WAYS; i++) {
+		for (i = first; i < first + ways; i++) {
 			if (p->slots[i].owner != t)
 				continue;
 			WRITE_ONCE(p->table[i].ib1, 0);
 			dma_wmb();
-			if (p->path[dir].index == i)
-				p->path[dir].active = false;
-			if (p->path[dir].pending == i)
-				p->path[dir].testing = false;
+			if (d->index == i)
+				d->active = false;
+			if (d->pending == i)
+				d->testing = false;
 			p->slots[i].owner = NULL;
 			p->slots[i].reuse_after = jiffies + HZ;
 			cleared = true;
@@ -608,27 +712,36 @@ EXPORT_SYMBOL_GPL(mt6890_ppe_forget);
 
 /* One outstanding probe per direction. A different flow must not inherit
  * another slot's MIB delta or a translated return from a previous dial. */
-static bool rg_ready(struct rg_ppe *p, int dir, int index)
+static bool rg_probe_ok(struct rg_ppe *p, bool ipv6, int dir)
 {
-	struct rg_path *d = &p->path[dir];
-	struct rg_slot *s = &p->slots[index];
+	struct rg_path *d = &p->path[ipv6][dir];
+	struct rg_slot *pending;
 	u64 hits;
 
-	if (d->failed || s->missed)
+	if (d->failed)
 		return false;
-	if (d->testing && !time_before(jiffies, d->probe)) {
-		struct rg_slot *pending = &p->slots[d->pending];
-
-		d->testing = false;
-		if (!pending->owner || pending->submitted != 1 ||
-		    !rg_packets(p, d->pending, &hits) ||
-		    hits != ((pending->base + 1) & GENMASK_ULL(39, 0)) ||
-		    pending->translated != (dir ? 0 : 1)) {
-			d->failed = true;
-			return false;
-		}
-		pending->online = true;
+	if (!d->testing || time_before(jiffies, d->probe))
+		return true;
+	pending = &p->slots[d->pending];
+	d->testing = false;
+	if (!pending->owner || pending->submitted != 1 ||
+	    !rg_packets(p, d->pending, &hits) ||
+	    hits != ((pending->base + 1) & GENMASK_ULL(39, 0)) ||
+	    pending->translated != (dir ? 0 : 1)) {
+		d->failed = true;
+		return false;
 	}
+	pending->online = true;
+	return true;
+}
+
+static bool rg_ready(struct rg_ppe *p, bool ipv6, int dir, int index)
+{
+	struct rg_path *d = &p->path[ipv6][dir];
+	struct rg_slot *s = &p->slots[index];
+
+	if (s->missed)
+		return false;
 	if (s->online)
 		return true;
 	if (d->testing || s->submitted)
@@ -638,9 +751,9 @@ static bool rg_ready(struct rg_ppe *p, int dir, int index)
 	return !d->failed;
 }
 
-static void rg_sent(struct rg_ppe *p, int dir, int index)
+static void rg_sent(struct rg_ppe *p, bool ipv6, int dir, int index)
 {
-	struct rg_path *d = &p->path[dir];
+	struct rg_path *d = &p->path[ipv6][dir];
 
 	if (!p->slots[index].submitted++) {
 		d->testing = true;
@@ -683,7 +796,7 @@ static bool rg_ingress_ok(const struct sk_buff *skb, int dir,
 /* Preserve the input frame for nft if QDMA refuses submission. */
 static bool rg_queue_flow(struct net_device *lan, struct sk_buff *skb)
 {
-	const int extra = sizeof(rg_probe_tag);
+	const unsigned int extra = sizeof(rg_probe_tag);
 	struct sk_buff *out = skb;
 	u8 *mac;
 
@@ -710,6 +823,40 @@ static bool rg_queue_flow(struct net_device *lan, struct sk_buff *skb)
 	return false;
 }
 
+/* Both callers have the network header at skb->data. Only complete TCP/UDP
+ * headers at their fixed IP offset can be submitted or attributed to a row.
+ */
+static unsigned int rg_transport(const struct sk_buff *skb, __be16 ethertype, u8 *proto)
+{
+	unsigned int offset;
+
+	if (ethertype == htons(ETH_P_IPV6)) {
+		const struct ipv6hdr *ip = ipv6_hdr(skb);
+
+		offset = sizeof(*ip);
+		if (skb_headlen(skb) < offset || ip->version != 6 ||
+		    ntohs(ip->payload_len) + offset != skb->len)
+			return 0;
+		*proto = ip->nexthdr;
+	} else if (ethertype == htons(ETH_P_IP)) {
+		const struct iphdr *ip = ip_hdr(skb);
+
+		offset = sizeof(*ip);
+		if (skb_headlen(skb) < offset || ip->version != 4 ||
+		    ip->ihl != 5 || ip_is_fragment(ip) || ntohs(ip->tot_len) != skb->len)
+			return 0;
+		*proto = ip->protocol;
+	} else {
+		return 0;
+	}
+
+	if (*proto == IPPROTO_TCP && skb_headlen(skb) >= offset + sizeof(struct tcphdr))
+		return offset;
+	if (*proto == IPPROTO_UDP && skb_headlen(skb) >= offset + sizeof(struct udphdr))
+		return offset;
+	return 0;
+}
+
 bool mt6890_ppe_xmit(struct flow_offload *flow, int dir, struct sk_buff *skb, bool account)
 {
 	const struct flow_offload_tuple *up = &flow->tuplehash[0].tuple;
@@ -720,6 +867,9 @@ bool mt6890_ppe_xmit(struct flow_offload *flow, int dir, struct sk_buff *skb, bo
 	struct mtk_eth *eth;
 	struct rg_ppe *p;
 	bool bridge = skb->pkt_type == PACKET_OTHERHOST;
+	bool ipv6 = up->l3proto == AF_INET6;
+	unsigned int offset;
+	u8 proto;
 	int index;
 	bool sent = false;
 
@@ -734,7 +884,9 @@ bool mt6890_ppe_xmit(struct flow_offload *flow, int dir, struct sk_buff *skb, bo
 			     skb->mac_len, skb_is_gso(skb), skb_is_nonlinear(skb),
 			     !!skb->mark, !!skb->priority);
 
-	if (!net_eq(net, &init_net) || !test_bit(NF_FLOW_SNAT, &flow->flags) ||
+	if (!net_eq(net, &init_net) || flow->type != NF_FLOW_OFFLOAD_ROUTE ||
+	    (!ipv6 && up->l3proto != AF_INET) || down->l3proto != up->l3proto ||
+	    !!test_bit(NF_FLOW_SNAT, &flow->flags) == ipv6 ||
 	    test_bit(NF_FLOW_DNAT, &flow->flags) || flow->priority ||
 	    up->xmit_type != FLOW_OFFLOAD_XMIT_NEIGH ||
 	    down->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT ||
@@ -742,22 +894,24 @@ bool mt6890_ppe_xmit(struct flow_offload *flow, int dir, struct sk_buff *skb, bo
 	    down->out.ifidx != up->iifidx || up->encap_num || down->encap_num ||
 	    up->in_vlan_ingress || down->in_vlan_ingress || down->bridge_vlan ||
 	    !is_valid_ether_addr(down->out.h_dest) || !is_valid_ether_addr(down->out.h_source) ||
-	    skb->protocol != htons(ETH_P_IP) ||
+	    skb->protocol != (ipv6 ? htons(ETH_P_IPV6) : htons(ETH_P_IP)) ||
 	    skb->mark || skb->priority || skb_is_gso(skb) || skb_is_nonlinear(skb) ||
 	    skb->ip_summed == CHECKSUM_PARTIAL || skb_vlan_tag_present(skb) ||
 	    skb_headroom(skb) < ETH_HLEN || skb_mac_header(skb) != skb->data - ETH_HLEN ||
-	    eth_hdr(skb)->h_proto != htons(ETH_P_IP) || skb_network_offset(skb) ||
-	    ip_hdr(skb)->version != 4 || ip_hdr(skb)->ihl != 5 ||
-	    ntohs(ip_hdr(skb)->tot_len) != skb->len || ip_hdr(skb)->tos ||
+	    eth_hdr(skb)->h_proto != skb->protocol || skb_network_offset(skb) ||
 	    skb->len > ETH_DATA_LEN || skb->len < ETH_ZLEN - ETH_HLEN)
 		return false;
-	if (up->l4proto == IPPROTO_TCP) {
-		const struct tcphdr *th = (const void *)(ip_hdr(skb) + 1);
+	offset = rg_transport(skb, skb->protocol, &proto);
+	if (!offset || proto != up->l4proto ||
+	    (ipv6 ? (ipv6_hdr(skb)->hop_limit <= 1 || ipv6_get_dsfield(ipv6_hdr(skb))) :
+		    ip_hdr(skb)->tos))
+		return false;
+	if (proto == IPPROTO_TCP) {
+		const struct tcphdr *th = (const void *)(skb->data + offset);
 
 		if (th->syn || th->fin || th->rst || !th->ack)
 			return false;
-	} else if (up->l4proto != IPPROTO_UDP ||
-		   !((const struct udphdr *)(ip_hdr(skb) + 1))->check) {
+	} else if (!((const struct udphdr *)(skb->data + offset))->check) {
 		return false;
 	}
 	lan = dev_get_by_index_rcu(net, up->iifidx);
@@ -772,22 +926,27 @@ bool mt6890_ppe_xmit(struct flow_offload *flow, int dir, struct sk_buff *skb, bo
 
 	eth = mac->hw;
 	p = eth->rg_ppe;
-	if (!p)
+	if (!p || !READ_ONCE(p->enabled))
 		return false;
 	spin_lock_bh(&eth->page_lock);
-	if (p->diagnostic || !p->running || p->path[dir].failed || test_bit(MTK_RESETTING, &eth->state) ||
+	if (!p->enabled || p->diagnostic || !p->running || test_bit(MTK_RESETTING, &eth->state) ||
 	    test_bit(NF_FLOW_TEARDOWN, &flow->flags) || test_bit(NF_FLOW_CLOSING, &flow->flags) ||
-	    rcu_access_pointer(eth->prog) || !netif_running(lan) || !netif_running(wan))
+	    rcu_access_pointer(eth->prog) || !netif_running(lan) || !netif_running(wan) ||
+	    !rg_probe_ok(p, ipv6, dir))
 		goto out;
 	index = rg_bind(eth, &flow->tuplehash[dir].tuple, &flow->tuplehash[!dir].tuple,
 			dir ? mac->id + 1 : 0,
 			dir ? down->out.h_dest : down->out.h_source,
 			dir ? down->out.h_source : down->out.h_dest);
-	if (index >= 0 && rg_ready(p, dir, index) && rg_queue_flow(lan, skb)) {
+	if (index < 0 || !rg_ready(p, ipv6, dir, index))
+		goto out;
+	if (ipv6 && !p->slots[index].submitted)
+		p->slots[index].probe_hop_limit = ipv6_hdr(skb)->hop_limit;
+	if (rg_queue_flow(lan, skb)) {
 		if (bridge)
 			p->bridge_submitted++;
 		p->slots[index].accounted = account;
-		rg_sent(p, dir, index);
+		rg_sent(p, ipv6, dir, index);
 		sent = true;
 	}
 out:
@@ -806,9 +965,12 @@ void mt6890_ppe_rx(struct mtk_eth *eth, struct sk_buff *skb, u32 rxd4)
 	unsigned int reason = rg_reason(rxd4);
 	bool hit = reason == MTK_PPE_CPU_REASON_HIT_BIND_FORCE_CPU;
 	struct rg_path *path;
-	struct rg_tuple key;
-	const struct iphdr *ip;
-	unsigned int i, first, end;
+	union rg_key key;
+	__be16 ethertype;
+	bool ipv6;
+	u8 proto;
+	u32 ports;
+	unsigned int offset, i, first, end;
 
 	rcu_read_lock();
 	spin_lock(&eth->page_lock);
@@ -844,40 +1006,53 @@ void mt6890_ppe_rx(struct mtk_eth *eth, struct sk_buff *skb, u32 rxd4)
 		dev_kfree_skb_any(skb);
 		return;
 	}
-	if (!p->running || skb->len < ETH_HLEN + sizeof(*ip) + 4)
+	if (!p->running || skb_headlen(skb) < 2 * ETH_ALEN + sizeof(rg_probe_tag))
 		goto drop;
 	/* A miss returns the original tagged frame. Remove our internal
 	 * tag before restoring the Ethernet header for software ingress. */
 	if (!memcmp(skb->data + 2 * ETH_ALEN, rg_probe_tag, sizeof(rg_probe_tag))) {
-		if (skb_headlen(skb) < VLAN_ETH_HLEN + sizeof(*ip) + 4)
+		if (skb_headlen(skb) < VLAN_ETH_HLEN)
 			goto drop;
 		memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
 		skb_pull(skb, VLAN_HLEN);
 	}
 	skb_reset_mac_header(skb);
-	if (eth_hdr(skb)->h_proto != htons(ETH_P_IP))
-		goto drop;
+	ethertype = eth_hdr(skb)->h_proto;
 	skb_pull(skb, ETH_HLEN);
 	skb_reset_network_header(skb);
-	ip = ip_hdr(skb);
-	if (ip->version != 4 || ip->ihl != 5 || ip_is_fragment(ip) ||
-	    (ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP) ||
-	    ntohs(ip->tot_len) != skb->len)
+	offset = rg_transport(skb, ethertype, &proto);
+	if (!offset)
 		goto drop;
-	key.src = ntohl(ip->saddr);
-	key.dst = ntohl(ip->daddr);
-	key.ports = get_unaligned_be32(ip + 1);
-	first = hit ? rg_index(rxd4) : rg_hash(key);
-	end = first + (hit ? 1 : RG_FOE_WAYS);
+	ports = get_unaligned_be32(skb->data + offset);
+	ipv6 = ethertype == htons(ETH_P_IPV6);
+	if (ipv6) {
+		const struct ipv6hdr *ip = ipv6_hdr(skb);
+
+		rg_key6(&key.v6, &ip->saddr, &ip->daddr, ports);
+	} else {
+		key.v4.src = ntohl(ip_hdr(skb)->saddr);
+		key.v4.dst = ntohl(ip_hdr(skb)->daddr);
+		key.v4.ports = ports;
+	}
+	if (hit) {
+		first = rg_index(rxd4);
+		end = first + 1;
+	} else if (ipv6) {
+		first = rg_hash6(&key.v6);
+		end = first + RG_FOE_IPV6_WAYS;
+	} else {
+		first = rg_hash(key.v4);
+		end = first + RG_FOE_WAYS;
+	}
 	for (i = first; i < end; i++) {
 		struct rg_slot *s = &p->slots[i];
 		struct rg_foe *e = &p->table[i];
 		int dir;
 
-		if (!s->owner || !s->submitted || !!(e->ib1 & BIT(30)) != (ip->protocol == IPPROTO_UDP) ||
-		    !rg_same(hit ? e->translated : e->orig, key))
+		if (!s->owner || !s->submitted || s->ipv6 != ipv6 || s->l4proto != proto ||
+		    !rg_key_matches(e, &key, ipv6, hit))
 			continue;
-		dir = !!(e->ib2 & MTK_FOE_IB2_DEST_PORT);
+		dir = !!((ipv6 ? e->v6.ib2 : e->ib2) & MTK_FOE_IB2_DEST_PORT);
 		if (hit && dir)
 			goto drop;
 		dev = dev_get_by_index_rcu(&init_net, hit ? s->egress : s->ingress);
@@ -888,11 +1063,13 @@ void mt6890_ppe_rx(struct mtk_eth *eth, struct sk_buff *skb, u32 rxd4)
 		 * submission has already changed the MIB slot. On fallback the
 		 * owner was found by key, never by trusting the RX index.
 		 */
-		path = &p->path[dir];
+		path = &p->path[ipv6][dir];
 		path->rxd4 = rxd4;
 		path->matched_slot = i;
 		path->rx_valid = true;
 		if (hit) {
+			if (ipv6 && !s->translated)
+				s->return_hop_limit = ipv6_hdr(skb)->hop_limit;
 			s->translated++;
 			p->returned++;
 		} else {
@@ -916,9 +1093,9 @@ void mt6890_ppe_rx(struct mtk_eth *eth, struct sk_buff *skb, u32 rxd4)
 		goto drop;
 	spin_unlock(&eth->page_lock);
 	skb->dev = dev;
-	skb->protocol = htons(ETH_P_IP);
+	skb->protocol = ethertype;
 	skb->pkt_type = PACKET_HOST;
-	skb_set_transport_header(skb, sizeof(*ip));
+	skb_set_transport_header(skb, offset);
 	if (hit)
 		dev_queue_xmit(skb);
 	else {

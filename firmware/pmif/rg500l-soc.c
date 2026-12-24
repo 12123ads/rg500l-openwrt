@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Manual lab module. Only a validated LK calibration enables LVTS sampling at probe. */
+/* Same-unit LK calibration and idle controllers are required before sampling. */
 #include <linux/thermal.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
@@ -14,9 +14,13 @@
 #include <linux/mutex.h>
 #include <linux/timekeeping.h>
 #include "lvts-v5.h"
+#ifdef MODULE
 static bool measure;
 module_param(measure, bool, 0400);
 MODULE_PARM_DESC(measure, "Enable the 3 idle MT6880 LVTS controllers for this module lifetime");
+#else
+#define measure true
+#endif
 #endif
 
 #if IS_ENABLED(CONFIG_ARM_MEDIATEK_CPUFREQ_HW)
@@ -34,7 +38,7 @@ struct rg_soc {
 	struct clk *clk;
 	struct rg_lvts_cal cal;
 #ifdef RG_LVTS_V5
-	unsigned claimed;
+	struct rg_tc_owned owned;
 	struct mutex sample_lock;
 	struct rg_lvts last;
 	u64 sampled_ns;
@@ -69,6 +73,10 @@ static int rg_read_frame(struct rg_soc *soc, struct rg_lvts *frame)
 	rate = clk_get_rate(soc->clk);
 	if (!rate)
 		return -EHOSTDOWN;
+#ifdef RG_LVTS_V5
+	if (rate != 136500000)
+		return -EHOSTDOWN;
+#endif
 	err = rg_lvts_read(soc->base[0], soc->base[1], frame);
 	if (!__clk_is_enabled(soc->clk) || clk_get_rate(soc->clk) != rate)
 		return -EAGAIN;
@@ -222,7 +230,7 @@ static void rg_tc_release(void *data)
 {
 	struct rg_soc *soc = data;
 
-	if (rg_tc_stop(soc->base, soc->claimed))
+	if (rg_tc_stop(soc->base, &soc->owned))
 		pr_err("rg500l: LVTS controller did not quiesce\n");
 }
 #endif
@@ -277,9 +285,10 @@ static int rg_register_zones(struct device *dev, struct rg_soc *soc)
 	err = devm_add_action_or_reset(dev, rg_tc_release, soc);
 	if (err)
 		return err;
-	err = rg_tc_start(soc->base, &soc->cal, &soc->claimed);
+	err = rg_tc_start(soc->base, &soc->cal, &soc->owned);
 	if (err)
-		return dev_err_probe(dev, err, "LVTS start stopped at TC %u\n", soc->claimed);
+		return dev_err_probe(dev, err, "LVTS start stopped after %u sensor handshakes\n",
+				     soc->owned.started);
 	mutex_init(&soc->sample_lock);
 #endif
 	err = rg_sample(soc, &frame);

@@ -575,7 +575,7 @@ static int ccci_rpc_remap_queue(int md_id, struct ccci_rpc_queue_mapping *remap)
 
 	if (remap->lhif_q == LHIF_HWQ_AP_UL_Q0) {
 		/*normal queue*/
-#if defined(_DPMAIF_MED_SUPPORT_) || defined(_DPMAIF_GEN98_CODA_)
+#if defined(_DPMAIF_GEN98_CODA_)
 		port->txq_index = 2;
 		port->txq_exp_index = 0xF0 | 0x2;
 #else

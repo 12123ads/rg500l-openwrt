@@ -1,4 +1,4 @@
-"""Only the SDK, signed APK feeds, kernel and JFFS2 patch used by the RAM boot."""
+"""Optional verified upstream source cache for the native board."""
 import hashlib
 from pathlib import Path
 import re
@@ -8,22 +8,14 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 WORK = HERE.parent / "work/upstream"
 OPENWRT = "16caa1fe55f188f1a65d4c72a1ceb9aecc1fb451"
-SNAPSHOTS = "https://downloads.openwrt.org/snapshots/"
-TARGET = SNAPSHOTS + "targets/mediatek/filogic/"
 
 
 def url(name):
     if name.startswith("linux-"):
         return "https://cdn.kernel.org/pub/linux/kernel/v6.x/" + name
-    if name.startswith("openwrt-sdk-"):
-        return TARGET + name
     if name == "530-jffs2_make_lzma_available.patch":
         return (f"https://raw.githubusercontent.com/openwrt/openwrt/{OPENWRT}/"
                 "target/linux/generic/pending-6.18/" + name)
-    if name.startswith("downloads/target/"):
-        return TARGET + "packages/" + Path(name).name
-    if name.startswith("downloads/base/"):
-        return SNAPSHOTS + "packages/aarch64_cortex-a53/base/" + Path(name).name
     raise ValueError("Unknown input: " + name)
 
 
@@ -32,7 +24,7 @@ def entries():
     for row in (HERE / "inputs.sha256").read_text().splitlines():
         digest, name = row.split("  ")
         if (name in result or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                or not re.fullmatch(r"(?:downloads/(?:base|target)/)?[a-zA-Z0-9_][\w.+~-]*", name)):
+                or not re.fullmatch(r"[a-zA-Z0-9_][\w.+~-]*", name)):
             raise ValueError("Invalid input manifest entry: " + name)
         result[name] = digest
     return result

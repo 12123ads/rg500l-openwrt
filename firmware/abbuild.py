@@ -9,38 +9,34 @@ import tempfile
 
 from kernel import mtk, pack
 from kernel.mtk import require
-from . import (HERE, WORK, abhealth, abmedia, abrelease as ar, abupdate, dual,
-               fullimage, image, install as device, native, ubi, ubiprobe, upgrade)
-from .full import early, install
+from . import HERE, WORK, abmedia, abrelease as ar, abtools, disk, fullimage, image, mtdpolicy, root, ubi, upgrade
 
 NAND = HERE / "nand"
 
 
 def _unit(backup):
     # This identity comes from the authenticated same-unit B, not a connected device.
-    from kernel import trial
     path = backup / "mtd40"
     raw = upgrade.read(path, pack.BOOT_SIZE)
-    require(len(raw) == pack.BOOT_SIZE and fullimage.sha(raw[:6407808]) == trial.B_BOOT,
+    require(len(raw) == pack.BOOT_SIZE and fullimage.sha(raw[:6407808]) == fullimage.B_BOOT,
             "wrong reference B")
     ids = re.findall(rb" androidboot[.]chipid=0x([0-9a-f]{32})\x00", mtk.boot_tree(raw))
     require(len(ids) == 1, "missing unique device binding")
     return fullimage.sha(ids[0])
 
 
-def headers(folder, pins, refs, backup, pin=None):
+def headers(folder, pins, backup):
     (folder / "abparts.h").write_bytes(ar.header(pins))
-    (folder / "abrefs.h").write_text(abhealth.header(*refs))
-    constants = f'#define AB_UNIT_SHA256 "{_unit(backup)}"\n'
-    if pin is not None:
-        require(re.fullmatch("[a-f0-9]{64}", pin), "invalid bootstrap release")
-        constants += f'#define AB_RELEASE_PIN "{pin}"\n'
-    (folder / "abunit.h").write_text(constants)
+    lines = ["static const struct region { const char *name, *offset, *size; } regions[50] = {"]
+    for name, start, size in mtdpolicy.geometry():
+        lines.append(f'    {{"{name}", "{start}", "{size}"}},')
+    (folder / "abrefs.h").write_text("\n".join([*lines, "};", ""]))
+    (folder / "abunit.h").write_text(f'#define AB_UNIT_SHA256 "{_unit(backup)}"\n')
 
 
 def program(folder, name, sources, *, flags=(), libs=()):
-    cc, env = ubiprobe.toolchain()
-    usr = image.TREE / "staging_dir" / install.TARGET / "usr"
+    cc, env = image.toolchain()
+    usr = image.TREE / "staging_dir" / image.TARGET / "usr"
     target = folder / name
     require(not os.path.lexists(target), "new binary required")
     subprocess.run([cc, "-std=gnu11", "-Os", "-Wall", "-Wextra", "-Werror", "-static", "-s",
@@ -53,14 +49,13 @@ def program(folder, name, sources, *, flags=(), libs=()):
     return binary
 
 
-def _boot(folder, old, slot, volume, serial, batch, *, rollback=False):
+def _boot(folder, slot, volume, serial, batch):
     folder.mkdir(mode=0o700)
-    rd = dual.release_initramfs(folder, ubi.payload(volume), volume, slot, rollback=rollback)
-    kernel = ubiprobe.link_release_kernel(folder, rd, old, slot, serial=serial, rollback=rollback)
+    rd = release_initramfs(folder, ubi.payload(volume), volume, slot, serial=serial)
+    kernel = image.kernel(folder, rd, slot, serial, ppe=True)
     key = fullimage.sha(kernel)
     pre = fullimage.sha(upgrade.read(folder / "preinit", 32768))
-    tree = early.release_tree(key, volume, slot, serial=serial, batch=batch, preinit=pre,
-                              rollback=rollback)
+    tree = image.release_tree(key, volume, slot, serial=serial, batch=batch, preinit=pre)
     image.nand_tree(tree)
     image.check_adb(kernel, tree)
     boot = image.sign(kernel, tree)
@@ -92,10 +87,8 @@ RUNTIME = ("abtxn.c", "abboard.c", "abio.c", "abcache.c", "abarchive.c", "abinpu
 
 def scripts():
     return {
-        "etc/init.d/rg-ab": (upgrade.read(native.SRC / "rg-ab", 8192), 0o755),
-        "lib/rg500l/ab-config": (upgrade.read(native.SRC / "ab-config", 65536), 0o700),
-        "lib/rg500l/ab-config-data": (upgrade.read(native.SRC / "ab-config-data", 65536), 0o700),
-        "lib/rg500l/download-check": (upgrade.read(native.SRC / "ab-download", 8192), 0o700),
+        "etc/init.d/rg-ab": (upgrade.read((HERE / "files") / "etc/init.d/rg-ab", 8192), 0o755),
+        "lib/rg500l/download-check": (upgrade.read((HERE / "files") / "lib/rg500l/download-check", 8192), 0o700),
     }
 
 
@@ -103,23 +96,16 @@ def programs(folder):
     return scripts() | {"usr/sbin/rg-ab": (manager(folder, "abmanager.c", sources=RUNTIME), 0o700)}
 
 
-def assemble(folder, old, squash, public, serial, batch, shadow, pins, refs, backup):
-    headers(folder, pins, refs, backup)
-    daemon = native.procd(folder)
-    extras = programs(folder)
-    roots = []
-    for slot in "ab":
-        stage = folder / ("root-" + slot)
-        stage.mkdir(mode=0o700)
-        roots.append(native.build_release_root(stage, squash, public, daemon, slot, serial, batch,
-                                               shadow, extras=extras))
+def assemble(folder, public, serial, batch, pins, backup):
+    headers(folder, pins, backup)
+    extras = programs(folder) | abtools.files()
+    roots = [disk.build_root(folder / slot, public, ar.marker(serial, batch, slot), extras) for slot in "ab"]
     count, _ = ar.sizes(*(len(r) for r in roots))
     candidates = []
     for slot, root in zip("ab", roots, strict=True):
         template, volume = abmedia.template(root, slot, count)
-        with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            boot, key, pre = _boot(Path(tmp) / slot, old, slot, volume, serial, batch)
-        bundle = abupdate.Bundle(slot, template.media, template.signature, boot)
+        boot, key, pre = _boot(folder / ("boot-" + slot), slot, volume, serial, batch)
+        bundle = abmedia.Bundle(slot, template.media, template.signature, boot)
         candidates.append(ar.Candidate(bundle, key, pre, volume))
     return tuple(candidates)
 
@@ -132,7 +118,7 @@ def inspect(bundle, public, expected, desc, pins, extra=None):
             desc["root_lebs"] * ubi.LEB == len(volume), "wrong logical root")
     number, batch, _ = expected.decode("ascii").splitlines()
     serial = int(number)
-    tree = early.release_tree(desc["kernel"], volume, slot, serial=serial, batch=batch,
+    tree = image.release_tree(desc["kernel"], volume, slot, serial=serial, batch=batch,
                               preinit=desc["preinit"])
     image.nand_tree(tree)
     kernel = image.validated(bundle.boot, tree)
@@ -141,63 +127,98 @@ def inspect(bundle, public, expected, desc, pins, extra=None):
     image.check_adb(kernel, tree)
     squash = ubi.payload(volume)
     with upgrade.memory(squash) as fd:
-        shadow = native.check_release_root(fd, public, expected)
+        shadow = disk.check_release_root(fd, public, expected)
     with tempfile.TemporaryDirectory(dir=WORK) as name:
         tmp = Path(name)
-        rd = dual.release_initramfs(tmp, squash, volume, slot)
-        ubiprobe.check_release_kernel(kernel, rd, slot, serial=serial)
+        rd = release_initramfs(tmp, squash, volume, slot, serial=serial)
+        image.check_release_kernel(kernel, rd, slot, serial=serial, ppe=True)
         pre = fullimage.sha(upgrade.read(tmp / "preinit", 32768))
     item = ar.Candidate(bundle, key, pre, volume)
     require(item.description(pins, extra) == desc, "wrong signed component descriptions")
     return item, shadow
 
 
-def bridge_rd(folder, helper):
-    init = folder / "init"
-    install.put(init, helper, 0o700)
-    listing = folder / "init.list"
-    listing.write_text("dir /dev 755 0 0\ndir /proc 755 0 0\ndir /sys 755 0 0\n"
-                       "dir /tmp 700 0 0\nnod /dev/console 600 0 0 c 5 1\n"
-                       f"file /init {init} 700 0 0\n")
+
+HOOK = "lib/preinit/02_default_set_state"
+
+
+def release_initramfs(tmp, squash, volume, slot, *, serial):
+
+    action = mtdpolicy.release_action(slot)
+    require(24 * ubi.LEB <= len(volume) <= 32 * ubi.LEB and not len(volume) % ubi.LEB
+            and volume.startswith(squash) and len(ubi.payload(volume)) <= len(squash),
+            "invalid release root")
+    require(type(serial) is int and serial >= 10, "release boot requires a v2 serial")
+    with upgrade.memory(squash) as fd:
+        original = root.read_file(fd, HOOK, 8192)
+        require("etc/rg500l/peer" not in root.entries(fd, ("etc/rg500l/peer",))
+                and root.read_file(fd, "etc/rg500l/model", 128) == ar.MODEL,
+                "unexpected release model")
+        release = root.read_file(fd, "etc/rg500l/release", 128)
+        release_serial, batch, _ = release.decode("ascii").splitlines()
+        require(release == ar.marker(int(release_serial), batch, slot), "wrong release marker")
+    require(int(release_serial) == serial, "release serial differs from the signed marker")
+    parts = mtdpolicy.release_policy(slot, serial=serial)
+    mask = mtdpolicy.mask(parts)
+
+    tmp = tmp.resolve()
+    table = ",".join(f'{{"{name}",{start},{size}}}' for name, start, size, _ in parts)
+    defines = (f'#define RG_SLOT "{slot}"\n#define RG_SLOT_B {int(slot == "b")}\n'
+               f'#define RG_ACTION "{action}"\n'
+               f'#define RG_EXPECTED_MASK {mask}\n#define RG_PARTS {{{table}}}\n'
+               f'#define RG_RELEASE {json.dumps(release.decode("ascii"))}\n')
+    source = tmp / "persistboot.c"
+    source.write_bytes(defines.encode() + (NAND / "persistboot.c").read_bytes())
+    digest = _compile(tmp, source, mask, volume)
+    hook = upgrade.read(NAND / "01_rg500l_ab", 16384)
+    hook = hook.replace(b"@SLOT@", slot.encode()).replace(b"@ACTION@", action.encode())
+    return _archive(tmp, squash, digest, hook + b"\n" + original)
+
+
+def _compile(tmp, source, mask, volume):
+    cc, env = image.toolchain()
+    usr = image.TREE / "staging_dir" / image.TARGET / "usr"
+    digest = fullimage.sha(volume)
+    subprocess.run([cc, "-std=gnu11", "-Os", "-s", "-static", "-Wall", "-Wextra", "-Werror",
+                    "-DRG_AB_PID1", "-DRESIDENT", f"-DRESIDENT_WRITABLE_MASK={mask}",
+                    f'-DROOT_DIGEST="{digest}"', f"-DROOT_BYTES={len(volume)}",
+                    "-I", usr / "include", "-I", NAND, source,
+                    "-o", tmp / "init"], env=env, check=True)
+    return digest
+
+
+def _archive(tmp, squash, digest, preinit):
+    (tmp / "preinit").write_bytes(preinit)
+    subprocess.run(["sh", "-n", tmp / "preinit"], check=True)
+    lines = [f"dir /{p} 755 0 0" for p in ("dev", "proc", "sys", "data", "new", "bin", "lib")]
+    lines += ["nod /dev/console 600 0 0 c 5 1", f"file /init {tmp}/init 755 0 0",
+              f"file /resident-preinit {tmp}/preinit 444 0 0",
+              "slink /lib/ld-musl-aarch64.so.1 libc.so 777 0 0"]
+    _dependencies(squash, tmp, lines)
+    listing = tmp / "init.list"
+    listing.write_text("\n".join(lines) + "\n")
     gen = image.kernel_dir() / "linux-6.18.67/usr/gen_init_cpio"
-    return gzip.compress(subprocess.check_output([gen, "-t", "0", listing]), mtime=0)
+    archive = subprocess.check_output([gen, "-t", "0", listing])
+    require(archive.count(preinit) == 1 and digest.encode() in archive and
+            b"RG-OVERLAY verified resident" in archive, "resident init mismatch")
+    return gzip.compress(archive, mtime=0)
 
 
-def bridge_program(src, a, boot, rollback):
-    with (src / "abunit.h").open("a") as stream:
-        for label, blob, size in (("BRIDGE_BOOT", boot, pack.BOOT_SIZE),
-                                  ("ROLLBACK_BOOT", rollback, pack.BOOT_SIZE),
-                                  ("NORMAL_BOOT", a.bundle.boot, pack.BOOT_SIZE),
-                                  ("NORMAL_SIG", a.bundle.signature, 1 << 20)):
-            stream.write(f'#define AB_{label}_SHA256 "{device.padded_digest(blob, size)}"\n')
-        stream.write(f'#define AB_NORMAL_ROOT_SHA256 "{fullimage.sha(a.volume)}"\n')
-        stream.write(f'#define AB_NORMAL_LEBS {len(a.volume) // ubi.LEB}\n')
-    return program(src, "abbridge", ("abbridge.c", "abmanifest.c"))
-
-
-def bootstrap(folder, old, pair, refs, public, secret, pin, pins, backup, batch):
-    src = folder / "special"
-    src.mkdir(mode=0o700)
-    headers(src, pins, refs, backup, pin)
-    bridge = ("abbridge.c", "abmanifest.c")
-    init = program(src, "abinit", bridge, flags=("-DAB_BRIDGE_INIT",))
-    rd = bridge_rd(src, init)
-    kernel = ubiprobe.link_bridge_kernel(src, rd, old)
-    k = fullimage.sha(kernel)
-    tree = early.bridge_tree(k)
-    boot = image.sign(kernel, tree)
-    require(image.validated(boot, tree) == kernel, "wrong bridge boot")
-    rollback, key, pre = _boot(folder / "rollback", old, "a", pair[0].volume, 8, batch,
-                               rollback=True)
-    helper = bridge_program(src, pair[0], boot, rollback)
-    extras = {"bridge.img": boot, "rollback.img": rollback, "abbridge": helper}
-    record = dict(board=upgrade.BOARD, format="rg500l-ab256-bootstrap-v1", release=pin,
-                  bridge_kernel=k, rollback_kernel=key, rollback_preinit=pre,
-                  files={name: fullimage.sha(value) for name, value in extras.items()})
-    msg = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
-    sig = upgrade.sign(msg, secret)
-    upgrade.check_signature(msg, sig, public)
-    out = folder / "bootstrap"
-    out.mkdir(mode=0o700)
-    for name, content in {**extras, "manifest.json": msg, "manifest.sig": sig}.items():
-        install.put(out / name, content, 0o600)
+def _dependencies(squash, tmp, lines):
+    deps = ("bin/busybox", "lib/libc.so", "lib/libgcc_s.so.1")
+    hook = "lib/upgrade/platform.sh"
+    with upgrade.memory(squash) as fd:
+        names = ("sbin/rgfull", "etc/rg500l-trial", "lib/preinit/01_rg500l_trial", "etc/rg500l-test-version")
+        entries = root.entries(fd, (*deps, hook, *names))
+        require(not entries.keys() & set(names), "trial writer or marker in release root")
+        root.regular_file(entries, hook, maximum=1 << 20)
+        require(root.read_file(fd, hook, 1 << 20) == upgrade.read(HERE / "files" / hook, 1 << 20),
+                "unexpected upgrade hook")
+        for name in deps:
+            size = root.regular_file(entries, name, executable=not name.startswith("lib/"), maximum=16 << 20)
+            data = root.read_file(fd, name, size)
+            require(len(data) == size, "truncated early userspace dependency")
+            abtools.arm64(data)
+            local = tmp / Path(name).name
+            local.write_bytes(data)
+            lines.append(f"file /{name} {local} 755 0 0")

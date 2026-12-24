@@ -5,8 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import TOP, abupdate, fullimage, ubiprobe, upgrade
-from firmware.full import inputs
+from firmware import TOP, fullimage, image, root, ubi, upgrade
 
 MODULE = "6d49fd844389b35fb0072c6b34c499c6da68aca4c851558795098dbef243ee46"
 
@@ -110,16 +109,14 @@ int main(void) {
 """
 
 
-@unittest.skipUnless(os.environ.get("RG_FACTORY_B"), "set RG_FACTORY_B to the approved B bundle")
+@unittest.skipUnless((TOP / "private/firmware/original/mtd42").is_file(), "requires same-unit old B")
 class Factory(unittest.TestCase):
     def test_entries(self):
-        source = Path(os.environ["RG_FACTORY_B"]).absolute()
-        bundle = abupdate.Bundle("b", *(upgrade.read(source / p, cap) for p, cap in
-                                zip(abupdate.NAMES, (256 << 20, 3680, 32 << 20), strict=True)))
-        with upgrade.memory(bundle.validate()) as fd:
-            original = inputs._read(fd, "lib/modules/5.15.150/hw_nat.ko", 2 << 20)
+        volume, _ = ubi.original("b")
+        with upgrade.memory(ubi.payload(volume)) as fd:
+            original = root.read_file(fd, "lib/modules/5.15.150/hw_nat.ko", 2 << 20)
         self.assertEqual(fullimage.sha(original), MODULE)
-        cc, env = ubiprobe.toolchain()
+        cc, env = image.toolchain()
         with tempfile.TemporaryDirectory() as temp:
             d = Path(temp)
             (d / "factory.ko").write_bytes(original)
@@ -134,11 +131,9 @@ class Factory(unittest.TestCase):
     def test_mib_window(self):
         """Compare all indices, including the upper half, with the original MIB reader."""
         import re
-        source = Path(os.environ["RG_FACTORY_B"]).absolute()
-        bundle = abupdate.Bundle("b", *(upgrade.read(source / p, cap) for p, cap in
-                                zip(abupdate.NAMES, (256 << 20, 3680, 32 << 20), strict=True)))
-        with upgrade.memory(bundle.validate()) as fd:
-            original = inputs._read(fd, "lib/modules/5.15.150/hw_nat.ko", 2 << 20)
+        volume, _ = ubi.original("b")
+        with upgrade.memory(ubi.payload(volume)) as fd:
+            original = root.read_file(fd, "lib/modules/5.15.150/hw_nat.ko", 2 << 20)
         self.assertEqual(fullimage.sha(original), MODULE)
         relative = Path("drivers/net/ethernet/mediatek")
         driver = (TOP / "kernel/src" / relative / "mt6890_ppe.c").read_text()
@@ -148,7 +143,7 @@ class Factory(unittest.TestCase):
         base, = re.findall(r"\.ppe_base\s*=\s*(0x[0-9a-f]+),", mapping)
         constants = [line for line in (tree / "mtk_ppe_regs.h").read_text().splitlines()
                      if line.startswith("#define MTK_PPE_MIB_SER_")]
-        cc, env = ubiprobe.toolchain()
+        cc, env = image.toolchain()
         with tempfile.TemporaryDirectory() as name:
             d = Path(name)
             (d / "factory.ko").write_bytes(original)

@@ -9,6 +9,9 @@ from pathlib import Path
 
 
 class Ports(unittest.TestCase):
+    def test_native_usb_form(self):
+        subprocess.run(["node", "tests/usb_view.mjs"], check=True, timeout=5)
+
     def test_tree(self):
         for ss in (False, True):
             src = '/include/ "rg500l.dts"\n/include/ "ports.dtsi"\n'
@@ -29,12 +32,53 @@ class Ports(unittest.TestCase):
                 self.assertEqual(get(usb, "phys", "x"), "64 3 65 4" if ss else "64 3")
                 self.assertEqual(get("usb-phy@11e30000/usb3-phy0@11e30700", "status"),
                                  "okay" if ss else "disabled")
+                power = "power-controller@10006000/power-controller"
+                power_handle = get(power, "phandle", "x")
+                clk_handle = get("syscon@10001000", "phandle", "x")
+                self.assertEqual(get("pcie_ep@11280000", "status"), "disabled")
                 for i, addr in enumerate(("11280000", "11288000", "11290000", "11298000")):
                     host = "pcie@" + addr
                     phy = f"phy{i}@11e{'468a'[i]}0000"
                     self.assertEqual(get(host, "status"), "disabled")
                     self.assertEqual(get(phy, "status"), "disabled")
                     self.assertEqual(get(host, "phys", "x"), get(phy, "phandle", "x"))
+                    self.assertEqual(get(host, "device_type"), "pci")
+                    self.assertEqual(get(host, "mediatek,pcie-mode", "x"),
+                                     get("pinctrl@10005000", "phandle", "x"))
+                    self.assertEqual(get(phy, "mediatek,port-id", "i"), str(i))
+                    phy_props = subprocess.check_output(["fdtget", "-p", dt, "/" + phy],
+                                                        text=True).splitlines()
+                    self.assertTrue({"#address-cells", "#size-cells"}.isdisjoint(phy_props))
+                    mac_domain = min(i + 1, 3)
+                    self.assertEqual(get(host, "power-domains", "x"), f"{power_handle} {mac_domain:x}")
+                    self.assertEqual(get(phy, "power-domains", "x"), f"{power_handle} {17+i:x}")
+                    # SCPSYS probes each available top-level domain even with its host off.
+                    parent = power + f"/power-domain@{17+i:x}"
+                    self.assertEqual(get(parent, "status"), "disabled")
+                    mac_parent = power + f"/power-domain@{16+mac_domain:x}"
+                    self.assertEqual(get(mac_parent + f"/power-domain@{mac_domain:x}", "reg", "i"),
+                                     str(mac_domain))
+                    self.assertEqual(get(host, "reg", "x").split(), ["0", addr, "0", "2000"])
+                    self.assertEqual(get(host, "bus-range", "x"), "0 ff")
+                    self.assertEqual(get(host, "linux,pci-domain", "i"), str(i))
+                    self.assertEqual(get(host, "max-link-speed", "i"), "2" if i < 2 else "3")
+                    self.assertEqual(get(host, "interrupts", "i").split(),
+                                     ["0", str((325, 105, 106, 107)[i]), "4"])
+                    intc = get(host + "/interrupt-controller", "phandle", "x")
+                    intmap = get(host, "interrupt-map", "x").split()
+                    self.assertEqual(intmap, [x for pin in range(4)
+                                              for x in ("0", "0", "0", str(pin+1), intc, str(pin))])
+                    clocks = get(host, "clocks", "x").split()
+                    self.assertEqual(clocks[::2], [clk_handle] * 5)
+                    names = get(host, "clock-names").split()
+                    ids = [int(cell, 16) for cell in clocks[1::2]]
+                    self.assertEqual(dict(zip(names, ids)),
+                                     {"tl_26m": 39, "tl_96m": 41, "tl_32k": 98,
+                                      "peri_26m": (86, 125, 126, 127)[i], "top_133m": 113 + i})
+                    cpu_base = ("30000000", "c0000000", "c4000000", "c8000000")[i]
+                    size = "10000000" if i == 0 else "4000000"
+                    self.assertEqual(get(host, "ranges", "x").split(),
+                                     ["82000000", "0", "0", "0", cpu_base, "0", size])
                 eth = "ethernet@15100000/"
                 for i, addr in enumerate((1, 3)):
                     mac = eth + f"mac@{i}"
@@ -42,70 +86,136 @@ class Ports(unittest.TestCase):
                     self.assertEqual(get(mac, "phy-mode"), "2500base-x")
                     self.assertEqual(get(mac, "phy-handle", "x"), get(phy, "phandle", "x"))
 
+    def test_single_pcie_port(self):
+        for port in range(4):
+            with self.subTest(port=port), tempfile.TemporaryDirectory(dir=".") as tmp:
+                dt = Path(tmp, "single.dtb")
+                src = ('/include/ "rg500l.dts"\n/include/ "ports.dtsi"\n'
+                       f'/include/ "ports-pcie{port}.dtsi"\n')
+                subprocess.run(["dtc", "-q", "-i", "kernel", "-o", dt, "-"],
+                               input=src, text=True, check=True)
+
+                def status(node):
+                    return subprocess.check_output(["fdtget", dt, "/" + node, "status"],
+                                                   text=True).strip()
+
+                self.assertEqual(status("pcie_ep@11280000"), "disabled")
+                for i, mac in enumerate(("11280000", "11288000", "11290000", "11298000")):
+                    expected = "okay" if i == port else "disabled"
+                    self.assertEqual(status("pcie@" + mac), expected)
+                    self.assertEqual(status(f"phy{i}@{0x11e40000 + i * 0x20000:x}"), expected)
+                    root = f"power-controller@10006000/power-controller/power-domain@{17+i:x}"
+                    self.assertEqual(status(root), "okay" if i in (port, min(port, 2)) else "disabled")
+
     def test_gadget(self):
-        script = Path("firmware/files/etc/init.d/rg-usb").read_text()
+        init = Path("firmware/files/etc/init.d/rg-usb").read_text()
         worker = Path("firmware/adb/gadget.sh").read_text()
-        for mode in ("off", "on", "bind-failure", "adb-failure"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=".") as tmp:
-                root = Path(tmp).resolve()
-                for name in ("udc/11201000.usb", "rg/functions", "etc"):
-                    (root / name).mkdir(parents=True)
-                for name in ("host", "usb0"):
-                    (root / "etc" / name).write_text("02:00:00:00:00:01")
-                harness = script.replace("/sys/class/udc", str(root / "udc"))
-                harness = harness.replace("/sys/kernel/config/usb_gadget", str(root))
-                harness = harness.replace("/etc/rg500l/", str(root / "etc") + "/")
-                harness = harness.replace("/usr/libexec/rg-usb-at", "/bin/sh")
-                harness += """
-grep() { return 0; }
-uci() { [ "$mode" = off ] && echo 0 || echo 1; }
-mkdir() {
-    command mkdir "$@" || return 1
-    if [ "$1" = functions/acm.GS0 ]; then
-        echo 0 >functions/acm.GS0/port_num
-    fi
+        with tempfile.TemporaryDirectory(dir="work") as tmp:
+            root = Path(tmp).resolve()
+            udc = "11201000.usb"
+            (root / "udc" / udc).mkdir(parents=True)
+            gadget = root / "rg"
+            (gadget / "functions").mkdir(parents=True)
+            (gadget / "os_desc").mkdir()
+            (gadget / "UDC").touch()
+            (root / "etc").mkdir()
+            usb, host = "02:00:00:00:00:01", "02:00:00:00:00:02"
+            (root / "etc/usb0").write_text(usb + "\n")
+            (root / "etc/host").write_text(host + "\n")
+            init = init.replace("/sys/class/udc", str(root / "udc")) + """
+uci() {
+    case "$3" in
+        rg_ports.usb.mode) [ -n "$requested" ] && echo "$requested";;
+        rg_ports.usb.at) echo "$serial_port";;
+        rg_ports.usb.adb) [ -n "$adb_setting" ] && echo "$adb_setting";;
+        *) return 1;;
+    esac
 }
+logger() { :; }
 procd_open_instance() { :; }
 procd_set_param() {
     if [ "$1" = command ]; then
         test "$2" = /usr/libexec/rg-adb || exit 1
-        echo "$3" >controller
+        printf '%s\\n' "$3" "$4" "$5" "$6" >"$argsfile"
     fi
 }
 procd_close_instance() { :; }
 start_service
 """
-                env = dict(os.environ, mode=mode)
-                subprocess.run(["sh", "-c", harness], env=env, cwd=root, check=True)
-                gadget = root / "rg"
-                self.assertEqual((gadget / "strings/0x409/serialnumber").read_text(), "020000000001")
-                controller = (root / "controller").read_text().strip()
-                self.assertEqual(controller, "11201000.usb")
-                (gadget / "UDC").touch()
-                harness = worker.replace("/sys/kernel/config/usb_gadget", str(root))
-                harness = harness.replace("/sys/class/udc", str(root / "udc"))
-                harness = harness.replace("/dev/usb-ffs", str(root / "ffs")).replace("/tmp/rg500l", str(root / "tmp"))
-                harness = harness.replace("/lib/ld-musl-aarch64.so.1", "fake_daemon")
-                harness = """
-mount() { [ "$mode" != adb-failure ] && touch "$ep/ep0" "$ep/ep2"; }
-fake_daemon() { sleep 1; }
-rmdir() { rm -f "$1/port_num"; command rmdir "$1"; }
+            worker = worker.replace("/sys/kernel/config/usb_gadget", str(root))
+            worker = worker.replace("/sys/class/udc", str(root / "udc"))
+            worker = worker.replace("/etc/rg500l/", str(root / "etc") + "/")
+            worker = worker.replace("/dev/usb-ffs", str(root / "ffs"))
+            worker = worker.replace("/tmp/rg500l", str(root / "tmp"))
+            worker = worker.replace("/usr/libexec/rg-usb-at", "/bin/sh")
+            worker = worker.replace("/lib/ld-musl-aarch64.so.1", "fake_daemon")
+            worker = """
+grep() { [ "$2" = ' /sys/kernel/config configfs ' ]; }
+mkdir() {
+    command mkdir "$@" || return 1
+    case "$*" in
+        *functions/rndis.usb0) command mkdir -p functions/rndis.usb0/os_desc/interface.rndis;;
+        *functions/acm.GS0) echo 0 >functions/acm.GS0/port_num;;
+    esac
+}
+ln() { command ln -sr "$2" "$3"; }
+rmdir() {
+    case "$1" in
+        functions/*.usb0) rm -f "$1/dev_addr" "$1/host_addr"; rm -rf "$1/os_desc";;
+        functions/acm.GS0) rm -f "$1/port_num";;
+    esac
+    command rmdir "$1"
+}
+mount() { [ "$fault" != adb-failure ] && touch "$ep/ep0" "$ep/ep2"; }
+fake_daemon() { /bin/sleep 0.05; }
+sleep() { /bin/sleep 0.01; }
 echo() {
     if [ "$1" = 11201000.usb ]; then
-        if [ "$mode" = bind-failure ] && [ -L configs/c.1/acm.GS0 ]; then return 1; fi
-        if [ -L configs/c.1/ffs.adb ]; then touch bound; fi
+        if [ "$fault" = bind-failure ] && [ -L configs/c.1/acm.GS0 ]; then return 1; fi
+        if [ -L configs/c.1/ffs.adb ]; then touch "$bound"; fi
     fi
     command echo "$@"
 }
-""" + harness
-                result = subprocess.run(["sh", "-c", harness, "worker", controller],
-                                        env=env, cwd=root, timeout=5)
-                self.assertEqual(result.returncode == 0, mode != "adb-failure")
-                self.assertEqual((gadget / "bound").exists(), mode != "adb-failure")
-                self.assertEqual((gadget / "UDC").read_text().strip(), controller)
-                self.assertTrue((gadget / "configs/c.1/ecm.usb0").is_symlink())
-                self.assertFalse((gadget / "configs/c.1/ffs.adb").is_symlink())
-                self.assertEqual((gadget / "configs/c.1/acm.GS0").is_symlink(), mode in ("on", "adb-failure"))
+""" + worker
+            cases = [("", 0, "", ""), ("ncm", 1, "1", ""), ("rndis", 1, "1", "bind-failure"),
+                     ("rndis", 1, "1", ""), ("ncm", 1, "1", "adb-failure"), ("ncm", 0, "0", ""),
+                     ("ecm", 1, "0", ""), ("ecm", 0, "1", "")]
+            argsfile, bound = root / "args", root / "bound"
+            for requested, at, adb_setting, fault in cases:
+                mode = requested or "ecm"
+                env = dict(os.environ, requested=requested, serial_port=str(at), fault=fault, adb_setting=adb_setting,
+                           argsfile=str(argsfile), bound=str(bound))
+                with self.subTest(mode=mode, at=at, fault=fault):
+                    bound.unlink(missing_ok=True)
+                    subprocess.run(["sh", "-c", init], env=env, cwd=root, check=True)
+                    args = argsfile.read_text().splitlines()
+                    self.assertEqual(args, [udc, mode, str(at), adb_setting or "1"])
+                    result = subprocess.run(["sh", "-c", worker, "worker", *args],
+                                            env=env, cwd=root, timeout=4)
+                    self.assertEqual(result.returncode == 0, fault != "adb-failure")
+                    self.assertEqual(bound.exists(), adb_setting != "0" and fault != "adb-failure")
+                    self.assertFalse((root / "tmp/adbd.pid").exists())
+                    self.assertEqual((gadget / "UDC").read_text().strip(), udc)
+                    config = gadget / "configs/c.1"
+                    self.assertEqual([p.name for p in config.glob("*.usb0")], [mode + ".usb0"])
+                    fn = gadget / "functions" / (mode + ".usb0")
+                    self.assertEqual((config / fn.name).resolve(), fn)
+                    self.assertEqual((fn / "dev_addr").read_text().strip(), usb)
+                    self.assertEqual((fn / "host_addr").read_text().strip(), host)
+                    self.assertEqual((gadget / "strings/0x409/serialnumber").read_text(),
+                                     usb.replace(":", ""))
+                    self.assertFalse((config / "ffs.adb").is_symlink())
+                    self.assertEqual((config / "acm.GS0").is_symlink(), bool(at) and fault != "bind-failure")
+                    self.assertEqual((gadget / "os_desc/c.1").is_symlink(), mode == "rndis")
+                    self.assertEqual((gadget / "os_desc/use").read_text().strip(), str(int(mode == "rndis")))
+                    if mode == "rndis":
+                        self.assertEqual((fn / "os_desc/interface.rndis/compatible_id").read_text(), "RNDIS")
+            argsfile.unlink()
+            result = subprocess.run(["sh", "-c", init], env=dict(env, requested="../usb"),
+                                    cwd=root, timeout=4)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(argsfile.exists())
+            self.assertEqual((gadget / "UDC").read_text().strip(), udc)
 
     def test_observation(self):
         script = Path("firmware/files/usr/sbin/rg-ports").read_text()
@@ -171,7 +281,12 @@ pidof() { [ "$test_daemon" = running ] && [ "$1" = adbd_usb ]; }
             self.assertIn("AUDIO afe=absent machine=absent", baseline)
             put(charger / "usb-otg-vbus/phandle", b"\0\0\0\xbe")
             self.assertIn("vbus=unverified", observe())
-            self.assertIn("rg_exposure=off ECM=linked", baseline)
+            self.assertIn("rg_exposure=off ECM=linked network=ecm", baseline)
+            for name in ("ncm", "rndis"):
+                (gadget / "functions" / (name + ".usb0")).mkdir()
+                (config / "network").unlink()
+                (config / "network").symlink_to("../../functions/" + name + ".usb0")
+                self.assertIn("ECM=unlinked network=" + name, observe())
             self.assertIn("mode=peripheral role=unseen policy=disabled", baseline)
             self.assertEqual(baseline.count("pair=match downstream=unknown policy=disabled"), 4)
 

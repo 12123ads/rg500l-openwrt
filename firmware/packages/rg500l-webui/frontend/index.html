@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="39Wrt FWA" />
+    <meta name="theme-color" />
+    <script>
+      (() => {
+        let preference = 'system';
+        try { const value = localStorage.getItem('39wrt-fwa-appearance'); if (value === 'light' || value === 'dark') preference = value; } catch {}
+        const dark = preference === 'dark' || (preference === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      })();
+    </script>
+    <title>39Wrt</title>
+    <link rel="icon" type="image/svg+xml" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <noscript><p lang="zh-CN">请启用 JavaScript 以打开 39Wrt 管理界面。</p><p lang="ja">39Wrt を開くには JavaScript を有効にしてください。</p><p lang="en">Enable JavaScript to open 39Wrt.</p></noscript>
+  </body>
+</html>

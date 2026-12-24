@@ -1,12 +1,24 @@
 {
   "rg500l-mobile": {
     "description": "RG500L cellular diagnostics and radio configuration",
-    "read": { "ubus": { "rg500l.mobile": ["capabilities", "detail", "query"] } },
-    "write": { "ubus": { "rg500l.mobile": ["lock", "diagnostics"] } }
+    "read": { "ubus": {
+      "rg500l.mobile": ["capabilities", "detail", "query", "controls", "mimo", "endc", "plmn", "flight", "cell_schedule"],
+      "rg500l": ["status"], "network.interface.wan": ["status"]
+    } },
+    "write": { "ubus": {
+      "rg500l.mobile": ["set_bands", "lock", "set_mode", "set_cells", "diagnostics", "mimo_set", "plmn_set", "flight_set", "cell_schedule_set"],
+      "rg500l": ["redial"]
+    } }
+  },
+  "rg500l-settings": {
+    "description": "RG500L cellular SMS and radio switches and SMS forwarding",
+    "read": { "uci": [ "rg500l" ] },
+    "write": { "uci": [ "rg500l" ] }
   },
   "rg500l-sms": {
-    "description": "RG500L private SMS inbox and paid SMS submission",
-    "read": { "ubus": { "rg500l.mobile": ["capabilities"] } },
-    "write": { "ubus": { "rg500l.mobile": ["sms", "send"] } }
+    "description": "RG500L private SMS inbox, archive, card operations and paid SMS submission",
+    "read": { "ubus": { "rg500l.mobile": ["capabilities", "smsc"] } },
+    "write": { "ubus": { "rg500l.mobile": ["sms", "send", "send_status", "send_generation", "send_list", "send_ack", "sms_delete",
+      "sms_store", "archive", "archive_delete", "archive_read"] } }
   }
 }

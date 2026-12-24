@@ -1,0 +1,80 @@
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -562,6 +562,14 @@
+ 		if (!this.default_option("flow_offloading"))
+ 			return [];
+ 
++		// A compiled kernel and installed optional package may coexist
++		// with the user's normal offload settings. Only a committed master
++		// switch suppresses the native table, including existing flows.
++		let rate = uci.cursor();
++		if (fs.access("/usr/libexec/rg500l/ratelimit", "x") && !fs.lstat("/tmp/rg500l/ratelimit/stopped") &&
++		    rate.load("/etc/config/rg_ratelimit") && rate.get("rg_ratelimit", "main", "enabled") === "1")
++			return [];
++
+ 		let devstatus = null;
+ 		let devices = [];
+ 		let use_prefix = (this.kernel >= 0x06110000);
+@@ -803,7 +811,7 @@
+ 		this.state = use_statefile ? this.read_state() : null;
+ 
+ 		this.cursor = uci.cursor();
+-		this.cursor.load("firewall");
++		this.cursor.load(getenv("RG500L_RATE_COMMITTED") == "1" ? "/etc/config/firewall" : "firewall");
+ 		this.cursor.load("/usr/share/firewall4/helpers");
+ 
+ 		if (!this.state)
+--- a/root/sbin/fw4
++++ b/root/sbin/fw4
+@@ -33,7 +33,7 @@
+ 		esac
+ 
+ 		ACTION=start \
+-			utpl -S $MAIN | nft $VERBOSE -f $STDIN
++			utpl -S $MAIN | nft $VERBOSE -f $STDIN || return $?
+ 
+ 		ACTION=includes \
+ 			utpl -S $MAIN
+--- /dev/null
++++ b/root/usr/share/firewall4/rg500l-ratelimit.abi
+@@ -0,0 +1 @@
++2
+--- /dev/null
++++ b/root/usr/share/firewall4/rg500l-offload-check.uc
+@@ -0,0 +1,36 @@
++'use strict';
++import * as fs from 'fs';
++const fw4 = require('fw4');
++
++function nft(...args) {
++	let p=fs.popen(['nft',...args],'r');
++	if (!p) exit(1);
++	let data=p.read('all'), rc=p.close();
++	if (rc !== 0 || data == null) exit(1);
++	return data;
++}
++function list(...args) {
++	let rows=json(nft('-j','-s','list',...args)).nftables;
++	if (type(rows)!='array') exit(1);
++	return rows;
++}
++fw4.load(false);
++let expected=fw4.resolve_offload_devices();
++let hw=!!(length(expected) && fw4.default_option('flow_offloading_hw'));
++let ft=null, add=false;
++for (let r in list('flowtables','inet'))
++	if (r.flowtable?.table=='fw4' && r.flowtable?.name=='ft') ft=r.flowtable;
++for (let row in list('chain','inet','fw4','forward')) {
++	let e=row.rule?.expr;
++	if (length(e)==2 && e[0].match?.left?.meta?.key=='l4proto' &&
++	    e[0].match?.op=='==' && type(e[0].match?.right?.set)=='array' &&
++	    join(',',sort(e[0].match.right.set))=='tcp,udp' &&
++	    e[1].flow?.op=='add' && e[1].flow?.flowtable=='@ft') add=true;
++}
++if (!length(expected)) exit(ft || add ? 1 : 0);
++let devices=ft?.dev ?? ft?.devices;
++if (type(devices)=='string') devices=[devices];
++if (!ft || !add || ft.hook!='ingress' || ft.prio!==0 || type(devices)!='array' ||
++    sprintf('%J',sort(devices))!=sprintf('%J',sort(expected))) exit(1);
++let flags=nft('list','flowtable','inet','fw4','ft');
++exit((index(flags,'flags offload')>=0) === hw ? 0 : 1);

@@ -1,0 +1,3 @@
+# The package hook handles live APK installs. On a new ROM boot UCI
+# defaults run after sysupgrade has restored the administrator's configuration.
+[ ! -x /usr/libexec/rg500l-webui/home-index ] || /usr/libexec/rg500l-webui/home-index install

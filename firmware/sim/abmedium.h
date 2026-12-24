@@ -21,11 +21,7 @@ struct piece { const char *path; unsigned bytes; const char *sha; };
 #include "inputs.h"
 
 enum { PAGE = 4096, BLOCK = 262144, LEB = 253952, MISC = 3, HEAD = 2048 };
-#ifdef FACTORY_OTA
 static const unsigned ids[2][3] = {{29,28,27}, {42,41,40}};
-#else
-static const unsigned ids[2][3] = {{7,6,5}, {11,10,9}};
-#endif
 static unsigned char buf[BLOCK];
 static const unsigned char blank[PAGE] = { [0 ... PAGE-1] = 255 };
 static const unsigned char prefix[8] = {0,'A','B','0',255,255,255,255};
@@ -171,11 +167,9 @@ static void control(const unsigned char *from, const unsigned char *to)
     if (to) sync();
 }
 
-/* Stop after the first written page of the selected region. No later
- * region or control update may be reached on this attempt. */
-static int program(int active, int target, int interrupt, const struct piece files[3])
+static void program(int target, const struct piece files[3])
 {
-    CHECK(target >= 0 && target < 2 && active != target);
+    CHECK(target >= 0 && target < 2);
     for (int j=0; j<3; j++) {
         const struct piece *p = &files[j];
         unsigned id = ids[target][j];
@@ -191,17 +185,11 @@ static int program(int active, int target, int interrupt, const struct piece fil
             for (unsigned k=0; k<n; k+=PAGE) {
                 if (!memcmp(buf+k,blank,PAGE)) continue;
                 CHECK(pwrite(fd,buf+k,PAGE,off+k)==PAGE);
-                if (interrupt == j) {
-                    close_nand(fd);
-                    CHECK(!close(in));
-                    return 0;
-                }
             }
         }
         close_nand(fd);
         CHECK(!close(in));
         sync();
     }
-    return 1;
 }
 

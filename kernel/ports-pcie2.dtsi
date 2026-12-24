@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+&{/pcie@11290000} { status = "okay"; };
+&{/phy2@11e80000} { status = "okay"; };
+&pcie_phy2_pd { status = "okay"; };

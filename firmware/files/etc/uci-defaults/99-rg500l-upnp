@@ -1,0 +1,18 @@
+#!/bin/sh
+# Keep the native daemon off. An explicit existing setting or any custom IGD
+# configuration keeps its own policy across upgrades.
+[ "$(uci -q get network.wan.proto)" = rg500l ] || exit 0
+[ -f /rom/etc/config/upnpd ] || exit 0
+[ "$(uci -q get system.@system[0].rg500l_upnp_defaults)" != 1 ] || exit 0
+[ "$(uci -q get upnpd.config.enabled)" = 0 ] || exit 0
+[ "$(uci -q get upnpd.config.secure_mode)" = 1 ] || exit 0
+[ "$(uci -q get upnpd.config.internal_iface)" = lan ] || exit 0
+if uci -q get upnpd.config.ext_allow_private_ipv4 >/dev/null; then exit 0; fi
+[ -z "$(uci -q changes upnpd)" ] || exit 0
+live=$(uci -q export upnpd) || exit 1
+stock=$(uci -q -c /rom/etc/config export upnpd) || exit 1
+[ "$live" = "$stock" ] || exit 0
+uci set upnpd.config.ext_allow_private_ipv4=1 &&
+	uci commit upnpd &&
+	uci set system.@system[0].rg500l_upnp_defaults=1 &&
+	uci commit system

@@ -1,18 +1,14 @@
 """Put only the approved local modem runtime in OpenWrt's private files overlay."""
-import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 
-from . import PRIVATE, WORK, vendor
+from . import WORK, vendor
 from kernel.mtk import require
 
 
-def verify(directory):
-    manifest=json.loads((PRIVATE/"vendor.json").read_text())
+def verify(directory, manifest):
     missing={f"usr/bin/{n}" for n in vendor.SERVICES+vendor.CLIENTS}-manifest.keys()
     require(not missing, "runtime missing "+str(missing))
     expected=set(manifest)|{"var","usr/lib64"}
@@ -32,28 +28,22 @@ def verify(directory):
                     hashlib.sha256(p.read_bytes()).hexdigest()==meta["sha256"],"digest "+name)
 
 
-def install(cellular):
-    root=WORK/"openwrt/files/opt/rg500l"
-    root.mkdir(parents=True,exist_ok=True)
-    require(root.resolve()==root,"unsafe OpenWrt staging path")
-    output=root/"vendor"
-    require(not output.is_symlink(),"unexpected vendor link")
-    if cellular:
-        vendor.build()
-        verify(vendor.RUNTIME)
-    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
-        temp=Path(tmp)
-        if cellular:
-            shutil.copytree(vendor.RUNTIME,temp/"new",symlinks=True)
-            verify(temp/"new")
+def install():
+    root = WORK / "openwrt/files/opt/rg500l"
+    root.mkdir(parents=True, exist_ok=True)
+    require(root.resolve() == root, "unsafe OpenWrt staging path")
+    output = root / "vendor"
+    require(not output.is_symlink(), "unexpected vendor link")
+    with tempfile.TemporaryDirectory(dir=WORK) as name:
+        temp = Path(name)
+        staged = temp / "new"
+        manifest = vendor.build(staged)
+        verify(staged, manifest)
         if output.exists():
-            output.rename(temp/"previous")
-        if cellular:
-            (temp/"new").rename(output)
-    print("OpenWrt private overlay:", "verified cellular runtime" if cellular else "management only")
+            output.rename(temp / "previous")
+        staged.rename(output)
+    print("Installed authenticated same-unit cellular runtime")
 
 
-if __name__=="__main__":
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("profile",choices=("management","cellular"))
-    install(p.parse_args().profile=="cellular")
+if __name__ == "__main__":
+    install()

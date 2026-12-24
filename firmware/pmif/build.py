@@ -7,8 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
-from firmware import HERE, WORK, fullimage, image, mtdpolicy, ubiprobe, upgrade
-from firmware.full import install
+from firmware import HERE, WORK, fullimage, image, mtdpolicy, upgrade
 from kernel import sourcekit
 from kernel.mtk import require
 
@@ -16,36 +15,51 @@ from kernel.mtk import require
 SOC = ("rg500l-soc.ko", "CPUFreq/LVTS read-only diagnostics")
 
 
-def build(linux, *, adc_once=False, lvts=False, demand=False, lab=None):
-    require(sum((adc_once, lvts, demand)) <= 1, "select one measurement driver")
+def build(linux, *, adc_once=False, lvts=False, demand=False, thermal=False, board=False, lab=None):
+    require(sum((adc_once, lvts, demand, thermal, board)) <= 1, "select one measurement mode")
     linux = upgrade.directory(linux.absolute())
     native = linux / "arch/arm64/boot/Image"
     signature = sourcekit.digest(native)
     data = upgrade.read(native, 64 << 20)
-    require(ubiprobe.RESIDENT_ENABLED in data and ubiprobe.ENABLED not in data,
-            "expected a resident kernel")
+    actions = [f"ab-{slot}" for slot in "ab" if f"RG-AB policy ab-{slot}\n".encode() in data]
+    require(len(actions) == 1, "expected exactly one AB256 slot policy")
     config = image.image_config(data)
     require((linux / ".config").read_text().splitlines() == config,
             "resident kernel configuration changed")
     options = set(config)
-    require({"CONFIG_MODULES=y", "CONFIG_SPMI=y", "CONFIG_RTC_CLASS=y",
-             "CONFIG_COMMON_CLK_MT6890=y", "CONFIG_THERMAL=y", "CONFIG_FW_LOADER=y", "CONFIG_IIO=y",
-             "CONFIG_CPU_IDLE=y", "CONFIG_SYSFS=y"} <= options
-            and not {"CONFIG_RTC_HCTOSYS=y", "CONFIG_RTC_SYSTOHC=y",
-                     "CONFIG_SPMI_MTK_PMIF=y", "CONFIG_SPMI_MTK_PMIF=m",
-                     "CONFIG_ARM_PSCI_CPUIDLE=y", "CONFIG_ARM_PSCI_CPUIDLE=m",
-                     "CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y",
-                     "CONFIG_ARM_MEDIATEK_CPUFREQ_HW=m"} & options, "incompatible model kernel")
-    staging = image.TREE / "staging_dir"
+    required = {"CONFIG_MODULES=y", "CONFIG_COMMON_CLK_MT6890=y", "CONFIG_THERMAL=y", "CONFIG_SYSFS=y"}
+    conflicts = {"CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y", "CONFIG_ARM_MEDIATEK_CPUFREQ_HW=m"}
+    if board:
+        required.add("CONFIG_MODULE_UNLOAD=y")
+        conflicts.add('CONFIG_EXTRA_FIRMWARE="rg500l/mt6330-thermal.bin"')
+    else:
+        conflicts.add("CONFIG_RG500L_THERMAL=y")
+    if thermal:
+        required.update(("CONFIG_MODULE_UNLOAD=y", "CONFIG_THERMAL_OF=y", "CONFIG_CPU_FREQ=y",
+                         "CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y"))
+    else:
+        required.update(("CONFIG_SPMI=y", "CONFIG_RTC_CLASS=y", "CONFIG_FW_LOADER=y",
+                         "CONFIG_IIO=y", "CONFIG_CPU_IDLE=y"))
+        conflicts.update(("CONFIG_RTC_HCTOSYS=y", "CONFIG_RTC_SYSTOHC=y", "CONFIG_SPMI_MTK_PMIF=y",
+                          "CONFIG_SPMI_MTK_PMIF=m", "CONFIG_ARM_PSCI_CPUIDLE=y", "CONFIG_ARM_PSCI_CPUIDLE=m"))
+    require(required <= options and not conflicts & options, "incompatible kernel configuration")
     require((linux / "Module.symvers").stat().st_size > 0, "incomplete kernel output")
-    compiler, = staging.glob("toolchain-aarch64_*/bin/aarch64-openwrt-linux-gcc")
-    env = dict(PATH=str(staging / "host/bin") + ":" + os.environ["PATH"], ARCH="arm64",
-               CROSS_COMPILE=str(compiler)[:-3], STAGING_DIR=str(staging / install.TARGET), LC_ALL="C")
+    cc, env = image.toolchain()
+    env.update(STAGING_DIR=str(image.TREE / "staging_dir" / image.TARGET),
+               CROSS_COMPILE=str(cc.resolve()).removesuffix("gcc"))
     sources = ["Makefile", "interrupts.h", "board.h", "rg500l-soc.c", "soc.h", "rg500l-pmif.c", "snapshot.h"]
     targets = [SOC, ("rg500l-pmif.ko", "PMIF/MT6330 read-only diagnostics")]
-    if lvts:
-        sources.append("lvts-v5.h")
+    if board:
+        sources = ["Makefile", "board.h", "interrupts.h", "snapshot.h", "once.h",
+                   "ntc.h", "rg500l-pmif.c", "rg500l-ntc.c"]
+        targets = [("rg500l-pmif.ko", "on-demand MT6330 ADC telemetry"),
+                   ("rg500l-ntc.ko", "TIA read-only diagnostics")]
+    elif lvts or thermal:
+        sources = ["Makefile", "board.h", "rg500l-soc.c", "soc.h", "lvts-v5.h"]
         targets = [("rg500l-lvts.ko", "manual LVTS v5 measurement")]
+        if thermal:
+            sources.extend(("rg500l-freq.c", "frequency.h"))
+            targets.append(("rg500l-freq.ko", "shared CPUFreq with LVTS limit"))
     elif demand:
         sources.append("once.h")
         targets = [("rg500l-adc-demand.ko", "on-demand MT6330 ADC telemetry")]
@@ -62,11 +76,14 @@ def build(linux, *, adc_once=False, lvts=False, demand=False, lab=None):
         env["TMPDIR"] = tmp
         for name in sources:
             shutil.copyfile(HERE / "pmif" / name, temp / name)
+        action = actions[0] if thermal or board else "resident"
         (temp / "identity.h").write_text(f'#define RG_KERNEL_SHA256 "{signature}"\n'
+                                        f'#define RG_KERNEL_ACTION "{action}"\n'
                                         f'#define RG_RELEASE_EPOCH {fullimage.EPOCH}LL\n')
         subprocess.run(["make", "-s", "-C", linux, f"M={temp}", "W=1", "KCFLAGS=-Werror",
-                        f"RG_ADC_ONCE={int(adc_once)}", f"RG_LVTS_V5={int(lvts)}",
-                        f"RG_ADC_DEMAND={int(demand)}", "modules"],
+                        f"RG_ADC_ONCE={int(adc_once)}", f"RG_LVTS_V5={int(lvts or thermal)}",
+                        f"RG_THERMAL_PAIR={int(thermal)}", f"RG_ADC_DEMAND={int(demand)}",
+                        f"RG_BOARD_SENSOR_MODULE={int(board)}", "modules"],
                        check=True, env=env)
         modules = {}
         for name, purpose in targets:
@@ -76,7 +93,7 @@ def build(linux, *, adc_once=False, lvts=False, demand=False, lab=None):
                     and signature.encode() in data and b"vermagic=6.18.67 " in data
                     and label in data and b"alias=of:" not in data, "wrong module identity or ABI")
             require((b"adc_once_store\0" in data) == adc_once, "unexpected ADC trigger mode")
-            require((b"parmtype=measure:bool" in data) == lvts, "unexpected LVTS control")
+            require((b"parmtype=measure:bool" in data) == (name == "rg500l-lvts.ko"), "unexpected LVTS control")
             require((b"parmtype=sample:bool" in data) == demand, "unexpected demand ADC")
             require((b"parmtype=activate:bool" in data) == (name == "rg500l-freq.ko"),
                     "unexpected frequency controls")
@@ -90,7 +107,7 @@ def build(linux, *, adc_once=False, lvts=False, demand=False, lab=None):
         mtdpolicy.private_dir(output)
         for name, data in modules.items():
             target = output / name
-            install.put(target, data, 0o600)
+            upgrade.put(target, data, 0o600)
             print("PASS: diagnostic only, not loaded:", name)
 
 
@@ -115,70 +132,34 @@ def observe(linux, output):
                     "wrong sensor module")
             batch[filename] = data
         for name, data in batch.items():
-            install.put(stage/name, data, 0o600)
+            upgrade.put(stage/name, data, 0o600)
         manifest = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                            for name, data in sorted(batch.items()))
-        install.put(stage/"SHA256SUMS", manifest.encode(), 0o600)
+        upgrade.put(stage/"SHA256SUMS", manifest.encode(), 0o600)
         for name in ("observe.init", "clock.init"):
             script = upgrade.read(HERE / "pmif" / name, 8192)
             subprocess.run(["sh", "-n"], input=script, check=True)
-            install.put(stage/name, script, 0o700)
+            upgrade.put(stage/name, script, 0o700)
         require(not os.path.lexists(output) and
                 sourcekit.digest(linux / "arch/arm64/boot/Image") == signature, "input changed")
         stage.rename(output)
 
 
-def observe_candidate(directory, pin, package, output):
-    """Recover the exact signed A kernel for the private telemetry build."""
-    from firmware import dual, ubi
-    from firmware.sim.native import read_candidate
-
-    require(not os.path.lexists(output), "expected a new output directory")
-    parent = mtdpolicy.private_dir(output.parent)
-    bundle, data = read_candidate(directory, pin)
-    baseline, _, _ = dual.components(package)
-    volume = ubi.root_volume(bundle.media)
-    with tempfile.TemporaryDirectory(dir=parent) as name:
-        folder = Path(name)
-        rd = dual.initramfs(folder, ubi.payload(volume), volume, clean=True)
-        rebuilt = ubiprobe.link_kernel(folder, rd, policy=dual.policy(), model_kernel=baseline,
-                                        dev_usb=data["dev_usb"])
-        require((fullimage.sha(rebuilt) + "\n").encode() == data["kernel.sha256"],
-                "rebuilt kernel differs from signed A")
-        # Building Image refreshes vmlinux.symvers only. Rebuild the
-        # modules here to replace any inherited, incompatible Module.symvers.
-        linux = folder / "linux"
-        (linux / "Module.symvers").unlink(missing_ok=True)
-        _, env = ubiprobe.toolchain()
-        subprocess.run(["make", "-j" + os.environ.get("JOBS", "8"), "modules"],
-                       cwd=linux, env=env, check=True)
-        require((fullimage.sha((linux / "arch/arm64/boot/Image").read_bytes()) + "\n").encode()
-                == data["kernel.sha256"], "kernel changed during module build")
-        observe(linux, output)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--kernel", type=Path, help="complete resident kernel tree")
-    source.add_argument("--candidate", nargs=3, metavar=("A", "PIN", "V6_PACKAGE"),
-                        help="rebuild the signed model 7 A kernel for --observe")
+    parser.add_argument("--kernel", type=Path, required=True, help="complete AB256 kernel tree")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--observe", type=Path, help="stage a matched telemetry set in a new directory")
     mode.add_argument("--lvts", action="store_true", help="build the separate LVTS v5 measurement driver")
+    mode.add_argument("--thermal", action="store_true", help="build only the matched AB-slot LVTS and CPUFreq modules")
+    mode.add_argument("--board", action="store_true", help="build the matched AB-slot MT6330 and TIA modules")
     mode.add_argument("--adc-once", action="store_true",
                         help="build the separate manual ADC conversion sampler, never load it")
     args = parser.parse_args()
     try:
-        if args.candidate:
-            if not args.observe:
-                parser.error("--candidate requires --observe")
-            directory, pin, package = args.candidate
-            observe_candidate(Path(directory).absolute(), pin, Path(package).absolute(),
-                              args.observe.absolute())
-        elif args.observe:
+        if args.observe:
             observe(args.kernel.absolute(), args.observe.absolute())
         else:
-            build(args.kernel, adc_once=args.adc_once, lvts=args.lvts)
+            build(args.kernel, adc_once=args.adc_once, lvts=args.lvts, thermal=args.thermal, board=args.board)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

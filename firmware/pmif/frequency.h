@@ -25,6 +25,23 @@ static inline int rg_hw_ready(void __iomem *base)
 	return readl(base + 0x84) == 1 && (readl(base + 0x8c) & 3) == 3;
 }
 
+struct rg_freq_state {
+	unsigned enabled;
+	unsigned index;
+};
+
+/* The disabled controller can retain a nonzero request index. */
+static inline int rg_freq_capture(void __iomem *base, struct rg_freq_state *state)
+{
+	state->enabled = readl(base + 0x84);
+	if (state->enabled)
+		return -EBUSY;
+	state->index = readl(base + 0x88);
+	if (state->index >= RG_LEVELS || !rg_table_ok(base))
+		return -EINVAL;
+	return 0;
+}
+
 /* Board soc_max/cpu_trip-point@0. A missing or invalid sample requests
  * the minimum approved frequency, even if it was previously cool. */
 static inline int rg_limit(int limited, int error, int mc)
@@ -42,5 +59,17 @@ static inline int rg_select(void __iomem *base, unsigned index)
 		return -EHOSTDOWN;
 	writel(index, base + 0x88);
 	return readl(base + 0x88) == index ? 0 : -EIO;
+}
+
+static inline int rg_freq_restore(void __iomem *base, const struct rg_freq_state *state)
+{
+	int err = 0;
+
+	if (readl(base + 0x88) != state->index)
+		err = rg_select(base, state->index);
+	writel(state->enabled, base + 0x84);
+	if (readl(base + 0x84) != state->enabled || readl(base + 0x88) != state->index)
+		return -EIO;
+	return err;
 }
 #endif

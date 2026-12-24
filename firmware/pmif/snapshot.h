@@ -6,6 +6,8 @@
 
 /* The two CID bytes, RTC status and counters, NTC trims and existing ADC results.
  * Conversion requests, write triggers and regulator controls stay inaccessible. */
+#define RG_RTC_BBPU  0x588
+#define RG_RTC_WRTGR (RG_RTC_BBPU + 0x3a)
 #define RG_RTC_FIRST 0x592
 #define RG_RTC_LAST  0x59e
 #define RG_RTC_PROT  0x50d
@@ -93,7 +95,7 @@ static inline int rg_read_request(unsigned sid, unsigned addr, unsigned len,
 	if (rg_byte_reg(addr)) {
 		if (len != 1)
 			return -EINVAL;
-	} else if (addr == RG_BATADC || addr == RG_CHIP || addr == RG_VCORE ||
+	} else if (addr == RG_RTC_BBPU || addr == RG_BATADC || addr == RG_CHIP || addr == RG_VCORE ||
 		   addr == RG_VPROC || addr == RG_VGPU) {
 		if (len != 2)
 			return -EINVAL;
@@ -124,6 +126,21 @@ static inline int rg_adc_fresh(void *context, rg_fetch_fn fetch, unsigned reg,
 			return rg_adc_mv(reg, word, mv);
 	}
 	return -EAGAIN;
+}
+
+/* atag,devinfo holds the LE count followed by 200 logical words. Words
+ * 12..15 are the same unit ID used by the resident firmware manager. */
+static inline int rg_pmic_unit_cell(const unsigned char *tag, unsigned long len,
+				    const unsigned char *record, unsigned long size,
+				    const unsigned char **cell)
+{
+	if (len != 804 || size != 28 || tag[0] != 200 || tag[1] || tag[2] || tag[3])
+		return -EINVAL;
+	for (unsigned i = 0; i < 16; i++)
+		if (record[i] != tag[52 + i])
+			return -ENODEV;
+	*cell = record + 16;
+	return 0;
 }
 
 struct rg_pmic_cal {
@@ -260,8 +277,8 @@ static inline int rg_day_valid(unsigned year, unsigned month, unsigned day)
 	return day <= days[month - 1] + (unsigned)(month == 2 && !(year % 4));
 }
 
-/* Firmware writes bit 0 before reading the time. Never change it ourselves.
- * One bounded retry for rollover. Do not synthesize time if a read fails. */
+/* The read path requires the original read mode. One bounded retry handles
+ * rollover; a failed read cannot provide a calendar. */
 static inline int rg_calendar_read(void *context, rg_fetch_fn fetch,
                                    struct rg_calendar *result)
 {
@@ -307,5 +324,67 @@ static inline int rg_calendar_read(void *context, rg_fetch_fn fetch,
 		return 0;
 	}
 	return -EAGAIN;
+}
+/* The 013424 MFD resource is 0x588..0x5c4; this compatible's match_data
+ * selects WRTGR +0x3a. An uninterrupted normal write leaves 0x50d bit 0
+ * back in read mode. The store callback delays after WRTGR like the vendor. */
+typedef int (*rg_rtc_store_fn)(void *, unsigned, unsigned);
+
+static inline int rg_calendar_stage(void *ctx, rg_fetch_fn fetch, rg_rtc_store_fn store,
+				    const struct rg_calendar *c, int *started)
+{
+	unsigned mode, observed, busy, weekday, values[7], i;
+	int err;
+
+	*started = 0;
+	if (!rg_day_valid(c->year, c->month, c->day) ||
+	    c->hour > 23 || c->minute > 59 || c->second > 59)
+		return -EINVAL;
+	err = fetch(ctx, RG_RTC_PROT, &mode);
+	if (err)
+		return err;
+	if (mode >= 0xff || !(mode & 1))
+		return -EACCES;
+	err = fetch(ctx, RG_RTC_BBPU, &busy);
+	if (err)
+		return err;
+	if (busy == 0xffff || (busy & 64))
+		return -EBUSY;
+	/* The factory does not supply a weekday. Preserve its entire RTC word. */
+	err = fetch(ctx, RG_RTC_FIRST + 8, &weekday);
+	if (err)
+		return err;
+	if (weekday == 0xffff)
+		return -ENODATA;
+	values[0] = c->second;
+	values[1] = c->minute;
+	values[2] = c->hour;
+	values[3] = c->day;
+	values[4] = weekday;
+	values[5] = c->month;
+	values[6] = c->year - 1968;
+	*started = 1;
+	err = store(ctx, RG_RTC_PROT, mode & ~1U);
+	if (!err)
+		err = fetch(ctx, RG_RTC_PROT, &observed);
+	if (err || observed != (mode & ~1U))
+		return err ? err : -EIO;
+	for (i = 0; i < 7; i++) {
+		err = store(ctx, RG_RTC_FIRST + 2 * i, values[i]);
+		if (err)
+			return err;
+	}
+	err = fetch(ctx, RG_RTC_PROT, &observed);
+	if (err || observed != (mode & ~1U))
+		return err ? err : -EIO;
+	err = store(ctx, RG_RTC_WRTGR, 1);
+	if (!err)
+		err = fetch(ctx, RG_RTC_PROT, &observed);
+	if (err || observed != (mode & ~1U))
+		return err ? err : -EIO;
+	err = store(ctx, RG_RTC_PROT, observed | 1);
+	if (!err)
+		err = fetch(ctx, RG_RTC_PROT, &observed);
+	return err ? err : observed == mode ? 0 : -EIO;
 }
 #endif

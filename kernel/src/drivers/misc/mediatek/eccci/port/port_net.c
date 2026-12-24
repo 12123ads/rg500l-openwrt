@@ -235,8 +235,7 @@ static struct port_t *find_net_port_by_ccmni_idx(int md_id, int ccmni_idx)
 int ccmni_send_pkt(int md_id, int ccmni_idx, void *data, int is_ack)
 {
 	struct port_t *port = NULL;
-	/* struct ccci_request *req = NULL; */
-	struct ccci_header *ccci_h;
+	struct ccci_header *ccci_h, saved;
 	struct sk_buff *skb = (struct sk_buff *)data;
 	struct ccmni_ch *channel = ccmni_ops.get_ch(md_id, ccmni_idx);
 	int tx_ch = is_ack ? channel->dl_ack : channel->tx;
@@ -261,9 +260,11 @@ int ccmni_send_pkt(int md_id, int ccmni_idx, void *data, int is_ack)
 		return CCMNI_ERR_TX_INVAL;
 	}
 
-	ccci_h = (struct ccci_header *)skb_push(skb,
-		sizeof(struct ccci_header));
-	ccci_h = (struct ccci_header *)skb->data;
+	if (skb_cow_head(skb, sizeof(*ccci_h)))
+		return CCMNI_ERR_TX_INVAL;
+	ccci_h = (struct ccci_header *)skb_push(skb, sizeof(*ccci_h));
+	/* These bytes can hold the caller's Ethernet header on a BUSY retry. */
+	memcpy(&saved, ccci_h, sizeof(saved));
 	ccci_h->channel = tx_ch;
 	ccci_h->data[0] = ccmni_idx;
 	/* as skb->len already included ccci_header after skb_push */
@@ -282,11 +283,14 @@ int ccmni_send_pkt(int md_id, int ccmni_idx, void *data, int is_ack)
 	send_time = sched_clock() - send_time;
 #endif
 	if (ret) {
-		skb_pull(skb, sizeof(struct ccci_header));
-		/* undo header, in next retry,
-		 * we'll reserve header again
-		 */
-		ret = CCMNI_ERR_TX_BUSY;
+		memcpy(skb->data, &saved, sizeof(saved));
+		skb_pull(skb, sizeof(saved));
+		if (port->hif_id != DPMAIF_HIF_ID || ret == -EBUSY)
+			ret = CCMNI_ERR_TX_BUSY;
+		else if (ret == -ENODEV || ret == -CCCI_ERR_HIF_NOT_POWER_ON)
+			ret = CCMNI_ERR_MD_NO_READY;
+		else
+			ret = CCMNI_ERR_TX_INVAL;
 	} else {
 		ret = CCMNI_ERR_TX_OK;
 	}
@@ -453,6 +457,15 @@ static void port_net_queue_state_notify(struct port_t *port, int dir,
 	if (dir == OUT && qno == NET_ACK_TXQ_INDEX(port)
 		&& port->txq_index != qno)
 		is_ack = 1;
+
+	/* DPMAIF orders FULL and the corresponding reclaim notification under
+	 * its ring lock. Data and ACK rings must not RMW shared port flags.
+	 */
+	if (port->hif_id == DPMAIF_HIF_ID) {
+		ccmni_ops.queue_state_callback(port->md_id,
+			GET_CCMNI_IDX(port), state, is_ack);
+		return;
+	}
 
 	if (port->md_id != MD_SYS3) {
 		if (((state == TX_IRQ) &&

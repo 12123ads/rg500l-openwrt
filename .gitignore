@@ -3,6 +3,12 @@
 /.tools/
 /work/
 /dist/
+/out/
+/firmware/packages/rg500l-webui/frontend/node_modules/
+/firmware/packages/rg500l-webui/frontend/dist/
+
+# Local SF Symbols input documented in the WebUI frontend NOTICE.
+/firmware/packages/rg500l-webui/frontend/src/assets/symbols.json
 
 # Local credentials, firmware and capture files
 .env

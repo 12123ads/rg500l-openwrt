@@ -1,6 +1,6 @@
 {
   "rgslots": {
     "description": "读取 RG500L 双槽状态与已验签的候选清单",
-    "read": { "ubus": { "rgslots": ["status"] } }
+    "read": { "ubus": { "rgslots": ["status"], "rgmodule": ["info"] } }
   }
 }

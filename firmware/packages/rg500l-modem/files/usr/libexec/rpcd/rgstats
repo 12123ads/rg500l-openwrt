@@ -1,11 +1,16 @@
 #!/bin/sh
 case "$1:$2" in
-	list:) echo '{"status":{}}';;
+	list:) echo '{"status":{},"quota":{},"quota_calibrate":{"mode":"","period":"","revision":0,"used":"","confirm":false},"quota_resume":{"mode":"","period":"","revision":0,"confirm":false},"quota_retry":{"mode":"","period":"","revision":0,"confirm":false}}';;
+	call:quota|call:quota_calibrate|call:quota_resume|call:quota_retry)
+		exec /usr/libexec/rg500l/quota "$2";;
 	call:status)
 		read -r input || :
+		billing=$(uci -q get rg500l.stats.billing_day 2>/dev/null)
+		case "$billing" in ''|*[!0-9]*) billing=1;; esac
+		[ "$billing" -ge 1 ] && [ "$billing" -le 31 ] || billing=1
 		state=/tmp/rg-history/state
 		if [ -s "$state" ]; then
-			awk -v action=status -v now="$(cut -d. -f1 /proc/uptime)" -f /usr/libexec/rg500l/history.awk "$state"
+			awk -v action=status -v now="$(cut -d. -f1 /proc/uptime)" -v billing="$billing" -f /usr/libexec/rg500l/history.awk "$state"
 		else
 			echo '{"ready":false,"persistent":false,"samples":[]}'
 		fi;;

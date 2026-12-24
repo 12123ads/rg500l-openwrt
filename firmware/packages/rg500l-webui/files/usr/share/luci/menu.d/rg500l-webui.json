@@ -1,0 +1,23 @@
+{
+  "admin/rg500l-webui/live/host": {
+    "action": { "type": "function", "module": "luci.controller.rg500l_webui", "function": "live_host" }
+  },
+  "admin/rg500l-webui/live/radio": {
+    "action": { "type": "function", "module": "luci.controller.rg500l_webui", "function": "live_radio" }
+  },
+  "admin/rg500l-webui/session": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.rg500l_webui",
+      "function": "session"
+    }
+  },
+  "admin/rg500l-webui/logout": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.admin.index",
+      "function": "action_logout",
+      "post": true
+    }
+  }
+}

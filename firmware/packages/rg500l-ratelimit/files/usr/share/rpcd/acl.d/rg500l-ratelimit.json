@@ -1,0 +1,22 @@
+{
+  "rg500l-ratelimit": {
+    "description": "Manage cellular client bandwidth limits",
+    "read": {
+      "ubus": {
+        "rg500l.ratelimit": [
+          "status"
+        ],
+        "luci-rpc": [
+          "getHostHints"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "rg500l.ratelimit": [
+          "save"
+        ]
+      }
+    }
+  }
+}

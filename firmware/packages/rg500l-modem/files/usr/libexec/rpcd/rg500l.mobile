@@ -2,15 +2,35 @@
 // SPDX-License-Identifier: GPL-2.0-only
 'use strict';
 import * as fs from 'fs';
+import { cursor } from 'uci';
 
 const methods = {
-	detail: {}, capabilities: {}, diagnostics: {}, query: { name: '' }, sms: {},
-	send: { number: '', text: '', confirm: false },
-	lock: { rat: '', band: 0, arfcn: 0, pci: 0, confirm: false }
+	detail: {}, capabilities: {}, diagnostics: {}, query: { name: '' }, sms: {}, smsc: {},
+	send: { number: '', text: '', operation: '', confirm: false },
+	send_status: { operation: '' }, send_generation: {}, send_list: {}, send_ack: { operation: '', confirm: false },
+	sms_delete: { messages: [], confirm: false },
+	sms_store: {},
+	archive: { query: '', limit: 0, offset: 0, peer: '' },
+	archive_delete: { ids: [], all: false, confirm: false, peer: '' },
+	archive_read: { ids: [], read: false },
+	lock: { rat: '', band: 0, arfcn: 0, pci: 0, confirm: false },
+	controls: {}, set_mode: { mode: '', confirm: false }, set_cells: { cells: [], confirm: false },
+	cell_schedule: {}, cell_schedule_set: { revision:0, enabled:false, rules:[], confirm:false },
+	set_bands: { rat: '', bands: [], confirm: false },
+	mimo: {}, endc: {}, mimo_set: { rat: '', mode: -1, confirm: false },
+	plmn: {}, flight: {}, plmn_set: { mode: -1, plmn: '', act: -1, confirm: false },
+	flight_set: { enabled: -1, confirm: false }
 };
 const dir = '/tmp/rg500l/';
+const archive_path = '/etc/rg500l/sms-archive.json';
+const sim_pdu_hex_max=510, incoming_parts_max=16;
+const archive_key_max=incoming_parts_max*sim_pdu_hex_max+incoming_parts_max-1;
+const ops_dir = '/etc/rg500l/';
+const ops_path = ops_dir + 'sms-ops.json';
+const admission_path = dir + 'sms-admission';
 const cli = 'timeout -s KILL 4 chroot /modemroot /usr/bin/mipc_wan_cli ';
 const ril = 'timeout -s KILL 19 chroot /modemroot /usr/bin/rg-ril ';
+const rf = '/usr/libexec/rg500l/rf ';
 const invalid = { ok: false, error: 'invalid' };
 const unavailable = { ok: false, error: 'unavailable' };
 const unsupported = { ok: false, error: 'unsupported' };
@@ -22,6 +42,23 @@ function read_command(cmd) {
 	let data = stream.read(32768);
 	if (stream.close() != 0 || length(data) >= 32768) return null;
 	return data ?? '';
+}
+
+// SIM inbox output is line-oriented and may exceed one command buffer. Read a
+// bounded prefix, keep only complete records, and report truncation instead of
+// turning the whole inbox into "unavailable". A hard failure after a short
+// partial read is still an error; only an intentionally truncated read may
+// ignore the child's EPIPE exit status.
+function read_bounded(cmd, limit) {
+	let stream = fs.popen(cmd + ' 2>/dev/null', 'r');
+	if (!stream) return null;
+	let data = stream.read(limit) ?? '';
+	let extra = stream.read(1) ?? '';
+	let status = stream.close();
+	let truncated = length(data) >= limit || length(extra) > 0;
+	if (status != 0 && !truncated) return null;
+	if (status != 0 && truncated && !length(data)) return null;
+	return { data, truncated };
 }
 
 function submit(method, data) {
@@ -44,14 +81,11 @@ function swap(s) {
 	return out;
 }
 
-// Single TPDU, UCS-2, SMSC supplied by SIM. Reject malformed UTF-8 and
-// supplementary characters rather than billing extra parts or truncating.
-function encode(number, text) {
-	if (!phone(number) || type(text) != 'string' || !length(text) || length(text) > 210)
-		return null;
-	let intl = substr(number, 0, 1) == '+';
-	let digits = intl ? substr(number, 1) : number;
-	let body = '';
+// UCS-2 only. Supplementary characters are rejected instead of being split
+// across parts; the caller sees an error rather than a truncated message.
+function codepoints(text) {
+	if (type(text) != 'string' || !length(text)) return null;
+	let out = [];
 	for (let i = 0; i < length(text);) {
 		let a = ord(text, i++);
 		let n = a < 128 ? 0 : a >= 194 && a <= 223 ? 1 : a >= 224 && a <= 239 ? 2 : -1;
@@ -63,30 +97,71 @@ function encode(number, text) {
 			c = (c << 6) | (b & 63);
 		}
 		if (!c || (n == 2 && c < 2048) || (c >= 55296 && c <= 57343)) return null;
-		body += sprintf('%04x', c);
+		push(out, c);
 	}
-	if (length(body) > 280) return null;
-	return hexdec(sprintf('001100%02x%s%s0008aa%02x%s', length(digits), intl ? '91' : '81',
-		swap(digits + (length(digits)%2 ? 'f' : '')), length(body)/2, body));
+	return out;
 }
 
-function gsm7(data, count) {
+function ucs2hex(points) {
+	let body = '';
+	for (let c in points) body += sprintf('%04x', c);
+	return body;
+}
+
+function pdu_address(number) {
+	if (!phone(number)) return null;
+	let intl = substr(number, 0, 1) == '+';
+	let digits = intl ? substr(number, 1) : number;
+	return sprintf('%02x%s%s', length(digits), intl ? '91' : '81',
+		swap(digits + (length(digits)%2 ? 'f' : '')));
+}
+
+// One SMS-SUBMIT PDU. Concatenated parts carry a 6-byte 8-bit UDH and the
+// UDHI-capable first octet; single parts stay byte-compatible with the old one.
+function submit_pdu(number, body, udh) {
+	let address = pdu_address(number);
+	if (!address || !length(body)) return null;
+	let udl = length(body)/2 + (udh ? length(udh)/2 : 0);
+	return sprintf('00%02x00%s0008aa%02x%s%s', udh ? 0x51 : 0x11, address, udl,
+		udh ?? '', body);
+}
+
+function plan(number, text, ref) {
+	let points = codepoints(text);
+	if (!points || !length(points)) return null;
+	let count = length(points), total, size;
+	if (count <= 70) { total = 1; size = 70; }
+	else { total = int((count + 66) / 67); size = 67; }
+	if (total > 8) return null;
+	if (total > 1 && (type(ref) != 'int' || ref < 1 || ref > 255)) return null;
+	if (total == 1) ref = 0;
+	let parts = [];
+	for (let index = 0; index < total; index++) {
+		let chunk = [];
+		for (let i = index * size; i < (index + 1) * size && i < count; i++)
+			push(chunk, points[i]);
+		let udh = total > 1 ? sprintf('050003%02x%02x%02x', ref, total, index + 1) : '';
+		let pdu = submit_pdu(number, ucs2hex(chunk), udh);
+		if (!pdu) return null;
+		push(parts, pdu);
+	}
+	return parts;
+}
+
+function gsm7(data, count, skip) {
 	let special = ['@','£','$','¥','è','é','ù','ì','ò','Ç',"\n",'Ø','ø',"\r",'Å','å',
 		'Δ','_','Φ','Γ','Λ','Ω','Π','Ψ','Σ','Θ','Ξ',null,'Æ','æ','ß','É'];
 	let map = { '36':'¤','64':'¡','91':'Ä','92':'Ö','93':'Ñ','94':'Ü','95':'§',
 		'96':'¿','123':'ä','124':'ö','125':'ñ','126':'ü','127':'à' };
 	let ext = { '10':"\f",'20':'^','40':'{','41':'}','47':"\\",'60':'[','61':'~',
 		'62':']','64':'|','101':'€' };
-	let out = '', escape = false, bits = 0, value = 0, pos = 0;
-	for (let i = 0; i < count; i++) {
-		if (bits < 7) {
-			if (pos >= length(data)) return null;
-			value |= ord(data, pos++) << bits;
-			bits += 8;
-		}
+	let out = '', escape = false;
+	for (let i = skip || 0; i < count; i++) {
+		let bit = i * 7, pos = bit >> 3, shift = bit & 7;
+		if (pos >= length(data)) return null;
+		let value = ord(data, pos) >> shift;
+		if (shift && pos + 1 < length(data)) value |= ord(data, pos + 1) << (8 - shift);
 		let c = value & 127;
-		value >>= 7;
-		bits -= 7;
 		if (escape) {
 			if (!ext[c]) return null;
 			out += ext[c];
@@ -97,53 +172,981 @@ function gsm7(data, count) {
 	return escape ? null : out;
 }
 
+function bcd(value) {
+	return ((value & 15) * 10) + ((value >> 4) & 15);
+}
+
+function days(year, month, day) {
+	year -= month <= 2;
+	let era = int(year / 400);
+	let yoe = year - era * 400;
+	let doy = int((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+	let doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy;
+	return era * 146097 + doe - 719468;
+}
+
+// Vendor PDU layout observed in cmodem_api.lua and the fixed RIL fixtures:
+// PID, DCS, SCTS (7), UD length. A zero/invalid SCTS falls back to read time.
+function scts(raw, off) {
+	if (off + 7 > length(raw)) return null;
+	let yy = bcd(ord(raw, off)), year = yy >= 70 ? 1900 + yy : 2000 + yy;
+	let month = bcd(ord(raw, off+1)), day = bcd(ord(raw, off+2));
+	let hour = bcd(ord(raw, off+3)), minute = bcd(ord(raw, off+4)), second = bcd(ord(raw, off+5));
+	if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null;
+	let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+	let mdays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+	if (day < 1 || day > mdays[month - 1]) return null;
+	// TS 23.040 9.2.3.11: the timezone octet is signed quarter-hours. The
+	// first semi-octet carries the sign in bit 3 and the tens digit.
+	let zone = ord(raw, off+6), low = zone & 0x0f, high = (zone >> 4) & 0x0f;
+	let sign = (low & 0x08) ? -1 : 1, quarters = (low & 0x07) * 10 + high;
+	if (high > 9 || quarters > 56) return null;
+	let offset = sign * quarters * 900;
+	let local = days(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
+	let abs = offset < 0 ? -offset : offset;
+	return { epoch: local - offset,
+		text: sprintf('%04d-%02d-%02d %02d:%02d:%02d %s%02d:%02d', year, month, day,
+			hour, minute, second, sign < 0 ? '-' : '+', int(abs / 3600),
+			int((abs % 3600) / 60)) };
+}
+
+function ucs2text(data, size) {
+	let out = '';
+	for (let i = 0; i < size; i += 2) {
+		let c = (ord(data, i) << 8) | ord(data, i+1);
+		if (!c || (c >= 55296 && c <= 57343)) return null;
+		out += uchr(c);
+	}
+	return out;
+}
+
 function decode(pdu) {
 	let raw = hexdec(pdu);
 	if (!raw || length(raw) < 15) return null;
-	let off = 1 + ord(raw, 0);
-	// Only complete SMS-DELIVER records. Never forward an outgoing record,
-	// binary data or a fragment of a concatenated message.
-	if (off+3 >= length(raw) || (ord(raw, off) & 67)) return null;
+	let first = 1 + ord(raw, 0), off = first;
+	// Only complete SMS-DELIVER records; UDHI is handled below.
+	if (off + 3 >= length(raw) || (ord(raw, first) & 3)) return null;
 	let n = ord(raw, off+1), toa = ord(raw, off+2);
 	if (!n || n > 15 || (toa & 112) == 80) return null;
-	let bytes = (n+1) >> 1;
+	let bytes = (n + 1) >> 1;
 	let number = substr(swap(hexenc(substr(raw, off+3, bytes))), 0, n);
 	if (!match(number, /^[0-9]+$/)) return null;
 	if ((toa & 112) == 16) number = '+' + number;
 	off += 3 + bytes;
-	if (off+10 > length(raw) || ord(raw,off) != 0) return null;
-	let dcs = ord(raw, off+1), size = ord(raw,off+9);
-	let data = substr(raw, off+10), text = '';
+	if (off + 10 > length(raw) || ord(raw, off) != 0) return null;
+	let dcs = ord(raw, off+1), when = scts(raw, off+2);
+	let size = ord(raw, off+9), data = substr(raw, off+10);
 	if (length(data) > 140 || !size) return null;
-	if (dcs == 8 && size == length(data) && !(size%2)) {
-		for (let i = 0; i < size; i += 2) {
-			let c = (ord(data,i) << 8) | ord(data,i+1);
-			if (!c || (c >= 55296 && c <= 57343)) return null;
-			text += uchr(c);
+	// Only the uncompressed general-data-coding text groups are supported.
+	// Compression, 8-bit/binary, reserved alphabet values and the
+	// message-waiting/discard groups stay unsupported instead of being
+	// guessed as GSM 7-bit text.
+	let general = (dcs & 0xc0) == 0, compressed = (dcs & 0x20) != 0;
+	let alphabet = dcs & 0x0c;
+	let gsm = general && !compressed && alphabet == 0;
+	let ucs2 = general && !compressed && alphabet == 8;
+	let udhi = (ord(raw, first) & 0x40) != 0, concat = null, text = '';
+	if (udhi) {
+		if (!length(data)) return null;
+		let udhl = ord(data, 0), end = 1 + udhl;
+		if (udhl < 5 || end > length(data)) return null;
+		let p = 1;
+		while (p < end) {
+			if (p + 1 >= end) return null;
+			let iei = ord(data, p), iedl = ord(data, p+1);
+			if (p + 2 + iedl > end) return null;
+			if (iei == 0 && iedl == 3 && !concat)
+				concat = { width:8, ref:ord(data, p+2), total:ord(data, p+3), seq:ord(data, p+4) };
+			else if (iei == 8 && iedl == 4 && !concat)
+				concat = { width:16, ref:(ord(data, p+2) << 8) | ord(data, p+3),
+					total:ord(data, p+4), seq:ord(data, p+5) };
+			p += 2 + iedl;
 		}
-	} else if (!dcs && length(data) == ((size*7+7) >> 3)) text = gsm7(data, size);
-	else return null;
-	return text ? { number, text } : null;
+		if (p != end || !concat || concat.total < 1 || concat.total > incoming_parts_max ||
+		    concat.seq < 1 || concat.seq > concat.total) return null;
+		if (ucs2) {
+			let want = size - end;
+			if (want < 2 || want % 2 || length(data) - end != want) return null;
+			text = ucs2text(substr(data, end), want);
+		} else if (gsm) {
+			let skip = int((end * 8 + 6) / 7);
+			if (size <= skip || length(data) != ((size*7+7) >> 3)) return null;
+			text = gsm7(data, size, skip);
+		} else return null;
+	} else if (ucs2) {
+		if (size % 2 || length(data) != size) return null;
+		text = ucs2text(data, size);
+	} else if (gsm) {
+		if (length(data) != ((size*7+7) >> 3)) return null;
+		text = gsm7(data, size, 0);
+	} else return null;
+	if (!text) return null;
+	return { number, text, pdu, dcs,
+		time: when ? when.text : '', epoch: when ? when.epoch : time(), concat };
 }
 
 function inbox() {
-	let raw = read_command(ril + 'sms');
-	if (raw == null) return null;
+	let read = read_bounded(ril + 'sms', 32768);
+	if (!read) return null;
+	let data = read.data, truncated = read.truncated, total = null;
+	if (length(data) && ord(data, length(data) - 1) != 10) {
+		let cut = -1;
+		for (let i = length(data) - 1; i >= 0; i--)
+			if (ord(data, i) == 10) { cut = i; break; }
+		data = cut >= 0 ? substr(data, 0, cut) : '';
+		truncated = true;
+	}
 	let messages = [], skipped = 0;
-	for (let line in split(trim(raw), "\n")) {
+	for (let line in split(data, "\n")) {
 		if (!line) continue;
+		let marker = match(line, /^#truncated ([0-9]+)$/);
+		if (marker) { truncated = true; total = int(marker[1]); continue; }
 		let m = match(line, /^([0-9]{1,5}) ([0-9a-f]+)$/);
-		if (!m || length(m[2])%2 || length(m[2]) > 510) return null;
+		if (!m || length(m[2])%2 || length(m[2]) > sim_pdu_hex_max) { skipped++; continue; }
 		let item = decode(m[2]);
 		if (!item) { skipped++; continue; }
 		item.id = int(m[1]);
-		item.key = line;
 		push(messages, item);
 	}
-	return { ok: true, messages, skipped };
+	return { ok: true, messages, skipped, truncated, total };
+}
+
+function read_json(path) {
+	let raw = fs.readfile(path);
+	if (!raw) return null;
+	try { return json(raw); } catch { return null; }
+}
+
+function write_json(path, value) {
+	let data = sprintf('%J\n', value), tmp = path + '.new';
+	let file = fs.open(tmp, 'w', 0600);
+	if (!file) return false;
+	// This ucode fs API returns true only when fclose() (which flushes the
+	// stdio buffer and closes the descriptor) succeeds; an error is null.
+	try {
+		if (file.write(data) != length(data)) { file.close(); return false; }
+		if (file.close() !== true) return false;
+	} catch {
+		try { file.close(); } catch {}
+		return false;
+	}
+	return fs.rename(tmp, path) === true;
+}
+
+// A rename only makes the file complete, not durable. The paid dispatch marker
+// requires explicit fsync() success on the renamed file and its directory
+// before the modem is called. Both paths are fixed internal constants.
+function write_json_durable(path, value, parent) {
+	if (!write_json(path, value)) return false;
+	for (let target in [path, parent]) {
+		if (!target) return false;
+		let sync = fs.popen('fsync ' + target + ' 2>/dev/null', 'r');
+		if (!sync || sync.close() !== 0) return false;
+	}
+	return true;
+}
+
+function read_json_state(path) {
+	if (!fs.stat(path)) return null;
+	let raw = fs.readfile(path);
+	if (raw == null) return null;
+	try {
+		let value = json(raw);
+		return value && type(value) == 'object' ? value : null;
+	} catch {
+		return null;
+	}
+}
+
+function locked(path, fn, wait) {
+	let guard = fs.open(path + '.lock', 'a', 0600);
+	if (!guard) return null;
+	let attempts = wait ? int(wait * 20) : 1, acquired = false;
+	for (let i = 0; i < attempts; i++) {
+		if (guard.lock('xn')) { acquired = true; break; }
+		if (i + 1 < attempts) sleep(50);
+	}
+	if (!acquired) { guard.close(); return null; }
+	let result = fn();
+	guard.close();
+	return result;
+}
+
+function same(a, b) {
+	return sprintf('%J', a) == sprintf('%J', b);
+}
+
+function group_key(msg) {
+	let c = msg.concat;
+	return sprintf('%s|%d|%d|%d|%d', msg.number, c.width, c.ref, c.total,
+		msg.dcs ?? 8);
+}
+
+// Assemble only the current bounded SIM snapshot. There is deliberately no
+// cross-scan parts cache: missing/conflicting parts describe the card now, and
+// stale slots or conflicts must not survive a later snapshot.
+function merge_parts(messages) {
+	let complete = [], pending = [], key_order = [], groups = {};
+	for (let msg in messages) {
+		if (!msg.concat) {
+			push(complete, { number:msg.number, text:msg.text, time:msg.time,
+				epoch:msg.epoch, id:msg.pdu,
+				parts:[{ id:msg.id, fingerprint:msg.pdu }], concat:false });
+			continue;
+		}
+		let key = group_key(msg);
+		if (!exists(groups, key)) { groups[key] = []; push(key_order, key); }
+		push(groups[key], msg);
+	}
+	for (let key in key_order) {
+		let items = groups[key], number = items[0].number, total = items[0].concat.total;
+		let valid = true;
+		for (let msg in items)
+			if (msg.time === '' || type(msg.epoch) != 'int') valid = false;
+		let span = 0;
+		if (valid) {
+			let min = items[0].epoch, max = items[0].epoch;
+			for (let msg in items) {
+				if (msg.epoch < min) min = msg.epoch;
+				if (msg.epoch > max) max = msg.epoch;
+			}
+			span = max - min;
+		}
+		let bySeq = {}, conflict = false;
+		for (let msg in items) {
+			let seq = msg.concat.seq;
+			if (!exists(bySeq, seq)) bySeq[seq] = msg;
+			else if (bySeq[seq].pdu != msg.pdu) conflict = true;
+		}
+		let received = length(keys(bySeq));
+		if (!valid) {
+			push(pending, { number, total, received, conflict:false,
+				ambiguous:false, reason:'no_scts' });
+			continue;
+		}
+		if (span > 600) {
+			// The same ref may describe separate messages; do not guess a split.
+			push(pending, { number, total, received, conflict:false,
+				ambiguous:true, reason:'ambiguous' });
+			continue;
+		}
+		if (conflict) {
+			push(pending, { number, total, received, conflict:true,
+				ambiguous:false, reason:'conflict' });
+			continue;
+		}
+		let ordered = [], missing = false;
+		for (let seq = 1; seq <= total; seq++) {
+			let part = bySeq[seq];
+			if (!part) { missing = true; break; }
+			push(ordered, part);
+		}
+		if (missing || length(ordered) != total) {
+			push(pending, { number, total, received, conflict:false,
+				ambiguous:false, reason:'incomplete' });
+			continue;
+		}
+		let text = '', id = '', parts = [];
+		for (let part in ordered) {
+			text += part.text;
+			id += (id ? '|' : '') + part.pdu;
+			push(parts, { id:part.id, fingerprint:part.pdu });
+		}
+		if (!text) {
+			push(pending, { number, total, received, conflict:false,
+				ambiguous:false, reason:'incomplete' });
+			continue;
+		}
+		push(complete, { number, text, time:ordered[0].time, epoch:ordered[0].epoch,
+			id, parts, concat:true });
+	}
+	return { complete, pending };
+}
+
+function archive_load() {
+	if (!fs.stat(archive_path)) return { version:1, revision:0, messages:[], suppressed:[] };
+	let v = read_json_state(archive_path);
+	if (!v || type(v.messages) != 'array') return null;
+	if (type(v.suppressed) != 'array') v.suppressed = [];
+	if (type(v.revision) != 'int') v.revision = 0;
+	return v;
+}
+
+function archive_bytes(v) {
+	return length(sprintf('%J\n', v));
+}
+
+function archive_full(v) {
+	return length(v.messages) >= 2000 || archive_bytes(v) >= 4 * 1024 * 1024;
+}
+
+function archive_save(v) {
+	return write_json(archive_path, v);
+}
+
+function any_part_present(id, present) {
+	for (let part in split(id, '|')) if (present[part]) return true;
+	return false;
+}
+
+// Tombstones survive while any SIM part of the deleted message is still
+// visible. Only a complete scan containing none of the original parts may drop
+// one; a truncated or partially decoded scan never proves absence. There is no
+// age/count eviction that could silently re-import a message.
+function archive_prune(v, present, full_read) {
+	let keep = [];
+	for (let item in v.suppressed) {
+		if (type(item) != 'object' || type(item.id) != 'string') continue;
+		if (item.direction=='outgoing' || !full_read || any_part_present(item.id, present)) push(keep, item);
+	}
+	let changed = length(keep) != length(v.suppressed);
+	v.suppressed = keep;
+	return changed;
+}
+
+function archive_tombstone(v, row, now, marked) {
+	if (marked[row.id]) return false;
+	marked[row.id]=true;
+	push(v.suppressed, row.direction=='outgoing' ? {id:row.id,at:now,direction:'outgoing'} : {id:row.id,at:now});
+	return true;
+}
+
+function archive_has(v, id) {
+	for (let item in v.messages) if (item.id == id) return true;
+	for (let item in v.suppressed) if (item.id == id) return true;
+	return false;
+}
+
+function archive_sync(complete, raw, full_read) {
+	let result = { added:0, full:false }, wasFull = false;
+	let present = {};
+	for (let msg in raw) present[msg.pdu] = true;
+	let value = locked(archive_path, () => {
+		let v = archive_load(), changed = false;
+		if (!v) { result.error = 'state'; return null; }
+		wasFull = archive_full(v);
+		if (archive_prune(v, present, full_read)) changed = true;
+		for (let msg in complete) {
+			if (archive_has(v, msg.id)) continue;
+			if (archive_full(v)) { result.full = true; break; }
+			push(v.messages, { id:msg.id, number:msg.number, time:msg.time, epoch:msg.epoch, text:msg.text,
+				parts:length(msg.parts), read:false, direction:'incoming' });
+			if (length(v.messages) > 2000 || archive_bytes(v) > 4 * 1024 * 1024) {
+				pop(v.messages);
+				result.full = true;
+				break;
+			}
+			v.revision = v.revision + 1;
+			result.added++;
+			changed = true;
+		}
+		if (changed && !archive_save(v)) { result.error = 'save_failed'; return null; }
+		result.full = result.full || archive_full(v);
+		return true;
+	});
+	if (!value) {
+		if (result.error === 'state') return result;
+		if (result.error === 'save_failed') return { added:0, full:wasFull, error:'save_failed' };
+		return { added:0, full:false, busy:true };
+	}
+	return result;
+}
+
+// Historical projection has no paid mutation API. Never call ops_load() here:
+// it also performs admission/restart recovery, which belongs to the sender.
+function archive_error(error, full) { return {ok:false,error,added:0,updated:0,full:!!full}; }
+
+function archive_accepted(parts, results) {
+	if (type(parts)!='int' || parts<1 || type(results)!='array' || length(results)!=parts) return false;
+	for (let item in results) if (item!='accepted') return false;
+	return true;
+}
+function outgoing_row(op, boot, fence) {
+	if (type(op)!='object' || type(op.id)!='string' || !length(op.id) || length(op.id)>64 ||
+	    type(op.number)!='string' || type(op.text)!='string' || type(op.parts)!='array') return null;
+	let parts=length(op.parts), status=op.status, results=[];
+	let valid=type(op.results)=='array' && length(op.results)<=parts && parts>0;
+	if (type(op.results)=='array') for (let part in slice(op.results,0,parts)) {
+		if (index(['pending','dispatching','accepted','unknown','failed','cancelled'],part)<0) {
+			valid=false; part='unknown';
+		}
+		push(results,part);
+	}
+	if (!valid || index(['queued','sending','done','failed','cancelled','unknown'],status)<0 ||
+	    op.id==fence || (index(['queued','sending'],status)>=0 && op.boot!=boot)) status='unknown';
+	else if (status=='done') status=archive_accepted(parts,results) ? 'accepted' : 'unknown';
+	if (status=='unknown') for (let i=0;i<length(results);i++)
+		if (results[i]=='dispatching') results[i]='unknown';
+	let epoch=type(op.created)=='int' && op.created>0 ? op.created : null, t=epoch!=null ? gmtime(epoch) : null;
+	let date=t ? sprintf('%04d-%02d-%02d %02d:%02d:%02d +00:00',t.year,t.mon,t.mday,t.hour,t.min,t.sec) : '';
+	return {id:'out:'+op.id,operation:op.id,direction:'outgoing',number:op.number,text:op.text,time:date,epoch,
+		updated:type(op.updated)=='int' ? op.updated : epoch,source:op.source=='forward'?'forward':'user',
+		status,parts,results,read:true};
+}
+
+function queue_snapshot() {
+	if (!fs.lstat(ops_path) && !fs.lstat(admission_path)) return {ops:[],forwarded:[],fence:null};
+	let raw=read_json_state(ops_path);
+	if (!raw || type(raw.ops)!='array' || (exists(raw,'forwarded') && type(raw.forwarded)!='array'))
+		return {error:'queue_state'};
+	for (let entry in (raw.forwarded ?? []))
+		if (type(entry?.operation)!='string') return {error:'queue_state'};
+	let fenced=!!fs.lstat(admission_path), fence=fenced ? read_json(admission_path) : null;
+	if (fenced && type(fence)!='string') return {error:'queue_state'};
+	return {ops:raw.ops,forwarded:raw.forwarded ?? [],fence};
+}
+
+function project_outgoing(archive,ops,forwarded,fence,complete) {
+	let present={}, rows=[], boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id') ?? '');
+	for (let op in ops) {
+		let row=outgoing_row(op,boot,fence);
+		if (!row) return archive_error('queue_state');
+		present[row.id]=true; push(rows,row);
+	}
+	let keep=[], suppressed={}, changed=false, forwardedIds={};
+	if (fence) forwardedIds['out:'+fence]=true;
+	for (let mark in forwarded)
+		if (type(mark?.operation)=='string') forwardedIds['out:'+mark.operation]=true;
+	for (let mark in archive.suppressed) {
+		if (complete && mark?.direction=='outgoing' && !present[mark.id] && !forwardedIds[mark.id]) { changed=true; continue; }
+		push(keep,mark);
+		if (type(mark?.id)=='string') suppressed[mark.id]=true;
+	}
+	archive.suppressed=keep;
+	let positions={};
+	for (let i=0;i<length(archive.messages);i++) {
+		let old=archive.messages[i];
+		if (old.direction!='outgoing') continue;
+		positions[old.id]=i;
+		if (complete && !present[old.id] && index(['queued','sending'],old.status)>=0) {
+			// The archive survives upgrades; the paid queue intentionally may not.
+			old.status='unknown';
+			for (let j=0;j<length(old.results);j++) if (old.results[j]=='dispatching') old.results[j]='unknown';
+			changed=true;
+		}
+	}
+	let added=0, updated=0, missed=0, size=archive_bytes(archive);
+	// Native %J inserts separators/spaces in arrays. Measure their exact cost
+	// once; do not repeatedly serialize a multi-MiB archive for every row.
+	let first=length(sprintf('%J',[0]))-length(sprintf('%J',[]))-1;
+	let next=length(sprintf('%J',[0,0]))-length(sprintf('%J',[0]))-1;
+	let revCost=length(''+(archive.revision+1))-length(''+archive.revision);
+	for (let row in rows) {
+		if (suppressed[row.id]) continue;
+		let have=exists(positions,row.id), old=have?archive.messages[positions[row.id]]:null;
+		if (have) {
+			row.read=old.read===true;
+			if (same(row,old)) continue;
+		}
+		let delta=length(sprintf('%J',row)) - (have?length(sprintf('%J',old)):0);
+		if (!have) delta+=length(archive.messages)?next:first;
+		if ((!have && length(archive.messages)>=2000) || size+delta+revCost>4*1024*1024) {missed++;continue;}
+		if (have) {archive.messages[positions[row.id]]=row;updated++;}
+		else {positions[row.id]=length(archive.messages);push(archive.messages,row);added++;}
+		size+=delta; changed=true;
+	}
+	if (changed) {
+		archive.revision++;
+		if (archive_bytes(archive)>4*1024*1024) return archive_error('full',true);
+		if (!write_json_durable(archive_path,archive,ops_dir)) return archive_error('save_failed');
+	}
+	let result={ok:!missed,added,updated,full:!!missed || archive_full(archive)};
+	if (missed) {result.error='full';result.missed=missed;}
+	return result;
+}
+
+// Always obtain the consistent ops snapshot first. Acquire the archive lock
+// before releasing that snapshot's lock so an older projection cannot undo a
+// newer row or resurrect a deletion. The ordinary path then releases the paid
+// lock before parsing/writing history. Pre-retirement callers already own it.
+function with_archive_snapshot(retiring, fn) {
+	let result, paidLock, archiveLock, snapshot;
+	try {
+		if (retiring) snapshot={ops:retiring,forwarded:[],fence:null};
+		else {
+			paidLock=fs.open(ops_path+'.lock','a',0600);
+			if (paidLock && paidLock.lock('xn')) snapshot=queue_snapshot();
+			else result=archive_error('busy');
+		}
+		if (snapshot?.error) result=archive_error(snapshot.error);
+		if (!result) {
+			archiveLock=fs.open(archive_path+'.lock','a',0600);
+			if (!archiveLock || !archiveLock.lock('xn')) result=archive_error('busy');
+		}
+		if (paidLock) { paidLock.close(); paidLock=null; }
+		if (!result) result=fn(snapshot);
+	} catch { result=archive_error('state'); }
+	if (archiveLock) archiveLock.close();
+	if (paidLock) paidLock.close();
+	return result;
+}
+
+function sync_outgoing(retiring, wantArchive) {
+	let archive=null;
+	if (!retiring && !fs.lstat(ops_path) && !fs.lstat(admission_path) && !fs.lstat(archive_path))
+		return {result:{ok:true,added:0,updated:0,full:false},archive:wantArchive?archive_load():null};
+	let result=with_archive_snapshot(retiring,snapshot=>{
+		archive=archive_load();
+		return archive ? project_outgoing(archive,snapshot.ops,snapshot.forwarded,snapshot.fence,retiring==null) :
+			archive_error('state');
+	});
+	if (wantArchive && (!archive || !result.ok)) archive=archive_load();
+	return {result,archive:wantArchive?archive:null};
+}
+
+// The watchdog only needs another projection after the queue, admission
+// marker or archive changes. Explicit archive reads always take a new snapshot.
+let last_archive_view=null;
+function watch_archive() {
+	let refs=[];
+	for (let path in [ops_path,admission_path,archive_path]) {
+		let st=fs.stat(path);
+		push(refs,st ? [st.inode,st.size,st.mtime,st.ctime] : null);
+	}
+	if (!refs[0] && !refs[2]) return;
+	let key=sprintf('%J',refs);
+	if (key==last_archive_view) return;
+	let r=sync_outgoing(null,false).result;
+	if (r.ok || r.error=='full') last_archive_view=key;
+}
+
+function before_retirement(ops) {
+	if (!length(ops)) return;
+	// Archive failure cannot prevent paid-ledger cleanup or change an outcome.
+	try {
+		let r=sync_outgoing(ops,false).result;
+		if (!r.ok) write_json(dir+'sms-archive-warning',{at:time(),error:r.error,count:r.missed ?? length(ops)});
+	} catch {}
+}
+
+function archive_epoch(item) {
+	if (type(item.epoch)=='int' && item.epoch>=0) return item.epoch;
+	// Legacy incoming rows have the formatted SCTS but no numeric epoch.
+	let m=match(item.time ?? '', /^([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) ([-+])([0-9]{2}):([0-9]{2})$/);
+	if (!m) return null;
+	let offset=(int(m[8])*3600+int(m[9])*60)*(m[7]=='-'?-1:1);
+	return days(int(m[1]),int(m[2]),int(m[3]))*86400+int(m[4])*3600+int(m[5])*60+int(m[6])-offset;
+}
+function archive_query(query, limit, offset, peer) {
+	let sync=sync_outgoing(null,true), v=sync.archive;
+	if (!v) return {ok:false,error:'state'};
+	let rows=[], page=[];
+	for (let i=0;i<length(v.messages);i++) {
+		let item=v.messages[i];
+		if ((!peer || item.number==peer) && (!query || index(item.number ?? '',query)>=0 || index(item.text ?? '',query)>=0))
+			push(rows,{i,epoch:archive_epoch(item)});
+	}
+	sort(rows,(a,b)=>((b.epoch ?? -1)-(a.epoch ?? -1)) || b.i-a.i);
+	for (let i=offset;i<length(rows) && length(page)<limit;i++) {
+		let item=v.messages[rows[i].i], outgoing=item.direction=='outgoing';
+		let row={id:item.id,number:item.number,time:item.time,epoch:rows[i].epoch,text:item.text,parts:item.parts,
+			read:item.read===true,direction:outgoing?'outgoing':'incoming'};
+		if (outgoing) {
+			row.operation=item.operation; row.updated=item.updated; row.source=item.source;
+			row.status=item.status=='accepted' && !archive_accepted(item.parts,item.results) ? 'unknown' : item.status;
+			row.results=item.results;
+		}
+		push(page,row);
+	}
+	let warning=read_json_state(dir+'sms-archive-warning');
+	if (warning) sync.result.last_retention_warning=warning;
+	return {ok:true,total:length(rows),messages:page,revision:v.revision,full:archive_full(v),outgoing_sync:sync.result};
+}
+
+function archive_delete(ids, all, peer) {
+	let remove=snapshot=>{
+		let v=archive_load();
+		if (!v) return {ok:false,error:'state'};
+		let now=time(), hit=0, changed=false, keep=[], drop={}, marked={};
+		let previousSize=archive_bytes(v);
+		for (let id in ids) drop[id]=true;
+		for (let m in v.suppressed) marked[m.id]=true;
+		for (let row in v.messages) {
+			if ((!peer || row.number==peer) && (all || drop[row.id])) {
+				archive_tombstone(v,row,now,marked);
+				hit++; changed=true;
+			} else push(keep,row);
+		}
+		v.messages=keep;
+		if (snapshot) for (let op in snapshot.ops) {
+			if (type(op.id)!='string' || type(op.number)!='string') return {ok:false,error:'queue_state'};
+			if ((!peer || op.number==peer) && archive_tombstone(v,{id:'out:'+op.id,direction:'outgoing'},now,marked))
+				changed=true;
+		}
+		if (changed) {
+			v.revision++;
+			let size=archive_bytes(v);
+			if (size>4*1024*1024 && size>previousSize) return {ok:false,error:'full'};
+			if (!write_json_durable(archive_path,v,ops_dir)) return {ok:false,error:'save_failed'};
+		}
+		let r={ok:true,deleted:hit};
+		if (all) r.all=true;
+		if (peer) r.peer=peer;
+		return r;
+	};
+	if (all) {
+		let r=with_archive_snapshot(null,remove);
+		return r.ok ? r : {ok:false,error:r.error};
+	}
+	return locked(archive_path,()=>remove(null)) ?? {ok:false,error:'busy'};
+}
+
+function archive_read(ids, flag) {
+	let result = locked(archive_path, () => {
+		let v = archive_load(), changed = false;
+		if (!v) return { ok:false, error:'state' };
+		for (let item in v.messages)
+			for (let id in ids)
+				if (item.id == id && (item.read === true) !== flag) {
+					item.read = flag;
+					changed = true;
+				}
+		if (changed) {
+			v.revision = v.revision + 1;
+			if (!archive_save(v)) return { ok:false, error:'save_failed' };
+		}
+		return { ok:true };
+	});
+	return result ?? { ok:false, error:'busy' };
+}
+
+function boot_id() {
+	let v = fs.readfile('/proc/sys/kernel/random/boot_id');
+	return v ? trim(v) : '0';
+}
+
+function ops_save(v) {
+	return write_json(ops_path, v);
+}
+
+function ops_save_durable(v) {
+	return write_json_durable(ops_path, v, ops_dir);
+}
+
+function ops_find(v, id) {
+	for (let op in v.ops) if (op.id == id) return op;
+	return null;
+}
+
+function ops_recover(v, startup, unconfirmed) {
+	if (!v) return false;
+	let boot = boot_id(), now = time(), changed = false;
+	for (let op in v.ops) {
+		if (type(op.results) != 'array') op.results = [];
+		let wasActive = index(['queued', 'sending'], op.status) >= 0;
+		let interrupted = startup || (unconfirmed != null && op.id == unconfirmed);
+		let dispatched = false;
+		for (let i = 0; i < length(op.parts); i++) {
+			if (op.results[i] == 'dispatching' && (interrupted || op.boot != boot)) {
+				op.results[i] = 'unknown';
+				dispatched = true;
+				changed = true;
+			}
+		}
+		// A watch restart is a process restart: every non-terminal operation
+		// is conservatively unknown, including queued snapshots. Refresh the
+		// retention timestamp so recovery is not immediately aged out.
+		if (interrupted && wasActive) {
+			op.status = 'unknown';
+			op.updated = now;
+			changed = true;
+		} else if (wasActive && (dispatched || op.boot != boot)) {
+			op.status = 'unknown';
+			op.updated = now;
+			changed = true;
+		} else if (startup && op.status == 'unknown' && op.updated != now) {
+			op.updated = now;
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+// Every caller holds the same ops lock. A candidate can be visible after
+// rename even if fsync AND rollback failed. The boot-local ID fences that
+// exact candidate until its unknown state (or verified absence) is durable.
+function ops_load() {
+	let v = fs.lstat(ops_path) ? read_json_state(ops_path) :
+		{ version:1, generation:1, ops:[], next_ref:1, forwarded:[] };
+	if (!v || type(v.ops) != 'array') return null;
+	if (type(v.generation) != 'int' || v.generation < 1) v.generation = 1;
+	if (type(v.forwarded) != 'array') v.forwarded = [];
+	if (fs.lstat(admission_path)) {
+		let id = read_json(admission_path);
+		if (type(id) != 'string' || !match(id, /^[A-Za-z0-9_-]{8,64}$/)) return null;
+		ops_recover(v, false, id);
+		if (ops_save_durable(v)) fs.unlink(admission_path);
+	}
+	return v;
+}
+
+function ops_admit(v, backup, id) {
+	if (fs.lstat(admission_path) || !write_json(admission_path, id)) return false;
+	if (ops_save_durable(v)) return fs.unlink(admission_path) === true;
+	if (ops_save_durable(backup)) fs.unlink(admission_path);
+	return false;
+}
+
+// Only terminal records older than 24 hours may be reclaimed. Unknown records
+// stay until explicit acknowledgement. Reclaiming any record advances the
+// generation; no silent eviction is allowed under a full store.
+function ops_maintain(v, now) {
+	let keep = [], retiring = [], removed = false;
+	for (let op in v.ops) {
+		let terminal = index(['done', 'failed', 'cancelled'], op.status) >= 0;
+		if (terminal && now - int(op.updated ?? op.created ?? now) > 86400) {
+			push(retiring,op); removed = true;
+			continue;
+		}
+		push(keep, op);
+	}
+	before_retirement(retiring);
+	v.ops = keep;
+	if (removed) v.generation = (type(v.generation) == 'int' ? v.generation : 1) + 1;
+	return removed;
+}
+
+function ops_clone(v) {
+	return json(sprintf('%J', v));
+}
+
+function ops_rollback(backup) {
+	return write_json(ops_path, backup);
+}
+
+// Recover and age out terminal records under the caller's ops lock. Any change
+// must reach the file and its directory before a caller may accept a new
+// operation. Unknown and in-window records are never evicted.
+function ops_housekeep(v, now) {
+	let changed = ops_recover(v, false);
+	if (ops_maintain(v, now)) changed = true;
+	return !changed || ops_save_durable(v);
+}
+
+function ops_active(v) {
+	let active = 0;
+	for (let op in v.ops)
+		if (index(['queued', 'sending'], op.status) >= 0) active++;
+	return active;
+}
+
+function ops_cancel(v, op, now) {
+	let uncertain = false;
+	for (let i = 0; i < length(op.parts); i++)
+		if (op.results[i] == 'dispatching') { op.results[i] = 'unknown'; uncertain = true; }
+	if (uncertain) op.status = 'unknown';
+	else {
+		op.status = 'cancelled';
+		for (let i = 0; i < length(op.parts); i++)
+			if (!op.results[i] || op.results[i] == 'pending') op.results[i] = 'cancelled';
+	}
+	op.updated = now;
+}
+
+function ops_ref(v) {
+	let used = {};
+	for (let op in v.ops)
+		if (type(op.ref) == 'int' && op.ref >= 1 && op.ref <= 255) used[op.ref] = true;
+	let ref = type(v.next_ref) == 'int' && v.next_ref >= 1 && v.next_ref <= 255 ? v.next_ref : 1;
+	for (let i = 0; i < 255; i++) {
+		if (!used[ref]) { v.next_ref = ref == 255 ? 1 : ref + 1; return ref; }
+		ref = ref == 255 ? 1 : ref + 1;
+	}
+	return null;
+}
+
+function ops_boot() {
+	return join('', split(boot_id(), '-'));
+}
+
+function ops_identity(id) {
+	let m = match(id, /^g([1-9][0-9]{0,9})-([0-9a-f]{32})-([0-9a-f]{16})$/);
+	return m ? { gen:int(m[1]), boot:m[2] } : null;
+}
+
+function ops_bytes(v) {
+	return length(sprintf('%J', v));
+}
+
+function ops_full(v) {
+	return length(v.ops) >= 256 || ops_bytes(v) >= 1024 * 1024;
+}
+
+function config() {
+	let ctx = cursor();
+	// A named load merges saved /tmp/.uci edits. An absolute load uses
+	// only this committed file, including for a fresh per-part decision.
+	if (!ctx.load('/etc/config/rg500l')) {
+		if (fs.lstat('/etc/config/rg500l')) die('Invalid rg500l configuration');
+		ctx = null;
+	}
+	let cfg = ctx?.get_all('rg500l', 'mobile') ?? {};
+	let radio = ctx?.get_all('rg500l', 'radio') ?? {};
+	return {
+		send: !match(cfg.send ?? '1', /^(0|false|no|off)$/),
+		rf: !match(cfg.rf ?? '1', /^(0|false|no|off)$/),
+		flight_mode: !!match(radio.flight_mode ?? '0', /^(1|true|yes|on)$/),
+		forward: !!match(cfg.forward ?? '0', /^(1|true|yes|on)$/),
+		from: cfg.from, to: cfg.to
+	};
+}
+
+function forwarding(cfg) {
+	return cfg.send !== false && cfg.forward === true && phone(cfg.from) && phone(cfg.to) &&
+		substr(cfg.from, 0, 1) == '+' && substr(cfg.to, 0, 1) == '+' && cfg.from != cfg.to;
+}
+
+function send_denied(cfg) {
+	if (!cfg.send) return { ok:false, error:'disabled' };
+	if (cfg.flight_mode) return { ok:false, error:'disabled', reason:'flight_mode' };
+	return null;
+}
+
+function ops_enqueue(args, source, from, to) {
+	if (!args.confirm || !phone(args.number) || type(args.text) != 'string' || !length(args.text) ||
+	    type(args.operation) != 'string' || !match(args.operation, /^[A-Za-z0-9_-]{8,64}$/))
+		return invalid;
+	let result = locked(ops_path, () => {
+		let v = ops_load();
+		if (!v) return { ok:false, error:'state' };
+		let original = ops_clone(v);
+		if (!ops_housekeep(v, time())) {
+			ops_rollback(original);
+			return { ok:false, error:'save_failed' };
+		}
+		let existing = ops_find(v, args.operation);
+		if (existing) {
+			// Compare the original payload, not a freshly planned UDH reference.
+			if (existing.number != args.number || existing.text != args.text)
+				return { ok:false, error:'conflict' };
+			return { ok:true, operation:existing.id, parts:length(existing.parts),
+				status:existing.status, results:existing.results };
+		}
+		let identity = ops_identity(args.operation);
+		if (source != 'forward' && (!identity || identity.gen != v.generation ||
+		    identity.boot != ops_boot()))
+			return { ok:false, error:'stale_generation' };
+		if (ops_full(v)) return { ok:false, error:'full' };
+		if (ops_active(v) >= 8) return { ok:false, error:'busy' };
+		let backup = ops_clone(v), ref = ops_ref(v);
+		if (ref == null) return { ok:false, error:'busy' };
+		let parts = plan(args.number, args.text, ref);
+		if (!parts) return invalid;
+		push(v.ops, { id:args.operation, gen:v.generation, boot:boot_id(),
+			source:source ?? 'user', forward_from:from ?? null, forward_to:to ?? null,
+			created:time(), updated:time(), number:args.number, text:args.text,
+			ref:length(parts) > 1 ? ref : 0, parts, results:[], status:'queued' });
+		if (length(v.ops) > 256 || ops_bytes(v) >= 1024 * 1024) {
+			pop(v.ops);
+			return { ok:false, error:'full' };
+		}
+		let denied = send_denied(config());
+		if (denied) return denied;
+		if (!ops_admit(v, backup, args.operation)) return { ok:false, error:'save_failed' };
+		return { ok:true, operation:args.operation, parts:length(parts), status:'queued', results:[] };
+	});
+	return result ?? { ok:false, error:'busy' };
+}
+
+function send_generation() {
+	let result = locked(ops_path, () => {
+		let v = ops_load();
+		if (!v) return { ok:false, error:'state' };
+		let now = time();
+		if (ops_maintain(v, now) && !ops_save_durable(v)) return { ok:false, error:'save_failed' };
+		return { ok:true, generation:v.generation, boot:ops_boot(), records:length(v.ops),
+			active:ops_active(v), full:ops_full(v) };
+	});
+	return result ?? { ok:false, error:'busy' };
+}
+
+function send_list(flight) {
+	let result = locked(ops_path, () => {
+		let v = ops_load();
+		if (!v) return { ok:false, error:'state' };
+		let rows = [];
+		for (let op in v.ops) {
+			let row = { operation:op.id, status:op.status, parts:length(op.parts),
+				results:op.results, updated:op.updated, source:op.source ?? 'user',
+				number:op.number, preview:substr(op.text ?? '', 0, 48) };
+			if (flight === true && index(['queued', 'sending'], op.status) >= 0) {
+				row.waiting = true;
+				row.reason = 'flight_mode';
+			}
+			push(rows, row);
+		}
+		return { ok:true, generation:v.generation, boot:ops_boot(), operations:rows };
+	});
+	return result ?? { ok:false, error:'busy' };
+}
+
+function send_ack(id) {
+	let result = locked(ops_path, () => {
+		let v = ops_load();
+		if (!v) return { ok:false, error:'state' };
+		let op = ops_find(v, id);
+		if (!op) return { ok:false, error:'not_found' };
+		if (index(['queued', 'sending'], op.status) >= 0) return { ok:false, error:'active' };
+		before_retirement([op]);
+		let keep = [];
+		for (let item in v.ops) if (item.id != id) push(keep, item);
+		v.ops = keep;
+		v.generation = (type(v.generation) == 'int' ? v.generation : 1) + 1;
+		if (!ops_save_durable(v)) return { ok:false, error:'save_failed' };
+		return { ok:true, acknowledged:id, generation:v.generation, boot:ops_boot() };
+	});
+	return result ?? { ok:false, error:'busy' };
+}
+
+function ops_status(id, flight) {
+	let value = locked(ops_path, () => {
+		let v = ops_load();
+		if (!v) return { ok:false, error:'state' };
+		if (ops_recover(v, false) && !ops_save(v)) return { ok:false, error:'save_failed' };
+		let op = ops_find(v, id);
+		if (!op) return { ok:false, error:'not_found' };
+		let row = { ok:true, operation:op.id, status:op.status, parts:length(op.parts),
+			results:op.results, boot:op.boot };
+		if (flight === true && index(['queued', 'sending'], op.status) >= 0) {
+			row.waiting = true;
+			row.reason = 'flight_mode';
+		}
+		return row;
+	});
+	return value ?? { ok:false, error:'busy' };
+}
+
+// One part per lock acquisition; the watch drains the queue back-to-back.
+
+// 3GPP TS 27.007 §10.1.23: +CGCONTRDP lists the active contexts; a dual-stack
+// session repeats the same <cid>. Query each real cid only. §10.1.50 reports
+// 5GS 5QI and §10.1.27 reports EPS QCI; multiple flows may share a cid.
+function qos(name) {
+	let contexts = read_command(cli + "--at_cmd 'AT+CGCONTRDP'");
+	if (!contexts || index(contexts, 'ERROR') >= 0) return unavailable;
+	let cids = [], seen = {};
+	for (let line in split(contexts, '\n')) {
+		let m = match(trim(line), /^\+CGCONTRDP: *([0-9]{1,3}),/);
+		if (m && !seen[m[1]]) { seen[m[1]] = true; push(cids, m[1]); }
+	}
+	let rows = [];
+	for (let cid in cids) {
+		let command = (name == '5qi' ? 'C5GQOSRDP' : 'CGEQOSRDP') + '=' + cid;
+		let data = read_command(cli + "--at_cmd 'AT+" + command + "'");
+		if (!data || index(data, 'ERROR') >= 0) return unavailable;
+		for (let line in split(data, '\n')) {
+			let m = match(trim(line), name == '5qi' ?
+				/^\+C5GQOSRDP: *([0-9]{1,3}),([0-9]{1,3})(,|$)/ :
+				/^\+CGEQOSRDP: *([0-9]{1,3}),([0-9]{1,3})(,|$)/);
+			if (m && m[1] == cid && int(m[2]) <= 255)
+				push(rows, { cid: int(m[1]), value: m[2] });
+		}
+	}
+	return length(rows) ? { ok: true, value: rows } : { ok: false, error: 'not_reported' };
 }
 
 function query(name) {
+	if (name == '5qi' || name == 'qci') return qos(name);
 	let cmd, pattern;
 	switch (name) {
 	case 'csq': cmd = 'AT+CSQ'; pattern = /^\+CSQ: *([0-9]+),[0-9]+$/; break;
@@ -160,23 +1163,90 @@ function query(name) {
 	return unavailable;
 }
 
-function config() {
-	let path = '/etc/rg500l-mobile.json';
-	let info = fs.lstat(path);
-	if (!info || info.type != 'file' || info.uid != 0 || (info.mode & 0022) || info.size > 1024)
-		return {};
-	let raw = fs.readfile(path, 1024);
-	if (!raw) return {};
-	try {
-		let cfg = json(raw);
-		if (type(cfg) == 'object') return cfg;
-	} catch (e) {}
-	return {};
+function process_sends() {
+	while (true) {
+		if (trim(fs.readfile(dir + 'modem') ?? '') != 'ready') return;
+		// Re-evaluate permission for every part. A busy AT channel leaves the
+		// operation untouched; a disabled/rerouted operation is cancelled
+		// before any further part is marked or sent.
+		let guard = fs.open(dir + 'at.lock', 'a', 0600);
+		if (!guard || !guard.lock('xn')) return;
+		let pick = locked(ops_path, () => {
+			let v = ops_load();
+			if (fs.lstat(admission_path)) return { wait:true };
+			if (!v) exit(1);
+			let now = time(), changed = ops_recover(v, false);
+			// Both locks are held. No durable work may intervene between
+			// this committed permission snapshot and selecting the next part.
+			let cfg = config();
+			for (let op in v.ops) {
+				if (index(['queued', 'sending'], op.status) < 0) continue;
+				let permitted = cfg.send === true &&
+					(op.source != 'forward' || (forwarding(cfg) &&
+					 op.forward_from == cfg.from && op.forward_to == cfg.to));
+				if (!permitted) { ops_cancel(v, op, now); changed = true; }
+			}
+			if (changed) {
+				if (!ops_save_durable(v)) exit(1);
+				return { rescan:true };
+			}
+			// The committed flight mode holds pending work without marking a
+			// dispatching part or calling the modem; a global send disable was
+			// already cancelled above.
+			if (cfg.flight_mode || trim(fs.readfile(dir + 'modem') ?? '') != 'ready') return { wait:true };
+			for (let op in v.ops) {
+				if (index(['queued', 'sending'], op.status) < 0) continue;
+				for (let i = 0; i < length(op.parts); i++) {
+					if (op.results[i] == 'dispatching') return null;
+					if (op.results[i] && op.results[i] != 'pending') continue;
+					op.results[i] = 'dispatching';
+					op.status = 'sending';
+					op.updated = time();
+					if (!ops_save_durable(v)) exit(1);
+					return { id:op.id, index:i, pdu:op.parts[i] };
+				}
+			}
+			return null;
+		}, 2);
+		if (!pick || pick.wait) { guard.close(); return; }
+		if (pick.rescan) { guard.close(); continue; }
+		let result = submit('send', hexdec(pick.pdu));
+		guard.close();
+		let saved = locked(ops_path, () => {
+			let v = ops_load();
+			if (!v) return false;
+			let op = ops_find(v, pick.id);
+			if (!op) return false;
+			op.results[pick.index] = result.ok ? 'accepted' : 'unknown';
+			op.updated = time();
+			if (!result.ok) op.status = 'unknown';
+			else {
+				let left = false;
+				for (let i = 0; i < length(op.parts); i++)
+					if (!op.results[i] || op.results[i] == 'pending') left = true;
+				op.status = left ? 'sending' : 'done';
+			}
+			return ops_save_durable(v);
+		}, 2);
+		if (!saved) exit(1);
+		if (!result.ok) return;
+	}
 }
 
-function forwarding(cfg) {
-	return cfg.send === true && cfg.forward === true && phone(cfg.from) && phone(cfg.to) &&
-		substr(cfg.from, 0, 1) == '+' && substr(cfg.to, 0, 1) == '+' && cfg.from != cfg.to;
+function smsc() {
+	let data = read_command(cli + "--at_cmd 'AT+CSCA?'");
+	if (!data || index(data, 'ERROR') >= 0) return unavailable;
+	let address = null, type = null, ok = false;
+	for (let line in split(data, '\n')) {
+		let text = trim(line);
+		if (text == 'OK') { ok = true; continue; }
+		let m = match(text, /^\+CSCA:[ \t]*"([^"]*)"[ \t]*,[ \t]*([0-9]{1,3})$/);
+		if (m) { address = m[1]; type = int(m[2]); }
+	}
+	if (!ok || address == null || type == null || type > 255)
+		return { ok:false, error:'unconfirmed' };
+	if (!match(address, /^\+?[0-9]{3,20}$/)) return { ok:false, error:'invalid' };
+	return { ok:true, address, type };
 }
 
 function capabilities(cfg) {
@@ -184,17 +1254,233 @@ function capabilities(cfg) {
 		gps: fs.stat('/dev/ttyC2')?.type == 'char',
 		audio: fs.stat('/dev/ccci_raw_audio')?.type == 'char',
 		forwarding: forwarding(cfg), ril: !!fs.access('/modemroot/usr/bin/rg-ril', 'x'),
-		rf: cfg.rf === true, send: cfg.send === true };
+		sms_archive: true, sms_send_operations: true,
+		sms_delete: !!fs.access('/modemroot/usr/bin/rg-ril', 'x'),
+		rf: cfg.rf !== false, send: cfg.send !== false };
 }
+
+const modes = { auto: 21, lte: 3, nr: 15 };
+
+function read_mode() {
+	let data = read_command(cli + '--nw_get_rat');
+	let value = data && match(data, /RAT Mode Value: *([0-9]+)/);
+	let raw = value ? int(value[1]) : null;
+	let current = null;
+	for (let name, number in modes)
+		if (raw === number) current = name;
+	return { current, raw, supported: keys(modes) };
+}
+
+function hardware_controls() {
+	let raw = read_command(ril + 'controls');
+	return raw ? json(raw) : null;
+}
+
+function radio_state() {
+	let ctx = cursor();
+	return ctx.load('/etc/config/rg500l') ? ctx : null;
+}
+
+function radio_write_error() {
+	let view = cursor();
+	if (!view.load('rg500l')) return { ok:false, error:'save_failed' };
+	let changes = view.changes('rg500l');
+	if (!changes || length(changes.rg500l)) return { ok:false, error:'config_pending' };
+	let section = radio_state()?.get('rg500l', 'radio');
+	return section == null || section == 'radio' ? null : { ok:false, error:'state' };
+}
+
+function store_radio(key, value) {
+	let denied = radio_write_error();
+	if (denied) return denied;
+	// Named commit rebases our one field under libuci's file lock. A private
+	// package name keeps even a late rg500l draft out of its delta search.
+	// libuci renames into the real destination, so its temp config directory
+	// must share the destination filesystem. The one-field delta stays in RAM.
+	let tmp = fs.mkdtemp('/etc/config/.rg-radio-XXXXXX');
+	if (!tmp) return { ok:false, error:'save_failed' };
+	let pkg = 'rg_radio_' + substr(tmp, -6), alias = tmp + '/' + pkg, ok = false;
+	if (fs.symlink('/etc/config/rg500l', alias)) {
+		let ctx = cursor(tmp, dir, '');
+		let changes = ctx && ctx.load(pkg) ? ctx.changes(pkg) : null;
+		if (changes && !length(changes[pkg])) {
+			let section = ctx.get(pkg, 'radio');
+			if (section == 'radio' || (section == null && value != null && ctx.set(pkg, 'radio', 'radio'))) {
+				ok = value == null ? ctx.delete(pkg, 'radio', key) : ctx.set(pkg, 'radio', key, sprintf('%J', value));
+				if (ok) ok = ctx.commit(pkg);
+			}
+		}
+		fs.unlink(alias);
+	}
+	fs.unlink(dir + pkg);
+	fs.rmdir(tmp);
+	return ok ? { ok:true } : { ok:false, error:'save_failed' };
+}
+
+function controls() {
+	let ctx = radio_state(), hw = hardware_controls();
+	let accepted = ctx?.get('rg500l', 'radio', 'accepted_cells');
+	let cells = accepted == null ? null : json(accepted);
+	return { ok: true, mode: read_mode(), max_cells_per_rat: 32, bands: hw?.bands ?? null,
+		supported_bands: hw?.supported_bands ?? null, single: hw?.single ?? null,
+		list: cells == null ? null : {
+			source: 'accepted', enabled: length(cells) > 0, cells, max_per_rat: 32
+		}, can_restore_bands: {
+			LTE: ctx?.get('rg500l', 'radio', 'saved_LTE') != null,
+			NR: ctx?.get('rg500l', 'radio', 'saved_NR') != null
+		} };
+}
+
+// Only bands the modem reports as supported for this RAT are accepted. The
+// caller may repeat entries; the written mask is deduplicated and ascending.
+function band_list(rat, input) {
+	let hw = hardware_controls();
+	if (!hw?.bands || !hw?.supported_bands) return unavailable;
+	let supported = hw.supported_bands[rat];
+	if (type(supported) != 'array' || type(hw.bands[rat]) != 'array') return invalid;
+	let bands = [], seen = {};
+	for (let band in input) {
+		if (type(band) != 'int' || band < 1 || index(supported, band) < 0) return invalid;
+		if (!seen[band]) { seen[band] = true; push(bands, band); }
+	}
+	sort(bands);
+	return { bands, hw };
+}
+
+function band_restrict(rat, input) {
+	let denied = radio_write_error();
+	if (denied) return denied;
+	let ctx = radio_state(), key = 'saved_' + rat;
+	let found = band_list(rat, input);
+	if (found.error) return found;
+	if (ctx?.get('rg500l', 'radio', key) == null) {
+		let saved = store_radio(key, found.hw.bands[rat]);
+		if (!saved.ok) return saved;
+	}
+	return submit('set_bands', sprintf('%d %d %s', rat == 'NR', length(found.bands), join(' ', found.bands)));
+}
+
+function band_restore(rat) {
+	let denied = radio_write_error();
+	if (denied) return denied;
+	let ctx = radio_state(), key = 'saved_' + rat;
+	let saved = ctx?.get('rg500l', 'radio', key);
+	if (saved == null) return { ok: false, error: 'no_saved_bands' };
+	let bands = json(saved);
+	let result = submit('set_bands', sprintf('%d %d %s', rat == 'NR', length(bands), join(' ', bands)));
+	if (result.ok) {
+		let actual = hardware_controls();
+		if (!actual?.bands || sprintf('%J', actual.bands[rat]) != sprintf('%J', bands)) return uncertain;
+		let cleared = store_radio(key, null);
+		if (!cleared.ok) return { ...cleared, accepted:true };
+	}
+	return result;
+}
+
+function cell_policy() { return require('rg500l.cells'); }
+function cell_generation() {
+	if (trim(fs.readfile(dir+'modem') ?? '')!='ready') return null;
+	let g=trim(fs.readfile(dir+'modem.generation') ?? '');
+	return match(g,/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/) ? g : null;
+}
+function accepted_cells() {
+	let raw=radio_state()?.get('rg500l','radio','accepted_cells');
+	if (type(raw)!='string') return null;
+	let value;
+	try { value=json(raw); } catch { return null; }
+	return cell_policy().listInput(value)!=null ? value : null;
+}
+// One existing AT lock covers baseline checks, the durable intent callback,
+// the RIL submission, accepted-list receipt and controlled reselection.
+function write_cells(cells, gen, expected, check_single, prepare) {
+	let data=cell_policy().listInput(cells);
+	if (data==null) return invalid;
+	let denied=radio_write_error();
+	if (denied) return denied;
+	let cfg=config();
+	if (!cfg.rf || cfg.flight_mode) return {ok:false,error:cfg.flight_mode?'flight_mode':'rf_disabled'};
+	if (!gen || cell_generation()!=gen) return {ok:false,error:'not_ready'};
+	if (check_single) {
+		let single=hardware_controls()?.single;
+		if (single?.enabled!==false) return {ok:false,error:single?.enabled===true?'single_lock':'single_unknown'};
+	}
+	let power=read_command(cli + "--at_cmd 'AT+CFUN?'");
+	if (!power || !match(power,/\+CFUN: *1\s+OK/)) return {ok:false,error:'cfun'};
+	let raw=read_command('ubus call network.interface.wan status'), online;
+	try { online=json(raw).up; } catch {}
+	if (type(online)!='bool') return unavailable;
+	if (expected!=null && cell_policy().listInput(accepted_cells())!==cell_policy().listInput(expected))
+		return {ok:false,error:'ownership'};
+	cfg=config();
+	if (!cfg.rf || cfg.flight_mode) return {ok:false,error:cfg.flight_mode?'flight_mode':'rf_disabled'};
+	if (cell_generation()!=gen) return {ok:false,error:'not_ready'};
+	let ready=prepare();
+	if (!ready.ok) return ready;
+	cfg=config();
+	if (!cfg.rf || cfg.flight_mode || cell_generation()!=gen)
+		return {ok:false,error:cfg.flight_mode?'flight_mode':!cfg.rf?'rf_disabled':'not_ready',dispatched:false};
+	let result=submit('set_cells',data);
+	if (!result.ok) return result;
+	if (cell_generation()!=gen) return {ok:false,accepted:true,error:'unconfirmed'};
+	let stored=store_radio('accepted_cells',cells);
+	if (stored.ok) {
+		let path='/etc/config/rg500l';
+		let sync=fs.popen('fsync '+path+' && fsync '+fs.dirname(path),'r');
+		if (!sync || sync.close()!==0) stored={ok:false,error:'save_failed'};
+	}
+	cfg=config();
+	if (!cfg.rf || cfg.flight_mode || cell_generation()!=gen)
+		return {ok:false,accepted:true,error:'unconfirmed',saved:stored.ok};
+	let reply=read_command('/usr/libexec/rg500l/reselect '+(online?'true':'false')), registration;
+	try { registration=json(reply); } catch {}
+	if (!registration?.off || !registration?.on || registration.redial===false)
+		return {ok:false,error:'unconfirmed',accepted:true,registration,saved:stored.ok};
+	if (!stored.ok) return {...stored,accepted:true,registration};
+	if (cell_generation()!=gen || cell_policy().listInput(accepted_cells())!==data)
+		return {ok:false,error:'unconfirmed',accepted:true,registration};
+	return {ok:true,accepted:true,registration};
+}
+function cell_io() { return {accepted:accepted_cells,generation:cell_generation,radio:config,write:write_cells}; }
 
 function execute(method, args) {
 	if (type(args) != 'object' || !exists(methods, method)) return invalid;
+	if ((method=='archive' || method=='archive_delete') && !exists(args,'peer')) args.peer='';
 	for (let k in keys(args))
 		if (k != 'ubus_rpc_session' && !exists(methods[method], k)) return invalid;
 	for (let k, v in methods[method])
 		if (type(args[k]) != type(v)) return invalid;
+	if (method == 'cell_schedule') return cell_policy().status(cell_io());
+	if (method == 'cell_schedule_set') {
+		let r=locked(dir+'at',()=>cell_policy().configure(cell_io(),args));
+		if (r?.accepted) read_command("ubus -t 2 call service event '{\"type\":\"config.change\",\"data\":{\"package\":\"rg_cell_schedule\"}}'");
+		return r ?? {ok:false,error:'busy'};
+	}
+	if (method == 'archive') {
+		if (args.limit < 1 || args.limit > 100 || args.offset < 0 || args.offset > 100000) return invalid;
+		if (length(args.query) > 100 || length(args.peer)>64) return invalid;
+		return archive_query(args.query,args.limit,args.offset,args.peer);
+	}
+	if (method == 'archive_delete') {
+		if (!args.confirm || length(args.peer)>64 || (!args.all && (!length(args.ids) || length(args.ids)>200))) return invalid;
+		for (let id in args.ids) if (type(id) != 'string' || length(id) > archive_key_max) return invalid;
+		return archive_delete(args.ids,args.all,args.peer);
+	}
+	if (method == 'archive_read') {
+		if (!length(args.ids) || length(args.ids) > 200) return invalid;
+		for (let id in args.ids) if (type(id) != 'string' || length(id) > archive_key_max) return invalid;
+		return archive_read(args.ids, args.read);
+	}
 	let cfg = config();
 	if (method == 'capabilities') return capabilities(cfg);
+	if (method == 'smsc') return smsc();
+	if (method == 'send') return send_denied(cfg) ?? ops_enqueue(args);
+	if (method == 'send_status') return ops_status(args.operation, cfg.flight_mode);
+	if (method == 'send_generation') return send_generation();
+	if (method == 'send_list') return send_list(cfg.flight_mode);
+	if (method == 'send_ack') {
+		if (!args.confirm || !match(args.operation, /^[A-Za-z0-9_-]{8,64}$/)) return invalid;
+		return send_ack(args.operation);
+	}
 	if (method == 'diagnostics') {
 		// One short read of the kernel CCCI log. Never expose raw records.
 		if (!fs.access('/proc/ccci_log', 'r')) return unsupported;
@@ -217,81 +1503,348 @@ function execute(method, args) {
 		    !((a == -1 && p == -1) || (!band && !a && !p) ||
 		      (band && a > 0 && a <= (nr ? 3279165 : 262143) && p >= 0 && p <= (nr ? 1007 : 503))))
 			return invalid;
-		if (cfg.rf !== true) return { ok: false, error: 'disabled' };
+		if (cfg.rf === false) return { ok: false, error: 'disabled' };
 		data = sprintf('%d %d %d %d', nr ? 1 : 0, band, a, p);
 	}
-	if (method == 'send') {
-		data = args.confirm && encode(args.number, args.text);
-		if (!data) return invalid;
-		if (cfg.send !== true) return { ok: false, error: 'disabled' };
+	if (method == 'set_bands') {
+		if (!args.confirm || (args.rat != 'LTE' && args.rat != 'NR')) return invalid;
+		// An empty whitelist would silently mean "disable this RAT".
+		if (!length(args.bands)) return invalid;
+		if (cfg.rf === false) return { ok: false, error: 'disabled' };
+	}
+	if (method == 'set_cells' || method == 'set_mode') {
+		if (!args.confirm) return invalid;
+		if (cfg.rf === false) return { ok: false, error: 'disabled' };
+		if (method == 'set_mode' && !exists(modes, args.mode)) return invalid;
+		if (method == 'set_cells' && cell_policy().listInput(args.cells) == null) return invalid;
+	}
+	if (method == 'sms_delete') {
+		if (!args.confirm || !length(args.messages) || length(args.messages) > 64) return invalid;
+		for (let item in args.messages) {
+			if (type(item) != 'object' || length(keys(item)) != 2 ||
+			    type(item.id) != 'int' || item.id < 1 || item.id > 65535 ||
+			    type(item.fingerprint) != 'string' ||
+			    !match(item.fingerprint, /^[0-9a-f]+$/i) || length(item.fingerprint) > sim_pdu_hex_max)
+				return invalid;
+		}
+	}
+	if (method == 'mimo_set') {
+		// The helper accepts only these two RATs and 0/1 on one exact line.
+		if (args.confirm !== true || (args.rat != 'LTE' && args.rat != 'NR') ||
+		    type(args.mode) != 'int' || (args.mode != 0 && args.mode != 1)) return invalid;
+		if (cfg.rf === false) return { ok: false, error: 'disabled' };
+	}
+	if (method == 'plmn_set') {
+		// Auto is exactly mode 0, empty PLMN and act 0; manual takes a 5/6
+		// ASCII digit operator code and one of the published act values.
+		if (args.confirm !== true || (args.mode != 0 && args.mode != 1) ||
+		    type(args.act) != 'int') return invalid;
+		if (!args.mode) {
+			if (args.plmn != '' || args.act) return invalid;
+		} else if (!match(args.plmn, /^[0-9]{5,6}$/) || index([0, 7, 12, 13], args.act) < 0)
+			return invalid;
+	}
+	if (method == 'flight_set') {
+		if (args.confirm !== true || type(args.enabled) != 'int' ||
+		    (args.enabled != 0 && args.enabled != 1)) return invalid;
+	}
+	// The rf helper owns the same at.lock and checks ready and the rf switch
+	// itself, so these calls deliberately run before the generic at.lock.
+	if (method == 'plmn' || method == 'flight') {
+		let raw = read_command(rf + method);
+		if (!raw) return unavailable;
+		let value;
+		try { value = json(raw); } catch { return unavailable; }
+		return type(value) == 'object' ? value : unavailable;
+	}
+	if (method == 'plmn_set' || method == 'flight_set') {
+		let command = method == 'plmn_set' ?
+			(args.mode == 1 ? sprintf('%splmn_set manual %s %d', rf, args.plmn, args.act) :
+			 rf + 'plmn_set auto') :
+			sprintf('%sflight_set %d', rf, args.enabled);
+		let raw = read_command(command);
+		if (!raw) return uncertain;
+		let value;
+		try { value = json(raw); } catch { return uncertain; }
+		return type(value) == 'object' ? value : uncertain;
 	}
 	if (trim(fs.readfile(dir+'modem') ?? '') != 'ready') return unavailable;
 	let guard = fs.open(dir+'at.lock', 'a', 0600);
 	if (!guard || !guard.lock('xn')) return { ok: false, error: 'busy' };
 	if (method == 'query') return query(args.name);
 	if (method == 'detail') {
+		let result = { ok: true, cells: [] };
 		if (fs.access('/modemroot/usr/bin/rg-ril', 'x')) {
 			let raw = read_command(ril + 'detail');
 			if (raw) {
-				let cells = json(raw);
-				if (type(cells) == 'array' && length(cells)) return { ok: true, cells };
+				let detail = json(raw);
+				result.cells = detail.cells;
+				if (exists(detail, 'carriers')) result.carriers = detail.carriers;
+				if (length(result.cells)) return result;
 			}
 		}
 		let raw = read_command(cli + '--nw_get_signal');
 		let m = raw && match(raw, /RAT ([45])G, RSRP=(-?[0-9]+)/);
-		if (!m || int(m[2]) < -156 || int(m[2]) > -30) return unavailable;
-		return { ok: true, cells: [{ rat: m[1] == '5' ? 'NR' : 'LTE', rsrp: int(m[2]) }] };
+		if (m && int(m[2]) >= -156 && int(m[2]) <= -30) {
+			result.cells = [{ rat: m[1] == '5' ? 'NR' : 'LTE', rsrp: int(m[2]) }];
+			return result;
+		}
+		return exists(result, 'carriers') ? result : unavailable;
+	}
+	if (method == 'set_mode') {
+		let code = modes[args.mode];
+		let raw = read_command(cli + '--nw_set_rat ' + code);
+		if (raw == null) return uncertain;
+		if (index(raw, 'nw_set_rat success, rat = ' + code) >= 0) return { ok: true };
+		return { ok: false, error: match(raw, /fail/i) ? 'modem_error' : 'unconfirmed' };
 	}
 	if (!fs.access('/modemroot/usr/bin/rg-ril', 'x')) return unsupported;
+	if (method == 'mimo' || method == 'endc') {
+		let raw = read_command(ril + method);
+		if (!raw) return unavailable;
+		let value;
+		try { value = json(raw); } catch { return unavailable; }
+		return type(value) == 'object' ? value : unavailable;
+	}
+	if (method == 'mimo_set') {
+		// The helper takes one fixed line on stdin and prints the resulting
+		// JSON. Only the validated RAT and 0/1 reach the command line.
+		let raw = read_command(sprintf("printf '%s %d\\n' | %smimo_set", args.rat, args.mode, ril));
+		if (!raw) return uncertain;
+		let value;
+		try { value = json(raw); } catch { return uncertain; }
+		return type(value) == 'object' ? value : uncertain;
+	}
+	if (method == 'controls') return controls();
+	if (method == 'set_bands') return band_restrict(args.rat, args.bands);
+	if (method == 'set_cells') return cell_policy().manual(cell_io(),args.cells);
 	if (method == 'sms') {
 		let result = inbox();
 		if (!result) return unavailable;
-		for (let item in result.messages) delete item.key;
-		return result;
+		let merged = merge_parts(result.messages);
+		let archived = archive_sync(merged.complete,result.messages,!result.truncated && result.skipped==0);
+		let messages = [];
+		for (let msg in merged.complete)
+			push(messages, { id:msg.id, number:msg.number, text:msg.text, time:msg.time,
+				parts:msg.parts, concat:msg.concat === true });
+		return { ok: true, messages, pending: merged.pending, skipped: result.skipped,
+			truncated: result.truncated === true, total: result.total, archive: archived };
 	}
-	if (method == 'send') return submit('send', data);
-	if (method == 'lock') return submit('lock', data);
+	if (method == 'sms_delete') {
+		let current_read = inbox();
+		if (!current_read) return unavailable;
+		let current = {};
+		for (let msg in current_read.messages) current[msg.id] = msg.pdu;
+		let results = [], ok = true;
+		for (let item in args.messages) {
+			if (!exists(current, item.id)) {
+				push(results, { id:item.id, status: current_read.truncated ? 'unknown' : 'changed' });
+				ok = false;
+				continue;
+			}
+			if (current[item.id] != item.fingerprint) {
+				push(results, { id:item.id, status:'changed' });
+				ok = false;
+				continue;
+			}
+			let written = submit('sms_delete', sprintf('%d', item.id));
+			if (!written.ok) { push(results, { id:item.id, status:'unknown' }); ok = false; }
+			else push(results, { id:item.id, status:'deleted' });
+		}
+		return { ok, results };
+	}
+	if (method == 'sms_store') {
+		let raw = read_command(ril + 'sms_store');
+		if (!raw) return unavailable;
+		let value = null;
+		try { value = json(raw); } catch { return unavailable; }
+		if (type(value?.max) != 'int' || type(value?.used) != 'int') return unavailable;
+		return { ok: true, max: value.max, used: value.used };
+	}
+	if (method == 'lock') {
+		if (args.arfcn==-1) return args.band ? band_restrict(args.rat,[args.band]) : band_restore(args.rat);
+		let generation=cell_generation(), live=config();
+		if (!generation) return unavailable;
+		if (!live.rf || live.flight_mode) return {ok:false,error:'disabled'};
+		if (args.band) {
+			let ready=cell_policy().beforeSingle(cell_io());
+			if (!ready.ok) return ready;
+		}
+		live=config();
+		if (!live.rf || live.flight_mode || cell_generation()!=generation) return {ok:false,error:'disabled'};
+		let r=submit('lock',data);
+		if (r.ok && !args.band) cell_policy().unlock();
+		return r;
+	}
 	return invalid;
 }
 
 // Baseline on startup and config changes. Mark seen before attempting delivery.
 // Never replay uncertain sends or forward messages already stored on the SIM.
-let seen = null, prior = null, queue = [];
+let seen = null, baseline = true, prior = null;
+function forward_hash(cfg, item) {
+	// The private watchdog temp file is fixed, mode 0600 and immediately
+	// removed. Neither the SMS body nor the recipient is placed in an argv.
+	let tmp = dir + 'forward.tmp', data = cfg.from + '\n' + cfg.to + '\n' + item.id;
+	let file = fs.open(tmp, 'w', 0600);
+	if (!file) return null;
+	try {
+		if (file.write(data) != length(data)) { file.close(); return null; }
+		if (file.close() !== true) return null;
+	} catch {
+		try { file.close(); } catch {}
+		return null;
+	}
+	let raw = read_command('sha256sum ' + tmp);
+	fs.unlink(tmp);
+	let m = raw && match(raw, /^([0-9a-f]{64}) /);
+	return m ? m[1] : null;
+}
+
+function forward_prune(raw, full_read) {
+	if (!full_read) return { ok:true };
+	let present = {};
+	for (let msg in raw) present[msg.pdu] = true;
+	let value = locked(ops_path, () => {
+		let v = ops_load();
+		if (!v) return { error:'state' };
+		let keep = [], changed = false;
+		for (let entry in v.forwarded) {
+			if (entry && any_part_present(entry.id ?? '', present)) push(keep, entry);
+			else changed = true;
+		}
+		v.forwarded = keep;
+		if (changed && !ops_save_durable(v)) return { error:'save_failed' };
+		return { ok:true };
+	});
+	return value ?? { error:'busy' };
+}
+
+function forward_enqueue(cfg, item, operation) {
+	let value = locked(ops_path, () => {
+		let v = ops_load();
+		if (!v) return { error:'state' };
+		let original = ops_clone(v);
+		if (!ops_housekeep(v, time())) {
+			ops_rollback(original);
+			return { error:'save_failed' };
+		}
+		for (let entry in v.forwarded)
+			if (entry && entry.from == cfg.from && entry.to == cfg.to && entry.id == item.id)
+				return { ok:true };
+		let backup = ops_clone(v), existing = ops_find(v, operation);
+		if (existing) {
+			push(v.forwarded, { from:cfg.from, to:cfg.to, id:item.id, operation });
+			if (ops_bytes(v) >= 1024 * 1024) {
+				pop(v.forwarded);
+				return { ok:true, full:true };
+			}
+			if (!ops_save_durable(v)) {
+				ops_rollback(backup);
+				return { error:'save_failed' };
+			}
+			return { ok:true };
+		}
+		if (ops_full(v)) return { ok:true, full:true };
+		if (ops_active(v) >= 8) return { ok:true, busy:true };
+		let ref = ops_ref(v);
+		if (ref == null) return { ok:true, busy:true };
+		let parts = plan(cfg.to, item.text, ref);
+		if (!parts) return { ok:true, invalid:true };
+		push(v.ops, { id:operation, gen:v.generation, boot:boot_id(), source:'forward',
+			forward_from:cfg.from, forward_to:cfg.to, created:time(), updated:time(),
+			number:cfg.to, text:item.text, ref:length(parts) > 1 ? ref : 0,
+			parts, results:[], status:'queued' });
+		push(v.forwarded, { from:cfg.from, to:cfg.to, id:item.id, operation });
+		if (length(v.ops) > 256 || ops_bytes(v) >= 1024 * 1024) {
+			pop(v.forwarded);
+			pop(v.ops);
+			return { ok:true, full:true };
+		}
+		let live = config();
+		if (!forwarding(live) || live.from != cfg.from || live.to != cfg.to) return { ok:true };
+		if (live.flight_mode || trim(fs.readfile(dir + 'modem') ?? '') != 'ready' || fs.lstat(admission_path))
+			return { ok:true, busy:true };
+		if (!ops_admit(v, backup, operation)) return { error:'save_failed' };
+		return { ok:true };
+	});
+	return value ?? { error:'busy' };
+}
+
 function tick() {
-	let cfg = config();
-	if (!forwarding(cfg) || trim(fs.readfile(dir+'modem') ?? '') != 'ready') {
-		seen = null;
-		queue = [];
+	if (trim(fs.readfile(dir+'modem') ?? '') != 'ready') {
+		seen = null; baseline = true; prior = null;
+		watch_archive();
 		return;
 	}
-	let guard = fs.open(dir+'at.lock', 'a', 0600);
-	if (!guard || !guard.lock('xn')) return;
-	let result = inbox();
-	if (!result) return;
-	let route = cfg.from + ':' + cfg.to;
-	if (prior != route) queue = [];
-	let next = {};
-	for (let item in result.messages) {
-		next[item.key] = item.text;
-		if (seen && prior == route && !seen[item.key] && item.number == cfg.from)
-			push(queue, item.key);
-	}
-	seen = next;
-	prior = route;
-	queue = filter(queue, key => exists(next, key));
-	while (length(queue)) {
-		let data = encode(cfg.to, next[shift(queue)]);
-		if (data) {
-			submit('send', data);
-			break;
+	let guard = fs.open(dir + 'at.lock', 'a', 0600);
+	if (guard && guard.lock('xn')) {
+		let result = inbox();
+		if (result) {
+			let merged = merge_parts(result.messages);
+			let complete_read = !result.truncated && result.skipped == 0;
+			archive_sync(merged.complete, result.messages, complete_read);
+			if (result.truncated) {
+				// Never infer absence from a partial card view.
+				seen = null; baseline = true; prior = null;
+			} else {
+				let pruned = forward_prune(result.messages, complete_read);
+				if (pruned.error === 'save_failed' || pruned.error === 'state') exit(1);
+				let cfg = config();
+				let route = forwarding(cfg) ? cfg.from + '\n' + cfg.to : '';
+				if (!forwarding(cfg)) {
+					seen = null; baseline = true; prior = null;
+				} else if (prior != route) {
+					prior = route; seen = null; baseline = true;
+				}
+				if (baseline || seen == null) {
+					seen = {};
+					for (let item in merged.complete) seen[item.id] = item;
+					baseline = false;
+				} else {
+					let blocked = {};
+					for (let item in merged.complete) {
+						if (exists(seen, item.id) || item.number != cfg.from) continue;
+						let id = forward_hash(cfg, item);
+						if (!id) exit(1);
+						let out = forward_enqueue(cfg, item, id);
+						if (out.error === 'save_failed' || out.error === 'state') exit(1);
+						if (out.error || out.full || out.busy || out.invalid)
+							blocked[item.id] = true;
+					}
+					let next = {};
+					for (let item in merged.complete)
+						if (!blocked[item.id]) next[item.id] = item;
+					seen = next;
+				}
+			}
 		}
+		guard.close();
 	}
+	process_sends();
+	watch_archive();
 }
 
 try {
 	if (ARGV[0] == 'list') print(sprintf('%J\n', methods));
+	else if (ARGV[0] == 'schedule' && length(ARGV)==1) {
+		if (!match(fs.readfile('/proc/self/status') ?? '',/^Uid:[ \t]*[0-9]+[ \t]+0[ \t]/m)) exit(2);
+		let api=cell_policy(), io=cell_io(), r=api.status(io);
+		if (r.needs_tick) r=locked(dir+'at',()=>api.run(io)) ?? {ok:false,error:'busy'};
+		print(sprintf('%J\n',r));
+		if (!r.ok) exit(r.error=='busy'?75:1);
+	}
 	else if (ARGV[0] == 'call') print(sprintf('%J\n', execute(ARGV[1], json(fs.stdin.read('line')))));
 	else if (ARGV[0] == 'watch') {
+		// A part left dispatching by an earlier process is unknown: stop it,
+		// never resend. Accepted parts stay accepted for the operation status.
+		let ok = locked(ops_path, () => {
+			let v = ops_load();
+			if (!v) return false;
+			if (ops_recover(v, true)) return ops_save_durable(v);
+			return true;
+		});
+		if (!ok) exit(1);
 		while (true) { sleep(30000); tick(); }
 	} else exit(2);
 } catch (e) {

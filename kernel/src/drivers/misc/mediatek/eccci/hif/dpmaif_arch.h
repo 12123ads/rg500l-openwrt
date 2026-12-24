@@ -46,15 +46,6 @@ extern struct hif_dpmaif_ctrl *dpmaif_ctrl;
 #define DPMA_WRITE_PD_DL(a, v)
 #define DPMA_WRITE_AO_DL(a, v)
 
-#if defined(_DPMAIF_MED_SUPPORT_)
-#define DPMA_WRITE_MED_BMP(a, v)
-
-#define DPMA_READ_MED_BMP(a)		0
-
-#define DPMA_WRITE_MED_SSR1(a, v)
-
-#define DPMA_READ_MED_SSR1(a)		0
-#endif
 #else
 #define dpmaif_write32(b, a, v)	mt_reg_sync_writel(v, (b)+(a))
 #define dpmaif_write16(b, a, v)	mt_reg_sync_writew(v, (b)+(a))
@@ -136,19 +127,6 @@ extern struct hif_dpmaif_ctrl *dpmaif_ctrl;
 #define DPMA_READ_MD_MISC_DL(a) \
 	dpmaif_read32(dpmaif_ctrl->dpmaif_pd_md_misc_base, (a))
 
-#if defined(_DPMAIF_MED_SUPPORT_)
-#define DPMA_WRITE_MED_BMP(a, v) \
-	dpmaif_write32(dpmaif_ctrl->dpmaif_naddr_medhw_bmp_base, (a), v)
-
-#define DPMA_READ_MED_BMP(a) \
-	dpmaif_read32(dpmaif_ctrl->dpmaif_naddr_medhw_bmp_base, (a))
-
-#define DPMA_WRITE_MED_SSR1(a, v) \
-	dpmaif_write32(dpmaif_ctrl->dpmaif_naddr_medhw_ssr1_base, (a), v)
-
-#define DPMA_READ_MED_SSR1(a) \
-	dpmaif_read32(dpmaif_ctrl->dpmaif_naddr_medhw_ssr1_base, (a))
-#endif
 #endif
 
 /***********************************************************************
@@ -340,21 +318,12 @@ extern struct hif_dpmaif_ctrl *dpmaif_ctrl;
 #define DPMAIF_UL_INT_LEN_ERR(q_num)                 \
 	(1 << (q_num+UL_INT_LEN_ERR_OFFSET))
 
-#if defined(_DPMAIF_MED_SUPPORT_)
-#define DPMAIF_UL_INT_QDONE_MSK	(0xC << UL_INT_DONE_OFFSET)
-#define DPMAIF_UL_INT_EMPTY_MSK	(0xC << UL_INT_EMPTY_OFFSET)
-#define DPMAIF_UL_INT_MD_NOTREADY_MSK	(0xC << UL_INT_MD_NOTRDY_OFFSET)
-#define DPMAIF_UL_INT_MD_PWR_NOTREADY_MSK	\
-	(0xC << UL_INT_PWR_NOTRDY_OFFSET)
-#define DPMAIF_UL_INT_ERR_MSK		(0xC << UL_INT_LEN_ERR_OFFSET)
-#else
 #define DPMAIF_UL_INT_QDONE_MSK	(0x1F << UL_INT_DONE_OFFSET)
 #define DPMAIF_UL_INT_EMPTY_MSK	(0x1F << UL_INT_EMPTY_OFFSET)
 #define DPMAIF_UL_INT_MD_NOTREADY_MSK	(0x1F << UL_INT_MD_NOTRDY_OFFSET)
 #define DPMAIF_UL_INT_MD_PWR_NOTREADY_MSK	\
 	(0x1F << UL_INT_PWR_NOTRDY_OFFSET)
 #define DPMAIF_UL_INT_ERR_MSK		(0x1F << UL_INT_LEN_ERR_OFFSET)
-#endif
 
 #define AP_UL_L2INTR_ERR_En_Msk \
 	(DPMAIF_UL_INT_ERR_MSK | DPMAIF_UL_INT_MD_NOTREADY_MSK | \
@@ -381,10 +350,6 @@ extern struct hif_dpmaif_ctrl *dpmaif_ctrl;
 	(AP_DL_L2INTR_ERR_En_Msk | \
 	DPMAIF_DL_INT_QDONE_MSK)
 #else
-#if defined(_DPMAIF_MED_SUPPORT_)
-#define AP_DL_L2INTR_ERR_En_Msk  0
-#define AP_DL_L2INTR_En_Msk      DPMAIF_DL_INT_QDONE_MSK
-#else
 #define AP_DL_L2INTR_ERR_En_Msk \
 	(DPMAIF_DL_INT_SKB_LEN_ERR(0) | \
 	DPMAIF_DL_INT_MTU_ERR_MSK)
@@ -393,16 +358,8 @@ extern struct hif_dpmaif_ctrl *dpmaif_ctrl;
 	(AP_DL_L2INTR_ERR_En_Msk | \
 	DPMAIF_DL_INT_QDONE_MSK)
 #endif
-#endif
 
 
 /* === AP LV1 interrupt mask === */
-#if defined(_DPMAIF_MED_SUPPORT_)
-#define AP_L1TIMR0_UL_TOP_INTM (1 << 0)
-#define AP_L1TIMR0_DL_TOP_INTM (1 << 1)
-
-#define AP_DL_IP_BUSY_MASK  (1 << 0)
-#define AP_UL_IP_BUSY_MASK  (1 << 1)
-#endif
 
 #endif /*__MODEM_DPMAIF_DRV_ARCH_H__*/

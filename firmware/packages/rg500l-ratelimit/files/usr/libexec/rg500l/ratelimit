@@ -1,0 +1,315 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import { cursor } from 'uci';
+import { commitFile } from 'rg500l.configwrite';
+import { connect } from 'ubus';
+import { configPath, runtime, mkdir, put, loadJSON, digest, command, checked, fail, errorCode } from 'rg500l.rateio';
+import { normalize, readPolicy, renderPolicy, currentRules } from 'rg500l.ratepolicy';
+import { identity, preflight, queues, renamed, releaseQueues, sameQueues, rewindQueues } from 'rg500l.ratequeue';
+import { verifyTable, acceleration, classifier, flowCheck, releaseTable, priorityConflicts, replaceRules, requireFirewall } from 'rg500l.ratefw';
+
+const methods = { status:{}, save:{ enabled:false, rules:[], revision:'', confirm:false } };
+const ledger = runtime + '/owned.json', journal = runtime + '/save.json', stopped = runtime + '/stopped';
+const boot = trim(fs.readfile('/proc/sys/kernel/random/boot_id') ?? '');
+let guard, s;
+function fresh() {
+	return { boot, links:{}, restored:{}, table:null, masked:false, revision:null, state:'disabled', active_count:0, wan:null };
+}
+function readState() {
+	let data = loadJSON(ledger, null);
+	if (data == null) return fresh();
+	if (type(data) != 'object' || !match(data.boot ?? '', /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/) ||
+	    type(data.links) != 'object' || type(data.masked) != 'bool') fail('storage');
+	if (data.boot !== boot) return fresh();
+	data.restored ??= {};
+	if (type(data.restored) != 'object') fail('storage');
+	return data;
+}
+function record() { put(ledger, sprintf('%J\n',s)); }
+
+function topology(p) {
+	let t = { plans:{}, clients:[], wan:null, active_count:0, state:'disabled', devices:['br-lan','usb0'] };
+	if (!p.enabled) return t;
+	let selected = currentRules(p), u = cursor();
+	if (!u || !u.load('/etc/config/network')) fail('storage');
+	if (u.get('network','wan','proto') !== 'rg500l') { t.state = 'conflict'; return t; }
+	t.state = 'waiting_wan';
+	let bus = connect(null,3);
+	if (!bus) fail('apply');
+	let w = bus.call('network.interface.wan','status',{});
+	if (!w || !w.up || !w.l3_device) return t;
+	if (w.proto != 'rg500l' || !match(w.l3_device,/^ccmni([0-9]|1[0-9]|20)$/)) { t.state = 'conflict'; return t; }
+	let wan = w.l3_device, wid = identity(wan);
+	if (!wid) return t;
+	t.wan = wan; push(t.devices,wan);
+	let eligible = {}, wanted = {};
+	for (let c in selected.clients) wanted[c.network] = true;
+	if (!u.load('/etc/config/firewall')) fail('storage');
+	let forwarding = u.get_all('firewall','usb_wan');
+	for (let net in keys(wanted)) {
+		if (net == 'usb' && (forwarding?.['.type'] != 'forwarding' || forwarding.src != 'usb' || forwarding.dest != 'wan' ||
+		    match(forwarding.enabled ?? '1', /^(0|false|off|no)$/))) continue;
+		let i = bus.call('network.interface.'+net,'status',{});
+		if (!i?.up) continue;
+		let dev = net == 'lan' ? 'br-lan' : 'usb0';
+		if (i.l3_device !== dev) fail('conflict');
+		let id = identity(dev);
+		if (id) eligible[net] = { dev, idx:id.idx };
+	}
+	for (let c in selected.clients) {
+		let edge = eligible[c.network];
+		if (!edge) continue;
+		push(t.clients,c); t.active_count += c.rows;
+		if (c.up) {
+			t.plans[wan] ??= { dev:wan, idx:wid.idx, wan, up:true, clients:[] };
+			push(t.plans[wan].clients, { minor:c.minor, mac:c.mac, rate:c.up });
+		}
+		if (c.down) {
+			t.plans[edge.dev] ??= { dev:edge.dev, idx:edge.idx, wan, wanIndex:wid.idx, up:false, clients:[] };
+			push(t.plans[edge.dev].clients, { minor:c.minor, mac:c.mac, rate:c.down });
+		}
+	}
+	t.state = t.active_count ? 'active' : selected.waiting ? 'waiting_clock' : 'idle';
+	return t;
+}
+
+function publicStatus(p, state) {
+	let current = state.revision === p.revision;
+	return { ok:true, enabled:p.enabled, rules:p.rules, revision:p.revision,
+		state:current ? state.state : p.enabled || length(keys(state.links)) || state.masked ? 'applying' : 'disabled',
+		active_count:current ? state.active_count : 0, wan:current ? state.wan : null };
+}
+function cron(enabled) { checked(['/usr/libexec/rg-schedule','cron','rate',enabled ? '1' : '0']); }
+function checkpoint(p) {
+	let plans = {}, wanIndex = null;
+	for (let dev,o in s.links) {
+		if (o.phase != 'owned') continue;
+		plans[dev] = {...o.plan};
+		wanIndex = o.plan.up ? o.idx : o.plan.wanIndex;
+	}
+	return { plans, rules:s.table?.rules || '[]', wan:s.wan, wanIndex, count:s.active_count,
+		state:s.state, previous:s.effective_revision ?? s.revision, attempted:p.revision };
+}
+
+// Restore a previous generation only while its configuration and every device
+// still identify that traffic path. Otherwise release proven-owned resources.
+function unwind(p) {
+	let point=s.checkpoint;
+	if (!point) return;
+	renamed(s.links,record,s.restored);
+	let revision=digest(configPath), wan=null;
+	try { wan=topology(p).wan; } catch {}
+	let keep=p.enabled && (revision === point.attempted || revision === point.previous) &&
+		wan != null && wan === point.wan && identity(wan)?.idx === point.wanIndex;
+	if (keep) for (let dev,plan in point.plans) if (identity(dev)?.idx !== plan.idx) { keep=false; break; }
+	let problem=rewindQueues(s.links,keep ? point.plans : {},record,s.restored);
+	try {
+		if (keep && !problem) replaceRules(s,json(point.rules),record);
+		else releaseTable(s,record);
+	} catch (e) { problem ??= errorCode(e); }
+	if (problem) {
+		s.state=problem=='conflict' ? 'conflict' : 'error'; record(); fail(problem);
+	}
+	s.active_count=keep ? point.count : 0;
+	s.wan=keep ? point.wan : null;
+	s.state=keep ? point.state : 'applying';
+	s.effective_revision=keep ? point.previous : null;
+	s.revision=s.effective_revision;
+	delete s.checkpoint;
+	record();
+}
+function applyPlan(p,t) {
+	let enabled = p.enabled;
+	let resources = length(keys(s.links)) || s.table || s.masked, same = false;
+	if (enabled) {
+		requireFirewall();
+		let ft = flowCheck(t.devices,true);
+		priorityConflicts(t.devices);
+		verifyTable(s,record);
+		preflight(s.links,t.plans,s.restored);
+		same = sameQueues(s.links,t.plans);
+		if (same && !ft && s.masked && !s.table?.next && s.revision === p.revision &&
+		    s.state == t.state && s.wan == t.wan && s.active_count == t.active_count) {
+			if (digest(configPath) !== p.revision) fail('stale');
+			cron(true); return publicStatus(p,s);
+		}
+	}
+	// A concurrent admin commit wins. The replacement must never act on an
+	// option seen only in /tmp/.uci, nor publish active for a superseded file.
+	if (digest(configPath) !== p.revision) fail('stale');
+	if (enabled) s.checkpoint=checkpoint(p);
+	s.state = 'applying'; s.active_count = 0; s.wan = t.wan; s.revision = p.revision;
+	record();
+	let problem = null;
+	if (enabled) {
+		cron(true);
+		acceleration(s,true,t.devices,record);
+		if (s.table && (!same || !length(t.clients))) classifier(s,null,[],record);
+		queues(s.links,t.plans,record,s.restored);
+		if (length(t.clients)) classifier(s,t.wan,t.clients,record);
+	} else if (resources) {
+		try { releaseTable(s,record); } catch (e) {
+			warn(sprintf('rg500l-ratelimit release table: %s\n',e.message));
+			problem = errorCode(e);
+		}
+		let queueError = releaseQueues(s.links,record,s.restored);
+		problem ??= queueError;
+		if (s.masked) acceleration(s,false,t.devices,record);
+	}
+	if (!enabled) cron(false);
+	if (problem) {
+		s.state = problem == 'conflict' ? 'conflict' : 'error'; record(); fail(problem);
+	}
+	fs.unlink(runtime + '/reload-after-remove');
+	if (digest(configPath) !== p.revision) fail('stale');
+	for (let dev, plan in t.plans) if (identity(dev)?.idx !== plan.idx) fail('apply');
+	s.state = t.state; s.active_count = t.active_count; s.revision = p.revision; s.wan = t.wan;
+	s.effective_revision=p.revision;
+	let before=s.checkpoint;
+	delete s.checkpoint;
+	try { record(); } catch (e) { if (before) s.checkpoint=before; fail(errorCode(e)); }
+	return publicStatus(p,s);
+}
+function apply(p) {
+	if (s.checkpoint) unwind(p);
+	try { return applyPlan(p,topology(p)); }
+	catch (e) {
+		let code=errorCode(e);
+		if (s.checkpoint) unwind(p);
+		fail(code);
+	}
+}
+
+function removeJournal() {
+	if (fs.lstat(journal) && !fs.unlink(journal)) fail('storage');
+}
+function recover() {
+	let tx = loadJSON(journal,null);
+	if (!tx) return;
+	if (!match(tx.before ?? '',/^[0-9a-f]{64}$/) || !match(tx.after ?? '',/^[0-9a-f]{64}$/) ||
+	    type(tx.raw) != 'string' || length(tx.raw) > 131072) fail('storage');
+	let current = fs.readfile(configPath,131073);
+	if (current == null || length(current)>131072) fail('storage');
+	let check = runtime+'/restore.uci';
+	put(check,current);
+	let candidate = digest(check) === tx.after;
+	if (candidate) {
+		put(check,tx.raw);
+		let valid = digest(check) === tx.before;
+		fs.unlink(check);
+		if (!valid) fail('storage');
+		let update = commitFile(configPath,current,tx.raw);
+		if (!update.ok && update.error != 'stale') fail('storage');
+	} else fs.unlink(check);
+	removeJournal();
+}
+function save(args) {
+	if (type(args) != 'object' || args.confirm !== true || type(args.revision) != 'string') fail('invalid');
+	let next = normalize(args.enabled,args.rules), old = readPolicy();
+	if (old.revision !== args.revision) fail('stale');
+	if (s.checkpoint) unwind(old);
+	let t = topology(next);
+	if (next.enabled) {
+		if (t.state == 'conflict') fail('conflict');
+		requireFirewall();
+		flowCheck(t.devices,true); priorityConflicts(t.devices);
+		verifyTable(s,record); preflight(s.links,t.plans,s.restored);
+	}
+	if (fs.lstat(stopped) && !fs.unlink(stopped)) fail('storage');
+	if (old.enabled === next.enabled && sprintf('%J',old.rules) === sprintf('%J',next.rules)) return apply(old);
+	let raw = fs.readfile(configPath,131073);
+	if (raw == null || length(raw) > 131072) fail('storage');
+	let image = renderPolicy(next,raw);
+	if (image.base !== old.revision) fail('stale');
+	put(journal,sprintf('%J\n',{ before:old.revision, after:image.revision, raw }));
+	try {
+		let changed = commitFile(configPath,raw,image.data);
+		if (!changed.ok) fail(changed.error);
+		let effective = readPolicy();
+		if (effective.revision !== image.revision) fail('stale');
+		let out = apply(effective);
+		removeJournal();
+		return out;
+	} catch (e) {
+		let code = errorCode(e);
+		warn(sprintf('rg500l-ratelimit apply: %s\n', e.message));
+		if (!next.enabled && code == 'conflict' && digest(configPath) === image.revision) {
+			// Keep explicit disable. Any externally modified tree is intact
+			// and is reported separately from the released firewall hold.
+			removeJournal(); fail(code);
+		}
+		recover();
+		try { apply(readPolicy()); }
+		catch (rollback) {
+			s.state = errorCode(rollback) == 'conflict' ? 'conflict' : 'error';
+			s.revision = digest(configPath); record();
+		}
+		fail(code);
+	}
+}
+
+function execute(method) {
+	if (method == 'status') {
+		let observed = readState();
+		if (observed.checkpoint && index(['error','conflict'],observed.state) >= 0)
+			return {ok:false,error:observed.state == 'conflict' ? 'conflict' : 'apply'};
+		let out = publicStatus(readPolicy(),observed);
+		if (fs.lstat(stopped)) { out.state = index(['error','conflict'],observed.state) >= 0 ? observed.state : 'disabled'; out.active_count=0; }
+		else if (fs.lstat(journal)) { out.state='applying'; out.active_count=0; }
+		return out;
+	}
+	if (method != 'save' && method != 'reconcile' && method != 'start' && method != 'stop') fail('invalid');
+	mkdir('/tmp/rg500l'); mkdir(runtime);
+	guard = fs.open(runtime+'/apply.lock','a',0600);
+	if (!guard) fail('storage');
+	if (!guard.lock('xn')) fail('busy');
+	s = readState();
+	renamed(s.links,record,s.restored);
+	if (method == 'stop' || (method == 'reconcile' && fs.lstat(stopped))) {
+		// Stop and package removal belong to kernel-object ownership. A
+		// malformed newly committed rule must not prevent releasing it.
+		if (!fs.lstat(stopped)) put(stopped,'1\n');
+		let problem = null;
+		try { releaseTable(s,record); } catch (e) { problem = errorCode(e); }
+		let queueError = releaseQueues(s.links,record,s.restored);
+		problem ??= queueError;
+		try { cron(false); } catch (e) { problem ??= errorCode(e); }
+		try { acceleration(s,false,[],record); } catch (e) { problem ??= errorCode(e); }
+		if (!problem) delete s.checkpoint;
+		s.state = problem == 'conflict' ? 'conflict' : problem ? 'error' : 'disabled';
+		s.active_count=0; s.wan=null; s.effective_revision=null; record();
+		if (problem) fail(problem);
+		return {ok:true,state:'disabled',active_count:0};
+	}
+	recover();
+	if (method == 'save') {
+		let input = fs.stdin.read(65537);
+		if (input == null || length(input) > 65536) fail('invalid');
+		let args;
+		try { args=json(input); } catch { fail('invalid'); }
+		return save(args);
+	}
+	let p = readPolicy();
+	if (method == 'start' && fs.lstat(stopped) && !fs.unlink(stopped)) fail('storage');
+	return apply(p);
+}
+
+if (ARGV[0] == 'list') { printf('%J\n',methods); exit(0); }
+let rpc = ARGV[0] == 'call';
+let method = rpc ? ARGV[1] : ARGV[0];
+if (rpc && !exists(methods,method)) exit(2);
+let result;
+try { result = execute(method); }
+catch (e) {
+	let error = errorCode(e);
+	if (error == 'apply') warn(sprintf('rg500l-ratelimit: %s\n', e.message));
+	result = { ok:false, error };
+	if (s && error != 'busy' && (!rpc || error == 'conflict')) {
+		s.state = error == 'conflict' ? 'conflict' : 'error';
+		try { s.revision=digest(configPath); record(); } catch {}
+	}
+}
+if (guard) guard.close();
+printf('%J\n',result);
+if (!rpc && !result.ok) exit(result.error == 'busy' ? 75 : 1);

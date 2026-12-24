@@ -1,14 +1,41 @@
 """Slot-bound release media with Linux atomic tables and a canonical empty UBIFS."""
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
 from kernel import mtk
 from kernel.mtk import require
-from . import WORK, abupdate, persistcheck as pc, root, ubi, upgrade
-from .sim import expanded
+from . import WORK, fullimage, mtdpolicy, persistcheck as pc, root, ubi, upgrade
+
+NAMES = (upgrade.ROOT, upgrade.SIG, upgrade.BOOT)
+SLOTS = {"a": (29, 28, 27), "b": (42, 41, 40)}
+
+
+@dataclass(frozen=True)
+class Bundle:
+    slot: str
+    media: bytes
+    signature: bytes
+    boot: bytes
+
+    def parts(self):
+        return self.media, self.signature, self.boot
+
+    def images(self):
+        require(self.slot in SLOTS, "invalid slot")
+        geo = mtdpolicy.geometry()
+        pieces = []
+        for name, n, data in zip(NAMES, SLOTS[self.slot], self.parts(), strict=True):
+            label, offset, size = geo[n]
+            require(label.endswith("_" + self.slot) and type(data) is bytes and 0 < len(data) <= size,
+                    "wrong partition or size")
+            pieces.append(dict(name=name, mtd=n, label=label, offset=offset, capacity=size,
+                               length=len(data), sha256=fullimage.sha(data)))
+        return pieces
 
 
 def _capacity(blocks):
@@ -20,6 +47,68 @@ def _capacity(blocks):
 
 def _sequence(volume):
     return int.from_bytes(hashlib.sha256(volume).digest()[:4], "big") or 1
+
+
+def _record(name, size):
+    record = struct.pack(">IIIBBH", size, 1, 0, pc.DYNAMIC, 0, len(name)) + \
+        name.ljust(128, b"\0") + bytes(1 + 23)
+    return record + struct.pack(">I", (pc.crc32(record) ^ 0xFFFFFFFF) & 0xFFFFFFFF)
+
+
+def _table(volume):
+    """The 128 volume records an expanded release carries."""
+    blocks = len(volume) // ubi.LEB
+    records = _record(b"rootfs", blocks) + \
+        _record(b"rootfs_data", _capacity(blocks))
+    blank = bytes(pc.RECORD - 4)
+    empty = blank + struct.pack(">I", (pc.crc32(blank) ^ 0xFFFFFFFF) & 0xFFFFFFFF)
+    records += empty * (pc.TABLE_RECORDS - 2)
+    return records.ljust(pc.TABLE_IO, b"\0").ljust(ubi.LEB, b"\xff")
+
+
+def _ec(sequence):
+    header = bytearray(64)
+    header[:5] = b"UBI#\x01"
+    struct.pack_into(">Q", header, 8, 0)
+    struct.pack_into(">II", header, 16, ubi.PAGE, 2 * ubi.PAGE)
+    struct.pack_into(">I", header, 24, sequence)
+    struct.pack_into(">I", header, 60, pc.crc32(header[:60]) ^ 0xFFFFFFFF)
+    return bytes(header)
+
+
+def _vid(table, lnum, sqnum):
+    header = bytearray(64)
+    header[:6] = b"UBI!\x01\x01"
+    header[6] = 1                       # copy flag: the data CRC applies
+    header[7] = pc.LAYOUT_COMPAT
+    struct.pack_into(">II", header, 8, ubi.LAYOUT, lnum)
+    struct.pack_into(">I", header, 20, pc.TABLE_IO)
+    struct.pack_into(">I", header, 32, (pc.crc32(table[:pc.TABLE_IO]) ^ 0xFFFFFFFF) & 0xFFFFFFFF)
+    struct.pack_into(">Q", header, 40, sqnum)
+    struct.pack_into(">I", header, 60, pc.crc32(header[:60]) ^ 0xFFFFFFFF)
+    return bytes(header)
+
+
+def layout(volume):
+    """Replace the static ubinize tables with the two Linux atomic copies.
+
+    A release is built without running the device or QEMU: the EC header keeps
+    the image sequence ubinize wrote, the VID headers carry the layout volume
+    and increasing sequence numbers, and each body is the expanded volume
+    table with a matching CRC32.
+    """
+    blocks = len(volume) // ubi.LEB
+    _capacity(blocks)
+    table = _table(volume)
+    sequence = _sequence(volume)
+    # The rest of the media is static (sequence zero) or erased, so 1 and 2
+    # leave the global sequence far from overflow after the first attach.
+    media = bytearray()
+    for lnum, sqnum in enumerate((1, 2)):
+        media += _ec(sequence).ljust(ubi.PAGE, b"\xff")
+        media += _vid(table, lnum, sqnum).ljust(ubi.PAGE, b"\xff")
+        media += table
+    return bytes(media)
 
 
 def _format(volume, seed=None):
@@ -82,7 +171,7 @@ def _verify(media, volume, signature):
 
 
 def template(squash, slot, root_lebs):
-    require(slot in abupdate.SLOTS, "invalid release slot")
+    require(slot in SLOTS, "invalid release slot")
     _capacity(root_lebs)
     packed = root.aligned_squash(squash)
     require(len(packed) <= root_lebs * ubi.LEB, "release root overflow")
@@ -90,13 +179,13 @@ def template(squash, slot, root_lebs):
     volume = packed.ljust(root_lebs * ubi.LEB, b"\xff")
     require(ubi.payload(volume) == ubi.payload(ubi.root_volume(raw, fresh=True)),
             "signature coverage changed")
-    media = expanded.prepare_release(_format(volume), volume)
+    media = layout(volume) + _format(volume)[2 * ubi.PEB:]
     _verify(media, volume, signature)
-    return abupdate.Bundle(slot, media, signature, b""), volume
+    return Bundle(slot, media, signature, b""), volume
 
 
 def validate(bundle):
-    require(bundle.slot in abupdate.SLOTS, "invalid release slot")
+    require(bundle.slot in SLOTS, "invalid release slot")
     volume = ubi.root_volume(bundle.media)
     _capacity(len(volume) // ubi.LEB)
     packed = root.aligned_squash(ubi.payload(volume))
@@ -112,11 +201,8 @@ def materialize(bundle, seed, output):
     volume = validate(bundle)
     seed = Path(seed)
     require(seed.is_dir() and not seed.is_symlink(), "expected local seed directory")
-    blocks = len(volume) // ubi.LEB
     source = _format(volume, seed.resolve())
-    expanded._source(source, volume, blocks)
-    start = (2 + blocks) * ubi.PEB
-    media = bundle.media[:start] + memoryview(source)[start:]
+    media = layout(volume) + source[2 * ubi.PEB:]
     _verify(media, volume, bundle.signature)
     digest = hashlib.sha256(media).hexdigest()
     output = Path(output)

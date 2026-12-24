@@ -134,10 +134,4 @@ void drv_dpmaif_sram_init(void);
 void drv_dpmaif_hw_init_done(void);
 #endif
 
-#if defined(_DPMAIF_MED_SUPPORT_)
-unsigned int drv_dpmaif_dl_get_med_wridx(unsigned char q_num);
-int drv_dpamif_med_bat_recycle_cmd(bool frag, unsigned int buf_idx, unsigned int len);
-unsigned int drv_dpamif_med_dl_pit_nat_release(unsigned int pit_num);
-#endif
-
 #endif

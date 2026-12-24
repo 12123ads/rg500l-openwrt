@@ -1,0 +1,106 @@
+.sms-page { position: relative; display: grid; grid-template-columns: minmax(16rem, 28%) minmax(0, 1fr); height: clamp(32rem, calc(100dvh - 10rem), 53rem); min-height: 28rem; overflow: hidden; border: 1px solid var(--border); border-radius: var(--card-radius); background: var(--surface); box-shadow: var(--shadow-card); }
+.sms-sidebar { min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border); background: var(--surface-subtle); }
+.sms-heading { padding: var(--card-inset) var(--card-inset) .5rem; display: flex; justify-content: space-between; align-items: center; }
+.sms-heading h2 { font-size: var(--font-lg); display: flex; align-items: baseline; gap: .5rem; }
+.sms-heading h2 span { color: var(--text-tertiary); font-size: .75rem; font-weight: 400; }
+.sms-icon-button { width: 2.75rem; height: 2.75rem; display: inline-flex; justify-content: center; align-items: center; border-radius: var(--radius-sm); color: var(--text-secondary); flex: 0 0 auto; }
+.sms-icon-button:hover { background: var(--surface-hover); color: var(--accent-text); }
+.sms-icon-button:disabled { opacity: .4; }
+.sms-icon-button svg, .sms-menu svg, .sms-search svg, .sms-send svg { width: 1.3rem; height: 1.3rem; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.sms-new { color: var(--accent); }
+.sms-search { margin: 0 var(--card-inset) .75rem; padding: .5rem .7rem; display: flex; align-items: center; gap: .5rem; background: var(--surface); border: 1px solid var(--control-border); border-radius: var(--radius-pill); color: var(--text-tertiary); }
+.sms-search input { width: 100%; min-width: 0; border: 0; background: transparent; font-size: var(--font-sm); outline: none; }
+.sms-search svg { width: 1rem; height: 1rem; flex: 0 0 auto; }
+.sms-service { margin: 0 1.25rem .5rem; font-size: .75rem; color: var(--text-tertiary); }
+.sms-threads { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: .25rem .5rem; }
+.sms-thread { position: relative; display: flex; gap: .75rem; align-items: center; width: 100%; min-height: 5.5rem; border-radius: var(--radius-sm); padding: .85rem .75rem; text-align: left; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: pan-y; transition: background var(--duration-fast), color var(--duration-fast); }
+.sms-thread + .sms-thread::before { content: ''; position: absolute; top: 0; left: 4.25rem; right: .75rem; height: 1px; background: var(--divider); }
+.sms-thread:hover { background: var(--surface-hover); }
+.sms-thread.is-selected { background: var(--accent-fill); color: var(--on-accent); }
+.sms-thread.is-selected::before, .sms-thread.is-selected + .sms-thread::before { opacity: 0; }
+.sms-avatar { position: relative; display: grid; place-items: center; flex: 0 0 2.5rem; width: 2.5rem; height: 2.5rem; border-radius: 50%; background: var(--accent-soft); color: var(--accent-text); }
+.sms-thread.is-selected .sms-avatar { background: var(--on-accent-soft); color: var(--on-accent); }
+.sms-unread-dot { position: absolute; bottom: -.1rem; left: -.1rem; width: .6rem; height: .6rem; border: 2px solid var(--surface-subtle); background: var(--accent); border-radius: 50%; }
+.sms-thread.is-selected .sms-unread-dot { background: var(--on-accent); border-color: var(--accent-fill); }
+.sms-thread-copy { flex: 1; min-width: 0; }
+.sms-thread-top { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.sms-thread strong { font-size: var(--data-value-size); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sms-thread time { font-size: .6875rem; color: var(--text-tertiary); flex: 0 0 auto; }
+.sms-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: .2rem; font-size: .8125rem; line-height: 1.6; color: var(--text-secondary); overflow-wrap: anywhere; white-space: pre-line; }
+.sms-thread.is-selected .sms-preview, .sms-thread.is-selected time { color: var(--on-accent); }
+.sms-failed-label { color: var(--danger-text); }
+.sms-thread.is-selected .sms-failed-label { color: var(--on-accent); }
+.sms-sidebar-foot { display: flex; gap: 1rem; justify-content: space-between; padding: .6rem 1.25rem; min-height: 2.3rem; font-size: .6875rem; color: var(--text-tertiary); }
+.sms-chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.sms-welcome { margin: auto; padding: 2rem; text-align: center; display: grid; justify-items: center; gap: 1.25rem; }
+.sms-empty-icon { display: grid; place-items: center; width: 4rem; height: 4rem; background: var(--surface-subtle); color: var(--text-tertiary); border-radius: 1.25rem; }
+.sms-welcome h3 { font-size: var(--font-lg); }
+.sms-chat-heading { flex: 0 0 auto; min-height: 4.5rem; display: flex; align-items: center; gap: .5rem; padding: .75rem var(--card-inset); border-bottom: 1px solid var(--divider); }
+.sms-recipient-title { display: flex; align-items: center; gap: .65rem; min-width: 0; }
+.sms-recipient-title h3 { font-size: var(--data-value-size); overflow: hidden; text-overflow: ellipsis; }
+.sms-small-avatar { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 50%; background: var(--surface-subtle); color: var(--text-secondary); }
+.sms-recipient { display: flex; align-items: center; gap: 1rem; flex: 1; min-width: 0; font-size: var(--data-label-size); }
+.sms-recipient span { color: var(--text-secondary); white-space: nowrap; }
+.sms-recipient input { font-size: var(--data-value-size); min-width: 0; width: 100%; min-height: 2.75rem; padding: .625rem .875rem; border: 1px solid var(--control-border); border-radius: var(--radius-sm); background: var(--surface); line-height: 1.6; font-variant-numeric: lining-nums tabular-nums; transition: border-color var(--duration-fast) var(--ease), box-shadow var(--duration-fast) var(--ease); }
+.sms-recipient input::placeholder, .sms-search input::placeholder, .sms-compose textarea::placeholder { color: var(--text-secondary); opacity: 1; }
+.sms-recipient input:disabled { color: var(--disabled-text); background: var(--disabled-bg); opacity: 1; }
+.sms-sidebar-foot, .sms-compose-caption { font-variant-numeric: lining-nums tabular-nums; }
+.sms-more { margin-left: auto; letter-spacing: .08em; }
+.sms-back { display: none; }
+.sms-messages { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 1.25rem 1.5rem; display: flex; flex-direction: column; gap: .75rem; }
+.sms-list-empty { padding: 2rem 1rem; text-align: center; color: var(--text-tertiary); font-size: .875rem; }
+.sms-date { text-align: center; font-size: .6875rem; color: var(--text-tertiary); margin: .5rem 0; }
+.sms-message { align-self: flex-start; max-width: min(85%, 35rem); display: flex; flex-direction: column; gap: .25rem; animation: sms-arrive 180ms var(--ease); }
+.sms-message.is-outgoing { align-self: flex-end; align-items: flex-end; }
+.sms-bubble-row { display: flex; align-items: center; gap: .4rem; min-width: 0; max-width: 100%; }
+.sms-bubble { padding: .65rem .9rem; border-radius: 1.1rem 1.1rem 1.1rem .3rem; background: var(--surface-hover); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; font-size: var(--font-base); line-height: 1.55; }
+.sms-message.is-outgoing .sms-bubble { border-radius: 1.1rem 1.1rem .3rem 1.1rem; background: var(--accent-fill); color: var(--on-accent); }
+.sms-message-status { display: inline-flex; align-items: center; gap: .3rem; font-size: .6875rem; color: var(--text-tertiary); padding: 0 .25rem; }
+.sms-message.is-failed .sms-message-status { color: var(--danger-text); }
+.sms-retry { position: relative; flex: 0 0 1.25rem; width: 1.25rem; height: 1.25rem; border-radius: 50%; font-size: .85rem; font-weight: 800; line-height: 1; background: var(--danger-fill); color: var(--on-accent); }
+.sms-retry::before { content: ''; position: absolute; inset: -.65rem; }
+.sms-retry:disabled { opacity: .55; }
+.sms-compose { flex: 0 0 auto; padding: .5rem 1.5rem 1rem; }
+.sms-compose-field { --sms-control-size: 2.75rem; display: flex; align-items: flex-end; gap: .5rem; padding: .4rem .5rem .4rem .9rem; border: 1px solid var(--control-border); border-radius: 1.5rem; background: var(--surface-subtle); }
+.sms-compose textarea { width: 100%; min-width: 0; min-height: var(--sms-control-size); max-height: 9rem; resize: none; border: 0; background: transparent; padding: max(.25rem, calc((var(--sms-control-size) - 1.5em) / 2)) 0; line-height: 1.5; outline: none; font-size: var(--font-base); }
+.sms-send { flex: 0 0 var(--sms-control-size); width: var(--sms-control-size); height: var(--sms-control-size); display: grid; place-items: center; border-radius: 50%; background: var(--accent-fill); color: var(--on-accent); transition: opacity 140ms, transform 140ms; }
+.sms-send:active:not(:disabled) { transform: scale(.94); }
+.sms-send:disabled { background: var(--disabled-bg); color: var(--disabled-text); }
+.sms-compose-caption { display: flex; justify-content: space-between; gap: .75rem; min-height: 1.5rem; padding: .4rem calc(.5rem + 1px) 0 calc(.9rem + 1px); font-size: .6875rem; color: var(--text-tertiary); }
+.sms-compose-caption .is-over { color: var(--danger-text); }
+.sms-older { align-self: center; color: var(--accent-text); font-size: .8125rem; padding: .5rem 1rem; }
+.sms-feedback { position: absolute; bottom: 5.7rem; left: calc(28% + 1.5rem); right: 1.5rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .65rem .85rem; background: var(--surface); color: var(--text-secondary); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-popup); font-size: .8125rem; z-index: 3; }
+.sms-feedback.is-error { color: var(--danger-text); }
+.sms-feedback button { color: var(--accent-text); flex: 0 0 auto; min-height: 1.5rem; }
+.sms-menu { position: fixed; width: 12.75rem; max-width: calc(100vw - 2rem); overflow-y: auto; overscroll-behavior: contain; padding: var(--menu-inset); border: 1px solid var(--border); border-radius: var(--menu-radius); background: var(--surface); box-shadow: var(--shadow-popup); z-index: 100; }
+.sms-menu button { display: flex; align-items: center; gap: .7rem; width: 100%; min-height: 2.75rem; overflow-wrap: anywhere; border-radius: var(--radius-sm); padding: .65rem .7rem; text-align: left; font-size: .875rem; color: var(--danger-text); }
+.sms-menu button:hover { background: var(--surface-hover); }
+.sms-confirm { color: var(--text); width: min(28rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem); overflow-y: auto; margin: auto; padding: var(--card-inset); border: 1px solid var(--border); border-radius: var(--card-radius); background: var(--surface); box-shadow: var(--shadow-popup); }
+.sms-confirm::backdrop { background: var(--overlay-backdrop); backdrop-filter: blur(3px); }
+.sms-confirm h3 { font-size: var(--font-lg); margin-bottom: .5rem; }
+.sms-confirm p { color: var(--text-secondary); font-size: .875rem; overflow-wrap: anywhere; }
+.sms-confirm form > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .75rem; margin-top: 1.5rem; }
+.sms-danger { background: var(--danger-fill) !important; color: var(--on-status) !important; }
+.sms-spinner { width: .7rem; height: .7rem; border-radius: 50%; border: 1px solid var(--border); border-top-color: currentColor; animation: sms-spin .8s linear infinite; }
+.sms-popup-enter-active, .sms-popup-leave-active { transition: opacity 140ms, transform 140ms; transform-origin: top left; }
+.sms-popup-enter-from, .sms-popup-leave-to { opacity: 0; transform: translateY(-3px) scale(.97); }
+@keyframes sms-arrive { from { opacity: .4; transform: translateY(4px); } }
+@keyframes sms-spin { to { transform: rotate(360deg); } }
+@media (max-width: 47.999rem) {
+  .sms-page { grid-template-columns: minmax(0,1fr); height: calc(100dvh - 8.5rem); min-height: 24rem; }
+  .sms-sidebar { border: 0; background: var(--surface); }
+  .sms-search { background: var(--surface-subtle); }
+  .sms-chat { display: none; }
+  .sms-page--chat .sms-sidebar { display: none; }
+  .sms-page--chat .sms-chat { display: flex; }
+  .sms-back { display: inline-flex; }
+  .sms-chat-heading { padding: .5rem .5rem; min-height: 3.75rem; }
+  .sms-recipient-title { flex: 1; justify-content: center; }
+  .sms-small-avatar { display: none; }
+  .sms-messages { padding: 1rem; }
+  .sms-compose { padding: .5rem .75rem max(.5rem, env(safe-area-inset-bottom)); }
+  .sms-message { max-width: 88%; }
+  .sms-feedback { left: .75rem; right: .75rem; }
+}
+@media (max-height: 36rem) { .sms-page { min-height: 20rem; } }
+@media (prefers-reduced-motion: reduce) { .sms-message, .sms-spinner { animation: none; } }

@@ -1,0 +1,4 @@
+case "$INTERFACE:$ACTION" in
+	wan:ifup|wan:ifdown|wan:ifupdate|lan:ifup|lan:ifdown|usb:ifup|usb:ifdown)
+		/usr/libexec/rg500l/ratelimit reconcile >/dev/null || : ;;
+esac

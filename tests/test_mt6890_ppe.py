@@ -1,13 +1,12 @@
 """MT6890 hardware word layout and isolated OpenWrt trial selection."""
 import os
+import re
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
 
-from firmware import TOP, WORK, ubiprobe
+from firmware import TOP, WORK, image
 
 
 class HardwareNAT(unittest.TestCase):
@@ -23,11 +22,12 @@ class HardwareNAT(unittest.TestCase):
     def test_per_flow_hardware_gate(self):
         src = (TOP / "kernel/src/drivers/net/ethernet/mediatek/mt6890_ppe.c").read_text()
         types = src[src.index("struct rg_slot {"):src.index("struct rg_ppe {")]
-        gate = src[src.index("static bool rg_ready("):src.index("/* nft ingress")]
+        gate = src[src.index("static bool rg_probe_ok("):src.index("/* nft ingress")]
         self.run_c(r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -36,43 +36,46 @@ typedef uint64_t u64;
 #define time_before(a, b) ((long)((a)-(b)) < 0)
 static unsigned long jiffies;
 @TYPES@
-struct rg_ppe { struct rg_slot slots[2]; struct rg_path path[2]; u64 mib[2]; };
+struct rg_ppe { struct rg_slot slots[2]; struct rg_path path[2][2]; u64 mib[2]; };
 static bool rg_packets(struct rg_ppe *p, u16 i, u64 *n) {
     *n = p->mib[i];
     return true;
 }
 @GATE@
+static bool admit(struct rg_ppe *p, int dir, int slot) {
+    return rg_probe_ok(p, false, dir) && rg_ready(p, false, dir, slot);
+}
 int main(void) {
     struct rg_ppe p = {0};
     p.slots[0].owner = (void *)1;
     p.slots[1].owner = (void *)2;
     p.mib[0] = (1ULL << 40) - 1;
-    assert(rg_ready(&p, 0, 0));
-    rg_sent(&p, 0, 0);
+    assert(admit(&p, 0, 0));
+    rg_sent(&p, false, 0, 0);
     p.mib[0] = 0;
     p.slots[0].translated++;
     jiffies = 249;
-    assert(!rg_ready(&p, 0, 0) && !rg_ready(&p, 0, 1));
+    assert(!admit(&p, 0, 0) && !admit(&p, 0, 1));
     jiffies++;
-    assert(rg_ready(&p, 0, 1));
+    assert(admit(&p, 0, 1));
     assert(p.slots[0].online && !p.slots[1].online);
-    rg_sent(&p, 0, 1);
-    assert(!rg_ready(&p, 0, 1) && rg_ready(&p, 0, 0));
-    rg_sent(&p, 0, 0);
+    rg_sent(&p, false, 0, 1);
+    assert(!admit(&p, 0, 1) && admit(&p, 0, 0));
+    rg_sent(&p, false, 0, 0);
     p.mib[1]++;
     p.slots[0].translated++;
     jiffies += 250;
-    assert(!rg_ready(&p, 0, 1) && p.path[0].failed);
-    assert(!rg_ready(&p, 0, 0));
+    assert(!admit(&p, 0, 1) && p.path[0][0].failed);
+    assert(!admit(&p, 0, 0));
     for (int n = 0; n < 3; n++) {
         struct rg_ppe d = {0};
         d.slots[0].owner = (void *)1;
         d.mib[0] = 41;
-        assert(rg_ready(&d, 1, 0));
-        rg_sent(&d, 1, 0);
+        assert(admit(&d, 1, 0));
+        rg_sent(&d, false, 1, 0);
         d.mib[0] += n;
         jiffies += 250;
-        assert(rg_ready(&d, 1, 0) == (n == 1));
+        assert(admit(&d, 1, 0) == (n == 1));
     }
 }
 """.replace("@TYPES@", types).replace("@GATE@", gate))
@@ -80,8 +83,10 @@ int main(void) {
     def test_retired_key_covers_other_ways(self):
         src = (TOP / "kernel/src/drivers/net/ethernet/mediatek/mt6890_ppe.c").read_text()
         slot = src[src.index("struct rg_slot {"):src.index("struct rg_path {")]
-        bind = src[src.index("static int rg_bind("):src.index("void mt6890_ppe_forget(")]
+        bind = src[src.index("static struct rg_tuple rg_key4("):src.index("void mt6890_ppe_forget(")]
         self.run_c(r"""
+#define _DEFAULT_SOURCE
+#include <arpa/inet.h>
 #include <assert.h>
 #include <stdbool.h>
 #include <limits.h>
@@ -90,17 +95,23 @@ int main(void) {
 #include "mt6890_foe.h"
 typedef uint8_t u8;
 typedef uint64_t u64;
+typedef uint32_t u32;
 static unsigned long jiffies;
 #define time_after_eq(a,b) ((long)((a)-(b)) >= 0)
-struct flow_offload_tuple { int iifidx; unsigned int l4proto; struct rg_tuple key; };
+struct flow_offload_tuple {
+    int iifidx, l3proto, l4proto;
+    struct in_addr src_v4, dst_v4;
+    struct in6_addr src_v6, dst_v6;
+    uint16_t src_port, dst_port;
+};
 @SLOT@
 struct rg_ppe {
     struct rg_slot slots[RG_FOE_COUNT];
     struct rg_foe table[RG_FOE_COUNT];
+    struct { bool testing; } path[2][2];
     u64 collisions;
 };
 struct mtk_eth { struct rg_ppe *rg_ppe; };
-static struct rg_tuple rg_key(const struct flow_offload_tuple *t) { return t->key; }
 static void rg_publish(struct mtk_eth *eth, struct rg_foe *dst, struct rg_foe e) {
     assert(eth);
     *dst = e;
@@ -110,17 +121,22 @@ int main(void)
 {
     static struct rg_ppe p;
     struct mtk_eth eth = {&p};
-    struct flow_offload_tuple flow = { 3, 17, {0xc0000202, 0xc6336402, (40100u<<16)|54321} };
+    struct flow_offload_tuple flow = {
+        .iifidx = 3, .l3proto = AF_INET, .l4proto = 17,
+        .src_v4.s_addr = htonl(0xc0000202), .dst_v4.s_addr = htonl(0xc6336402),
+        .src_port = htons(40100), .dst_port = htons(54321),
+    };
     struct flow_offload_tuple peer = flow;
     const u8 mac[6] = {2,0,0,0,0,1};
-    int bucket = rg_hash(flow.key);
-    peer.key.ports = (7332u<<16)|54321;
-    assert((int)rg_hash(peer.key) == bucket && !rg_same(flow.key, peer.key));
+    int bucket = rg_hash(rg_key4(&flow));
+    peer.src_port = htons(7332);
+    assert((int)rg_hash(rg_key4(&peer)) == bucket && !rg_same(rg_key4(&flow), rg_key4(&peer)));
     for (int way=0; way<RG_FOE_WAYS; way++) {
         int i=bucket+way;
         memset(&p,0,sizeof(p));
-        p.table[i].orig = flow.key;
+        p.table[i].orig = rg_key4(&flow);
         p.slots[i].submitted = 1;
+        p.slots[i].l4proto = flow.l4proto;
         /* The expiration itself can wrap to zero. */
         p.slots[i].reuse_after = 0;
         jiffies=ULONG_MAX;
@@ -133,8 +149,36 @@ int main(void)
         assert(current >= bucket && current != other);
         assert(rg_bind(&eth,&flow,&peer,0,mac,mac) == current);
     }
+    struct flow_offload_tuple tcp = flow;
+    tcp.l4proto = 6;
+    p.path[0][0].testing = true;
+    assert(rg_bind(&eth,&tcp,&peer,0,mac,mac) < 0);
+    assert(rg_bind(&eth,&flow,&peer,0,mac,mac) >= 0);
+    p.path[0][0].testing = false;
+    int tcp_way = rg_bind(&eth,&tcp,&peer,0,mac,mac);
+    int udp_way = rg_bind(&eth,&flow,&peer,0,mac,mac);
+    assert(tcp_way >= bucket && tcp_way != udp_way);
+    assert((p.table[udp_way].ib1 ^ p.table[tcp_way].ib1) == (1U << 30));
 }
 """.replace("@SLOT@", slot).replace("@BIND@", bind))
+
+    def test_switch_with_inflight_return_and_teardown(self):
+        driver = TOP / "kernel/src/drivers/net/ethernet/mediatek/mt6890_ppe.c"
+        source = driver.read_text()
+        types = source[source.index("struct rg_slot {"):source.index("/* Every software table write")]
+        functions = []
+        for name in ("rg_ppe_enable_show", "rg_ppe_enable_store", "rg_key4", "rg_key6",
+                     "rg_flow_key", "rg_key_matches", "rg_bind", "rg_queue_flow", "rg_transport",
+                     "mt6890_ppe_forget", "rg_probe_ok", "rg_ready", "rg_sent",
+                     "mt6890_ppe_xmit", "mt6890_ppe_rx"):
+            match = re.search(rf"^[\w *]+\b{name}\(", source, re.M)
+            functions.append(source[match.start():source.index("\n}", match.end()) + 2])
+        fixture = Path(__file__).with_name("ppe_forward.c").read_text()
+        patch = (TOP / "firmware/target/mt6890-ppe.diff").read_text()
+        hooks = patch[patch.index("+static bool nf_flow_ppe_forward("):
+                      patch.index(" static int nf_flow_offload_forward(")]
+        functions.append("\n".join(line[1:] for line in hooks.splitlines()))
+        self.run_c(fixture.replace("@TYPES@", types).replace("@FUNCTIONS@", "\n".join(functions)))
 
     def test_return_descriptor(self):
         self.run_c(r"""
@@ -269,70 +313,30 @@ int main(void)
     assert(rg_encode(&foe, down, up, 17, 1, host, lan));
     assert(foe.ib1 == 0x61400000 && foe.ib2 == 0x40420);
     assert(foe.translated.src == 0xc6336409 && foe.translated.dst == 0xc0a84e02);
-    assert(foe.translated.ports == 0x01bbc350 && foe.dmac_hi == 0x8abbccdd);
+    assert(foe.translated.ports == 0x01bbc350 && foe.l2.dmac_hi == 0x8abbccdd);
     assert(rg_encode(&foe, down, up, 6, 2, host, lan));
     assert(foe.ib2 == 0x80440);
     assert(!rg_encode(&foe, down, up, 6, 10, host, lan));
     assert(!rg_encode(&foe, up, down, 47, 0, lan, host));
+
+    /* hw_nat hash_ipv6, hw_nat_ib2_info and ppe_fill_L2_info use these
+     * byte offsets in a type-5 96-byte entry on MT6890. */
+    const struct rg_tuple6 v6 = {
+        {0x20010db8, 0x00100000, 0, 0x1234}, {0x20010db8, 0x00200000, 0, 0x5678},
+        (50000U << 16) | 53,
+    };
+    assert(rg_hash6(&v6) == 30928);
+    assert(rg_encode6(&foe, &v6, 17, 1, lan, host));
+    memcpy(words, &foe, sizeof(words));
+    assert(words[0] == 0x6b400000 && words[14] == 0x40420 && words[15] == 0x86dd0000);
+    assert(!memcmp(words+1, v6.src, 16) && !memcmp(words+5, v6.dst, 16));
+    assert(words[9] == 0xc3500035 && words[10] == 0);
+    assert(words[16] == 0x02112233 && words[17] == 0x44550000);
+    assert(words[18] == 0x8abbccdd && words[19] == 0xeeff0000 && words[23] == 0);
     return 0;
 }
 """
         self.run_c(code)
-
-    def test_trial_rejected_for_resident(self):
-        with patch.object(ubiprobe.image, "check_kernel"), self.assertRaisesRegex(
-                ValueError, "RAM-only PPE"):
-            ubiprobe.check_kernel(b"Linux\0mt6890_ppe_xmit\0", b"ramdisk", policy=[])
-
-    def test_radio_trial_forbidden_on_nand(self):
-        with patch.object(ubiprobe.image, "check_kernel"), self.assertRaisesRegex(
-                ValueError, "RAM-only MD thermal"):
-            ubiprobe.check_kernel(b"rg500l,radio-thermal-lab", b"rd", policy=[])
-
-    def test_board_switch(self):
-        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
-            root = Path(tmp)
-            for name in ("kernel", "firmware"):
-                shutil.copytree(TOP / name, root / name)
-            tree = root / "work/firmware/openwrt"
-            platform = tree / "target/linux/mediatek"
-            (platform / "image").mkdir(parents=True)
-            (platform / "Makefile").write_text("SUBTARGETS:=filogic other\n$(eval $(call BuildTarget))\n")
-            defaults = tree / "files/etc/uci-defaults/99-rg500l-ppe"
-            modes = ((True, True, False, False), (True, False, True, False),
-                     (True, False, False, False), (False, False, False, True),
-                     (False, False, False, False))
-            for trial, probe, radio, restart in modes:
-                env = dict(os.environ, RG_TRIAL_PPE=str(int(trial)), PYTHONDONTWRITEBYTECODE="1")
-                env["RG_TRIAL_PPE_PROBE"] = str(int(probe))
-                env["RG_TRIAL_RADIO_THERMAL"] = str(int(radio))
-                env["RG_TRIAL_RESTART"] = str(int(restart))
-                subprocess.run(["bash", "firmware/board.sh"], cwd=root, env=env, check=True)
-                board = platform / "mt6890"
-                make = board / "files/drivers/misc/mediatek/eccci/Makefile"
-                self.assertEqual(make.read_text().count("rg500l_radio.o"), int(radio))
-                dtb = subprocess.check_output(["dtc", "-q", "-I", "dts", "-O", "dtb",
-                                               board / "dts/rg500l.dts"])
-                self.assertEqual(b"rg500l,radio-thermal-lab" in dtb, radio)
-                self.assertEqual(b"rg500l,ppe-learn-lab" in dtb, probe)
-                self.assertEqual(b"rg500l,ppe-forward-lab" in dtb, trial and not (probe or radio))
-                self.assertEqual(b"rg500l,normal-restart-lab" in dtb, restart)
-                self.assertEqual((board / "patches-6.18/987-rg500l-restart.patch").exists(), restart)
-                self.assertEqual(defaults.exists(), trial and not probe)
-                if trial and not probe:
-                    subprocess.run(["sh", "-n", defaults], check=True)
-                elif not trial:
-                    self.assertEqual((platform / "mt6890/ppe-api.diff").read_bytes(),
-                                     (root / "firmware/target/ppe-api.diff").read_bytes())
-
-            mixed = dict(env, RG_TRIAL_PPE="1", RG_TRIAL_RESTART="1")
-            rejected = subprocess.run(["bash", "firmware/board.sh"], cwd=root, env=mixed, capture_output=True)
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn(b"separate RAM build", rejected.stderr)
-            env["RG_TRIAL_PPE_PROBE"] = "1"
-            rejected = subprocess.run(["bash", "firmware/board.sh"], cwd=root, env=env, capture_output=True)
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn(b"PPE probe needs", rejected.stderr)
 
     def test_fixed_learning_probe(self):
         self.run_c(r"""
@@ -433,3 +437,9 @@ int main(void) {
     }
 }
 """)
+
+
+class ReleasePolicy(unittest.TestCase):
+    def test_radio_trial_forbidden_on_nand(self):
+        with self.assertRaisesRegex(ValueError, "RAM trial"):
+            image.nand_tree(b"rg500l,radio-thermal-lab")

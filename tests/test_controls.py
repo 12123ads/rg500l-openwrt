@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 import unittest
@@ -23,7 +24,7 @@ class Controls(unittest.TestCase):
                 self.assertEqual([int(x, 0) for x in raw.split()], values)
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        tmp = tempfile.TemporaryDirectory(dir=ROOT / "work")
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
         logger = self.base / "logger"
@@ -40,21 +41,123 @@ class Controls(unittest.TestCase):
             cmd = ["/bin/sh", "-c", '. "$1/hook"', "hotplug-call", self.base]
         return subprocess.check_output(cmd, env={"PATH": str(self.base), **env}, text=True).strip()
 
+    def panel_fixture(self):
+        helper = self.base / "rg-panel"
+        source = (ROOT / "firmware/files/usr/libexec/rg-panel").read_text()
+        shim = self.base / "config"
+        shim.write_text("""
+config_load() { :; }
+config_get() {
+    local v="$4"
+    if [ -f "$PANEL/options/$2.$3" ]; then read -r v <"$PANEL/options/$2.$3"; fi
+    eval "$1=\\$v"
+}
+""")
+        for old, path in {"/lib/functions.sh": shim, "/tmp/rg500l/panel": self.base / "state",
+                          "/sys/class/leds": self.base / "leds", "/etc/crontabs/root": self.base / "cron/root",
+                          "/proc/uptime": self.base / "uptime", "/etc/init.d/cron": self.base / "crond",
+                          "/sbin/reboot": self.base / "reboot", "/tmp/rg500l-slot.lock": self.base / "slot.lock"}.items():
+            source = source.replace(old, str(path))
+        schedule = self.base / "rg-schedule"
+        schedule.write_text((ROOT / "firmware/files/usr/libexec/rg-schedule").read_text()
+                            .replace("run=/tmp/rg500l", "run=" + str(self.base / "run"))
+                            .replace("/etc/crontabs/root", str(self.base / "cron/root"))
+                            .replace("/etc/init.d/cron", str(self.base / "crond")))
+        schedule.chmod(0o700)
+        source = source.replace("/usr/libexec/rg-schedule", str(schedule))
+        helper.write_text(source)
+        helper.chmod(0o700)
+        (self.base / "options").mkdir()
+        for name in ("ubus", "reboot", "crond"):
+            p = self.base / name
+            p.write_text('#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >>"$PANEL/actions"\n')
+            p.chmod(0o700)
+        date = self.base / "date"
+        date.write_text('#!/bin/sh\ncase "$1" in -r) echo 1000;; +%s) cat "$PANEL/epoch";; +%H:%M) cat "$PANEL/time";; esac\n')
+        date.chmod(0o700)
+        self.env = dict(os.environ, PATH=str(self.base)+":/usr/bin:/bin", PANEL=str(self.base))
+        return helper
+
     def test_buttons(self):
-        for button in ("reset", "wps", "power"):
-            def send(action, seen="", key=button):
-                return self.event("rc.button/" + button, BUTTON=key, ACTION=action, SEEN=seen)
-            self.assertEqual(send("pressed"), f"-t rg-controls {button} pressed")
-            self.assertFalse(send("timeout"))
-            self.assertFalse(send("released", "8", "wps" if button == "reset" else "reset"))
-            if button == "reset":
-                for bad in ("", "-1", "foo", "00"):
-                    self.assertFalse(send("released", bad))
-                for seconds in ("0", "4", "5", "10"):
-                    kind = "short" if int(seconds) < 5 else "long-recovery-simulated"
-                    self.assertEqual(send("released", seconds), "-t rg-controls reset " + kind)
-            else:
-                self.assertEqual(send("released", "9"), f"-t rg-controls {button} released")
+        helper = self.panel_fixture()
+        for key in ("reset", "wps"):
+            script = self.base / ("rc-" + key)
+            script.write_text((ETC / "rc.button" / key).read_text().replace("/usr/libexec/rg-panel", str(helper)))
+            script.chmod(0o700)
+            def send(action, instant, button=key):
+                (self.base / "uptime").write_text(f"{instant} 0\n")
+                return subprocess.check_output([script], env=dict(self.env, ACTION=action, BUTTON=button), text=True).strip()
+            self.assertFalse(send("released", "1.00"))
+            self.assertFalse(send("pressed", "2.00", "other"))
+            self.assertEqual(send("pressed", "3.00"), f"-t rg-controls {key} pressed")
+            self.assertFalse(send("pressed", "4.00"))
+            self.assertFalse(send("timeout", "8.00"))
+            self.assertEqual(send("released", "8.00"), f"-t rg-controls {key} long")
+            self.assertFalse(send("released", "8.01"))
+            self.assertFalse((self.base / "actions").exists())
+            for gesture, value, start, end, action in (
+                    ("short", "wan_up", "15.00", "19.99", "ubus -t 5 call network.interface.wan up"),
+                    ("long", "reboot", "20.00", "25.00", "reboot ")):
+                (self.base / "options" / ("buttons." + key + "_" + gesture)).write_text(value + "\n")
+                send("pressed", start)
+                send("released", end)
+                send("released", end)
+                self.assertEqual((self.base / "actions").read_text().splitlines(), [action])
+                (self.base / "actions").unlink()
+        self.assertEqual(self.event("rc.button/power", BUTTON="power", ACTION="released"), "-t rg-controls power released")
+
+    def test_panel_form(self):
+        subprocess.run(["node", ROOT / "tests/panel_view.mjs"], check=True, timeout=5)
+
+    def test_panel_lamps(self):
+        helper = self.panel_fixture()
+        def run(command):
+            subprocess.run([helper, command], env=self.env, check=True)
+        def option(name, value):
+            (self.base / "options" / name).write_text(value + "\n")
+        def led(name):
+            return self.base / "leds" / ("5g_evb_" + name)
+        for name in ("sim", "voice", "wifi_mesh", "net_mode"):
+            led(name).mkdir(parents=True)
+            (led(name) / "max_brightness").write_text("1\n")
+            (led(name) / "brightness").write_text(("1" if name == "sim" else "0") + "\n")
+            (led(name) / "trigger").write_text("[none] timer\n")
+        (self.base / "epoch").write_text("1100\n")
+        (self.base / "time").write_text("23:30\n")
+        cron = self.base / "cron/root"
+        run("reload")
+        self.assertFalse(cron.exists())
+        cron.parent.mkdir()
+        original = "0 4 * * * /bin/true\n"
+        cron.write_text(original)
+        option("sim.mode", "off")
+        option("voice.mode", "on")
+        option("net_mode.mode", "schedule")
+        option("net_mode.start", "22:00")
+        option("net_mode.end", "06:00")
+        option("wifi_mesh.mode", "on")
+        (led("wifi_mesh") / "trigger").write_text("none [timer]\n")
+        run("reload")
+        levels = lambda: [(led(n) / "brightness").read_text().strip() for n in ("sim","voice","wifi_mesh","net_mode")]
+        self.assertEqual(levels(), ["0","1","0","1"])
+        self.assertEqual(cron.read_text(), original + "* * * * * /usr/libexec/rg-panel leds\n")
+        run("reload")
+        self.assertEqual((self.base / "actions").read_text().splitlines(), ["crond restart"])
+        (self.base / "time").write_text("06:00\n")
+        (self.base / "epoch").write_text("900\n")
+        run("leds")
+        self.assertEqual(levels()[-1], "1")
+        (self.base / "epoch").write_text("1100\n")
+        run("leds")
+        self.assertEqual(levels()[-1], "0")
+        option("net_mode.start", "08:00")
+        option("net_mode.end", "20:00")
+        (self.base / "time").write_text("08:00\n")
+        run("leds")
+        self.assertEqual(levels()[-1], "1")
+        run("stop")
+        self.assertEqual(levels(), ["1","0","0","0"])
+        self.assertEqual(cron.read_text(), original)
 
     def test_supply(self):
         import shutil

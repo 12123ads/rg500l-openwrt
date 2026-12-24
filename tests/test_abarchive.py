@@ -11,8 +11,7 @@ import tempfile
 import time
 import unittest
 
-from firmware import HERE, TOP, WORK, abbuild, abrelease, image, nandprobe, upgrade
-from firmware.full.install import TARGET
+from firmware import TOP, WORK, abbuild, abrelease, absysupgrade, image, upgrade
 from tests import test_abrelease
 
 
@@ -98,6 +97,7 @@ class Archive(unittest.TestCase):
             abrelease.pack(tree, key, pin, d / "raw", compressed=False)
             compressed, raw = ota.read_bytes(), (d / "raw").read_bytes()
             self.assertEqual(gzip.decompress(compressed), raw)
+            (d / "container").write_bytes(absysupgrade.container(compressed))
             tls_files(d)
             (d / "hosts").write_text("127.0.0.1 localhost ota.test wrong.test\n")
             (d / "abparts.h").write_bytes(abrelease.header(self.pins))
@@ -116,14 +116,14 @@ class Archive(unittest.TestCase):
                         "slink /rom/lib/ld-musl-aarch64.so.1 libc.so 777 0 0",
                         "nod /dev/console 600 0 0 c 5 1", "nod /dev/null 666 0 0 c 1 3",
                         "nod /dev/urandom 444 0 0 c 1 9", "nod /dev/random 444 0 0 c 1 8"]
-            root = (image.TREE / "staging_dir" / TARGET / "root-mediatek").resolve()
+            root = (image.TREE / "build_dir" / image.TARGET / "root-mediatek").resolve()
             tools = ("usr/bin/usign", "bin/uclient-fetch", "bin/busybox", "usr/sbin/uhttpd")
             files = [(f"/rom/{name}", root / name, "755") for name in tools]
             for name, library in runtime_libraries(root, [root / name for name in tools]).items():
                 files.append((f"/rom/lib/{name}", library, "755"))
             files += [("/init", d / "init", "755"), ("/raw", d / "raw", "600"),
                       ("/ota", ota, "600"), ("/www/ota", ota, "644"),
-                      ("/rom/sbin/sysupgrade", HERE / "native/ab-sysupgrade", "755"),
+                      ("/container", d / "container", "600"),
                       ("/rom/usr/sbin/rg-ab", d / "init", "700"),
                       ("/rom/opt/rg500l/vendor/usr/bin/mipc_wan_cli", d / "init", "755"),
                       ("/rom/etc/rg500l/maintenance.pub", key, "444"),
@@ -143,7 +143,7 @@ class Archive(unittest.TestCase):
             files.append(("/www/changed", d / "changed", "644"))
             entries.extend(f"file {dest} {source} {mode} 0 0" for dest, source, mode in files)
 
-            linux = nandprobe.SIM
+            linux = Path(os.environ.get("SIM_KERNEL", WORK / "sim/ab256")).resolve()
             listing = d / "list"
             listing.write_text("\n".join(entries) + "\n")
             data = subprocess.check_output([linux / "usr/gen_init_cpio", "-t", "0", listing])

@@ -6,6 +6,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/pinctrl/mt6880.h>
 #include "pinctrl-mtk-mt6880.h"
 #include "pinctrl-paris.h"
 
@@ -869,6 +870,54 @@ static struct platform_driver mt6880_pinctrl_driver = {
 	},
 	.probe = mtk_paris_pinctrl_probe,
 };
+
+#define MT6880_GPIO_PCIE_MODE		0x600
+#define MT6880_GPIO_PCIE_P0_RC		BIT(14)
+
+/* The pinctrl device owns the entire GPIO bank. Keep the supplier bound
+ * across startup and resume, including on systems with permissive fw_devlink.
+ */
+static struct device_link *mt6880_pcie_get_pins(struct device *consumer)
+{
+	struct device_node *node __free(device_node) =
+		of_parse_phandle(consumer->of_node, "mediatek,pcie-mode", 0);
+	struct device_link *link;
+	struct device *supplier;
+
+	if (!node || !of_device_is_compatible(node, "mediatek,mt6880-pinctrl") ||
+	    !of_device_is_available(node))
+		return ERR_PTR(-EINVAL);
+
+	supplier = driver_find_device_by_of_node(&mt6880_pinctrl_driver.driver, node);
+	if (!supplier)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	link = device_link_add(consumer, supplier, DL_FLAG_AUTOREMOVE_CONSUMER);
+	put_device(supplier);
+	if (!link)
+		return ERR_PTR(-EINVAL);
+	if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	return link;
+}
+
+int mt6880_pinctrl_select_pcie_rc(struct device *consumer, struct device_link **pins)
+{
+	struct device_link *link = *pins;
+
+	if (!link) {
+		link = mt6880_pcie_get_pins(consumer);
+		if (IS_ERR(link))
+			return PTR_ERR(link);
+		*pins = link;
+	}
+
+	mtk_rmw(dev_get_drvdata(link->supplier), 0, MT6880_GPIO_PCIE_MODE,
+		MT6880_GPIO_PCIE_P0_RC, MT6880_GPIO_PCIE_P0_RC);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6880_pinctrl_select_pcie_rc);
 
 static int __init mt6880_pinctrl_init(void)
 {

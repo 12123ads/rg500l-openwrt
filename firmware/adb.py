@@ -5,7 +5,7 @@ import stat
 
 from kernel.mtk import require
 from . import HERE, image, ubi, upgrade
-from .full import inputs, install
+from . import root
 
 # Identical to the 013424 factory binaries. Keep the old UCI ABI private to
 # adbd_usb and use the firmware's musl loader, libc and libgcc.
@@ -39,7 +39,7 @@ def verify(files):
 def stage(tree):
     volume, _ = ubi.original("a")
     with upgrade.memory(volume) as fd:
-        files = {path: inputs._read(fd, src, 1 << 20) for path, (src, _) in FACTORY.items()}
+        files = {path: root.read_file(fd, src, 1 << 20) for path, (src, _) in FACTORY.items()}
     files[USB] = USB_CONFIG
     files.update((path, src.read_bytes()) for path, src in SCRIPTS.items())
     verify(files)
@@ -53,16 +53,16 @@ def stage(tree):
         folder.mkdir(exist_ok=True)
         folder.chmod(0o755)
     for path, data in files.items():
-        install.put(tree / path, data, 0o755 if path == DAEMON or path in SCRIPTS else 0o644)
+        upgrade.put(tree / path, data, 0o755 if path == DAEMON or path in SCRIPTS else 0o644)
 
 
 def check_root(fd):
     link = "etc/rc.d/S13rg-usb"
-    index = inputs._entries(fd, (*PATHS, *OBSOLETE, link))
-    inputs._link(index, link, "../init.d/rg-usb")
+    index = root.entries(fd, (*PATHS, *OBSOLETE, link))
+    root.link(index, link, "../init.d/rg-usb")
     for path in PATHS:
-        inputs._file(index, path, executable=path == DAEMON or path in SCRIPTS)
-    verify({p: inputs._read(fd, p, 1 << 20) for p in (*PATHS, *OBSOLETE) if p in index})
+        root.regular_file(index, path, executable=path == DAEMON or path in SCRIPTS)
+    verify({p: root.read_file(fd, p, 1 << 20) for p in (*PATHS, *OBSOLETE) if p in index})
 
 
 def check_initrd(kernel):

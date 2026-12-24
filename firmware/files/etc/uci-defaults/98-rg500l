@@ -1,4 +1,7 @@
 # Only run on first boot or after a factory reset.
+# uci-defaults scripts reappear with every new root; keep this state in the
+# standard configuration backup so an upgrade does not reset APN or login policy.
+[ "$(uci -q get system.@system[0].rg500l_defaults)" != 1 ] || exit 0
 uci -q batch <<'UCI'
 set system.@system[0].hostname='RG500L'
 set system.@system[0].zonename='Asia/Shanghai'
@@ -49,12 +52,14 @@ fi
 if [ -x /opt/rg500l/vendor/usr/bin/ql_datacall ] && [ "$(uci -q get network.wan.proto)" = rg500l ]; then
 	# Keep USB separate from LAN. Follow the WAN zone across modem redials.
 	uci -q batch <<'UCI'
+add_list network.usb.ip6class='local'
 add_list dhcp.usb.dhcp_option='3,192.168.77.1'
 add_list dhcp.usb.dhcp_option='6,192.168.77.1'
+set dhcp.usb.ra='server'
+set dhcp.usb.dhcpv6='server'
 set firewall.usb_wan=forwarding
 set firewall.usb_wan.src='usb'
 set firewall.usb_wan.dest='wan'
-set firewall.usb_wan.family='ipv4'
 UCI
 else
 	# A management-only image must not take over the host's default route.
@@ -63,11 +68,14 @@ else
 	uci add_list dhcp.usb.dhcp_option='6'
 fi
 # The model profile resolves device identity after the restore transaction.
-[ ! -e /rom/etc/rg500l/model ] || exit 0
+if [ -e /rom/etc/rg500l/model ]; then
+	uci set system.@system[0].rg500l_defaults='1'
+	exit $?
+fi
 for p in eth0 eth1; do
 	[ -r /etc/rg500l/"$p" ] || continue
 	uci set network."$p"=device
 	uci set network."$p".name="$p"
 	uci set network."$p".macaddr="$(cat /etc/rg500l/"$p")"
 done
-exit 0
+uci set system.@system[0].rg500l_defaults='1'

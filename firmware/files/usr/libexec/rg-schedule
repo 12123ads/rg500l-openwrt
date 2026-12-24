@@ -1,0 +1,108 @@
+#!/bin/sh
+umask 077
+run=/tmp/rg500l
+tab=/etc/crontabs/root
+cron=/etc/init.d/cron
+cell='* * * * * /usr/libexec/rg-schedule cell # rg500l cell schedule'
+rate='* * * * * /usr/libexec/rg500l/ratelimit reconcile # rg500l client rates'
+panel='* * * * * /usr/libexec/rg-panel leds'
+
+notify() {
+	if [ -f "$tab" ] && grep -Fqx "$rate" "$tab" && [ -x /usr/libexec/rg500l/ratelimit ]; then
+		/usr/libexec/rg500l/ratelimit reconcile >/dev/null || :
+	fi
+	if [ -f /etc/config/rg_cell_schedule ] && [ -x /usr/libexec/rpcd/rg500l.mobile ]; then
+		cell_event || :
+	fi
+}
+
+sync_cron() (
+	case "$1" in panel) job=$panel;; cell) job=$cell;; rate) job=$rate;; *) return 2;; esac
+	case "$2" in 0|1) ;; *) return 2;; esac
+	mkdir -p "$run" || return 1
+	exec 9>>"$run/cron.lock"
+	flock -x 9 || return 1
+	[ ! -L "$tab" ] && { [ ! -e "$tab" ] || [ -f "$tab" ]; } || return 1
+	count=0
+	if [ -f "$tab" ]; then count=$(grep -Fxc "$job" "$tab" || :); fi
+	[ "$count" != "$2" ] || return 0
+	parent=$(dirname "$tab")
+	mkdir -p "$parent" || return 1
+	tmp=$(mktemp "$parent/.rg-schedule.XXXXXXXX") || return 1
+	trap 'rm -f "$tmp"' EXIT
+	if [ -f "$tab" ]; then
+		before=$(sha256sum "$tab") || return 1
+		awk -v job="$job" '$0!=job' "$tab" >"$tmp" || return 1
+	else before=missing
+	fi
+	if [ "$2" = 1 ]; then printf '%s\n' "$job" >>"$tmp" || return 1; fi
+	if [ -f "$tab" ]; then [ "$(sha256sum "$tab")" = "$before" ] || return 1
+	else [ "$before" = missing ] || return 1
+	fi
+	mv -f "$tmp" "$tab" || return 1
+	"$cron" restart
+)
+
+cell_wanted() {
+	local status enabled manual pending needed
+	status=$(printf '{}\n' | /usr/libexec/rpcd/rg500l.mobile call cell_schedule) || return 1
+	[ "$(jsonfilter -s "$status" -e '@.ok')" = true ] || return 1
+	enabled=$(jsonfilter -s "$status" -e '@.enabled')
+	manual=$(jsonfilter -s "$status" -e '@.manual_override')
+	pending=$(jsonfilter -s "$status" -e '@.restore_pending')
+	needed=$(jsonfilter -s "$status" -e '@.needs_tick')
+	for flag in "$enabled" "$manual" "$pending" "$needed"; do
+		case "$flag" in true|false) ;; *) return 1;; esac
+	done
+	if { [ "$enabled" = true ] && [ "$manual" = false ]; } ||
+	   [ "$pending" = true ] || [ "$needed" = true ]; then echo 1; else echo 0; fi
+}
+
+cell_event() {
+	local wanted
+	wanted=$(cell_wanted) || return 1
+	sync_cron cell "$wanted" || return 1
+	[ "$wanted" = 1 ] || return 0
+	/usr/libexec/rpcd/rg500l.mobile schedule >/dev/null || return 1
+	wanted=$(cell_wanted) && sync_cron cell "$wanted"
+}
+
+trust() (
+	mkdir -p "$run" || return 1
+	exec 9>>"$run/clock-trust.lock"
+	flock -x 9 || return 1
+	target=$run/clock-trust.json
+	case "$1" in
+	none) rm -f "$target"; return $?;;
+	ntp|rtc) ;;
+	*) return 2;;
+	esac
+	read -r boot </proc/sys/kernel/random/boot_id || return 1
+	printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || return 1
+	now=$(date +%s) && floor=$(date -r /rom/etc/openwrt_release +%s) && [ "$now" -ge "$floor" ] || { rm -f "$target"; return 1; }
+	data=$(printf '{"boot":"%s","source":"%s"}' "$boot" "$1")
+	[ "$(cat "$target" 2>/dev/null)" != "$data" ] || return 0
+	tmp=$(mktemp "$run/.clock-trust.XXXXXXXX") || return 1
+	trap 'rm -f "$tmp"' EXIT
+	printf '%s\n' "$data" >"$tmp" && mv -f "$tmp" "$target"
+)
+
+case "$1" in
+cron) sync_cron "$2" "$3";;
+rtc)
+	trust rtc || exit 1
+	# The early offline RTC runs before modem services. Its first ready
+	# generation performs the deferred evaluation.
+	[ "$(cat "$run/modem" 2>/dev/null)" != ready ] || notify;;
+ready) notify;;
+cell) cell_event;;
+ntp)
+	case "$ACTION" in
+	unsync) trust none || exit 1;;
+	stratum|periodic|step)
+		case "$stratum" in [1-9]|1[0-5]) trust ntp || exit 1;; *) trust none || exit 1;; esac;;
+	*) exit 0;;
+	esac
+	notify;;
+*) exit 2;;
+esac

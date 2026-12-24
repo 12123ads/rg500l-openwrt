@@ -1,0 +1,588 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+'use strict';
+import * as fs from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+const file = '/etc/rgquota', parent = '/etc';
+const run = '/tmp/rg-history', report = run + '/quota-status', syncing = run + '/quota-syncing';
+const dateRE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
+const bootRE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const linkRE = /^ccmni([0-9]|1[0-9]|20)$/;
+const opRE = /^g[1-9][0-9]{0,9}-[0-9a-f]{32}-[0-9a-f]{16}$/;
+const outcomes = ['reserved','queued','sending','done','failed','unknown','cancelled','rejected'];
+const networks = ['none','external','dispatch','claim','owned','pause_failed','drain_failed','release','release_failed'];
+let problem, bus, guard, locked, disk, boot, now, day, cfg, state, netid;
+function fail(reason) { problem = reason; die(reason); }
+function member(value, list) { return index(list, value) >= 0; }
+function decimal(s) { return type(s) == 'string' && !!match(s, /^(0|[1-9][0-9]{0,31})$/); }
+function amount(s) { return decimal(s) && length(s) <= 30; }
+function flag(s) { return member(s, ['1','yes','true','on']); }
+function validNotice(n) {
+	return n == null || (type(n) == 'object' && member(n.status, outcomes) && type(n.receipts) == 'array' &&
+		length(n.receipts) > 0 && type(n.last) == 'int' && n.last >= 0 && n.last < length(n.receipts) &&
+		((n.id == null && n.status == 'rejected') || (type(n.id) == 'string' && match(n.id, opRE))));
+}
+function validPair(pair) {
+	return type(pair) == 'object' && exists(pair, 'warn') && exists(pair, 'limit') &&
+		validNotice(pair.warn) && validNotice(pair.limit);
+}
+function validPlan(p, mode) {
+	return p == null || (type(p) == 'object' && decimal(p.used) && decimal(p.meter) &&
+		(mode == 'once' ? p.period == 'once' : match(p.period ?? '', dateRE)) &&
+		match(p.day ?? '', dateRE) && match(p.boot ?? '', bootRE) && type(p.stamp) == 'int' &&
+		type(p.billing) == 'int' && p.billing >= 1 && p.billing <= 31 &&
+		type(p.clean) == 'bool' && type(p.exempt) == 'bool' &&
+		member(p.gap, ['none','counter','reboot']) && validPair(p));
+}
+function validHistory(v) {
+	if (v.legacy_notice_day != null && !match(v.legacy_notice_day, dateRE)) return false;
+	if (!exists(v, 'monthly_history')) return true; // legacy ledger, active decisions still live in each plan
+	if (type(v.monthly_history) != 'object' || length(keys(v.monthly_history)) > 62) return false;
+	for (let period, pair in v.monthly_history)
+		if (!match(period, dateRE) || !validPair(pair) || type(pair.exempt) != 'bool' ||
+		    !member(pair.gap, ['none','counter','reboot'])) return false;
+	return true;
+}
+function readJSON(path) {
+	let raw = fs.readfile(path);
+	if (raw == null) return null;
+	try { return json(raw); } catch { return null; }
+}
+function loadState() {
+	if (!fs.lstat(file))
+		return { version:1, revision:0, gate:'open', wait_meter:false, net:'none', netboot:boot, netid:0, since:now,
+			active:cfg.mode == 'once' ? 'once' : 'monthly', monthly:null, once:null };
+	disk = fs.readfile(file);
+	let v;
+	try { v = json(disk); } catch { fail('state'); }
+	if (!v || v.version !== 1 || type(v.revision) != 'int' || v.revision < 1 ||
+	    !member(v.gate, ['open','hold']) || type(v.wait_meter) != 'bool' || !member(v.net, networks) ||
+	    !member(v.active, ['monthly','once']) || !match(v.netboot ?? '', bootRE) ||
+	    type(v.netid) != 'int' || v.netid < 0 || v.netid > 0xffffffff ||
+	    type(v.since) != 'int' || v.since < 0 || !exists(v, 'monthly') || !exists(v, 'once') ||
+	    (v.link != null && (!match(v.link.name ?? '', linkRE) || !decimal(v.link.idx))) ||
+	    (v.gate == 'hold' && (!v[v.active] || v[v.active].exempt !== false)) ||
+	    !validPlan(v.monthly, 'monthly') || !validPlan(v.once, 'once') || !validHistory(v)) fail('state');
+	if (v.monthly && !exists(v, 'monthly_history')) {
+		// Only the active pair is known when upgrading a legacy ledger.
+		v.legacy_notice_day = v.monthly.day;
+		v.monthly_history = {};
+	}
+	return v;
+}
+function config() {
+	let u = cursor();
+	// Named UCI packages include saved deltas. Policy consumes committed
+	// files only; a missing file must not fall back to a named package lookup.
+	if (!u.load('/etc/config/rg500l')) {
+		if (fs.lstat('/etc/config/rg500l') || fs.lstat(file)) fail('config');
+		u = null;
+	}
+	let q = u?.get_all('rg500l', 'quota') ?? {};
+	let b = int(u?.get('rg500l','stats','billing_day') ?? '1');
+	let c = { enabled:flag(q.enabled), mode:q.mode ?? 'monthly', bytes:q.bytes ?? '0',
+		warn:q.warn_bytes ?? '0', alert:flag(q.alert), pause:flag(q.pause),
+		number:q.alert_number ?? '', lang:q.alert_lang ?? 'zh',
+		billing:(b >= 1 && b <= 31 ? b : 1),
+		flight:u?.get('rg500l','radio','flight_mode') === '1',
+		send:!member(u?.get('rg500l','mobile','send') ?? '1', ['0','no','false','off']) };
+	for (let name in ['enabled','pause','alert'])
+		if (q[name] != null && !flag(q[name]) && !member(q[name], ['0','no','false','off'])) c.invalid = true;
+	if (c.enabled && (!member(c.mode, ['monthly','once']) || !amount(c.bytes) || c.bytes == '0' ||
+	    !amount(c.warn) || length(c.warn) > length(c.bytes) ||
+	    (length(c.warn) == length(c.bytes) && c.warn > c.bytes) ||
+	    (c.alert && (!match(c.number, /^\+[0-9]{3,15}$/) || !member(c.lang, ['zh','en'])))))
+		c.invalid = true;
+	return c;
+}
+function syncPath(path) {
+	// Only fixed, private paths reach this command.
+	let proc = fs.popen('fsync ' + path + ' 2>/dev/null', 'r');
+	return proc && proc.close() === 0;
+}
+function atomicWrite(path, data, durable) {
+	let tmp = path + '.new', f = fs.open(tmp, 'w', 0600);
+	if (!f) return false;
+	let written = f.write(data), closed = f.close();
+	if (written != length(data) || closed !== true || (durable && !syncPath(tmp)) ||
+	    !fs.rename(tmp, path)) { fs.unlink(tmp); return false; }
+	return !durable || syncPath(parent);
+}
+function save() {
+	let data = sprintf('%J\n', state);
+	if (data == disk) return;
+	state.revision++;
+	data = sprintf('%J\n', state);
+	if (!fs.writefile(syncing, '1') || !atomicWrite(file, data, true) || !fs.unlink(syncing)) fail('storage');
+	disk = data;
+}
+function call(object, method, args) {
+	bus ??= connect(null, 3);
+	return bus ? bus.call(object, method, args ?? {}) : null;
+}
+function projection(p, adjust) {
+	// All variable arguments are decimals, validated dates or fixed labels.
+	// Keep the arithmetic and short-month calendar in history.awk.
+	let vars = { action:'quota', now, day, mode:cfg.mode, billing:cfg.billing,
+		cycle:p?.period ?? '-', seen:p?.day ?? '-', amount:p?.used ?? '0', meter:p?.meter ?? '0',
+		newboot:(p && p.boot != boot ? 1 : 0), clean:(p?.clean ? 1 : 0),
+		limit:cfg.bytes, warn:cfg.warn, adjust:adjust ?? '-', checkpoint:'/etc/rgstats' };
+	let args = [];
+	for (let k, v in vars) push(args, '-v ' + k + '=' + v);
+	let proc = fs.popen('awk ' + join(' ', args) +
+		' -f /usr/libexec/rg500l/history.awk /tmp/rg-history/state 2>/dev/null', 'r');
+	if (!proc) fail('meter');
+	let data = proc.read('all');
+	if (proc.close() !== 0) fail('meter');
+	try { return json(data); } catch { fail('meter'); }
+}
+
+// netifd's notify_proto action 5 changes availability without changing
+// autostart. Unlike an administrative down/up pair it preserves a manual ifdown
+// made before or during suspension. Check both config and the runtime protocol.
+// Numeric ubus IDs prevent a request reaching a newly created interface under
+// the same name. The object ID also invalidates old ownership on netifd restart.
+function wanId() {
+	let proc = fs.popen('ubus -t 3 -v list network.interface.wan 2>/dev/null', 'r');
+	if (!proc) return null;
+	let out = proc.read('all');
+	if (proc.close() !== 0) return null;
+	let id = match(out ?? '', /^'network\.interface\.wan' @([0-9a-f]{8})\n/);
+	return id ? int(id[1], 16) : null;
+}
+function wanStatus() {
+	let w = call(netid, 'status');
+	if (!w || type(w.up) != 'bool' || type(w.available) != 'bool' ||
+	    type(w.pending) != 'bool' || type(w.autostart) != 'bool') return null;
+	return w;
+}
+function capturedLink(w) {
+	if (!match(w.l3_device ?? '', linkRE)) return null;
+	let idx = trim(fs.readfile('/sys/class/net/' + w.l3_device + '/ifindex') ?? '');
+	return decimal(idx) ? { name:w.l3_device, idx } : null;
+}
+function drained(w) {
+	// netifd reports up=false,pending=false during TEARDOWN too. Wait for the
+	// session to finish and for the original CCMNI to go administratively down.
+	if (w.up || w.pending || member(trim(fs.readfile('/tmp/rg500l/wan') ?? ''), ['online','connecting'])) return false;
+	let link = state.link;
+	if (!link) return true;
+	let base = '/sys/class/net/' + link.name;
+	if (!fs.stat(base)) return true;
+	let idx = trim(fs.readfile(base + '/ifindex') ?? '');
+	if (!decimal(idx)) return false;
+	if (idx != link.idx) return true;
+	let flags = trim(fs.readfile(base + '/flags') ?? '');
+	return match(flags, /^0x[0-9a-fA-F]+$/) && !(int(flags,16) & 1);
+}
+function setNet(net) {
+	let id = net == 'none' ? 0 : netid;
+	if (state.net == net && state.netboot == boot && state.netid == id) return;
+	if (net == 'none' || net == 'external') state.link = null;
+	state.net = net; state.netboot = boot; state.netid = id; state.since = now;
+	save();
+}
+// An open decision authorizes only the plan, cutoff and boot actually sampled.
+// A ledger from an older package without cutoff is re-evaluated once.
+function needsSample(v) {
+	if (!cfg.enabled || !cfg.pause) return false;
+	let p = v?.[cfg.mode];
+	return !p || v.active != cfg.mode || p.boot != boot || p.cutoff !== cfg.bytes ||
+		(cfg.mode == 'monthly' && p.billing != cfg.billing);
+}
+function quotaGate(v) {
+	if (v?.gate == 'hold') return 'hold';
+	return v?.wait_meter || needsSample(v) ? 'unknown' : 'open';
+}
+function network(retry) {
+	let hold = quotaGate(state) != 'open' || cfg.flight;
+	if (!hold && state.net == 'none') return 'open';
+	if (state.netboot != boot) setNet('none');
+	let net = state.net;
+	if (!hold && net == 'none') return 'open';
+	netid = wanId();
+	if (netid == null) return 'unavailable';
+	if (state.netid && state.netid != netid) {
+		setNet('none'); net = 'none';
+		if (!hold) return 'open';
+	}
+	let w = wanStatus();
+	if (!w) return 'unavailable';
+	if (w.proto != 'rg500l') { setNet('none'); return 'other_proto'; }
+	let u = cursor();
+	if (!u.load('/etc/config/network') || u.get('network','wan','proto') != 'rg500l') return 'other_proto';
+
+	if (hold) {
+		if (!w.available) {
+			if (!member(net, ['claim','owned','drain_failed','release','release_failed'])) {
+				setNet('external'); return 'external';
+			}
+			if (!drained(w)) {
+				if (now - state.since >= 60) setNet('drain_failed');
+				return state.net == 'drain_failed' ? 'drain_failed' : 'pending';
+			}
+			setNet('owned'); return 'paused';
+		}
+		if (!w.autostart && !w.up && !w.pending) { setNet('none'); return 'armed'; }
+		if (member(net, ['dispatch','claim','owned','pause_failed','drain_failed']) && !retry) {
+			setNet('pause_failed'); return 'pause_failed';
+		}
+		state.link = capturedLink(w);
+		if (w.up && !state.link) return 'unavailable';
+		setNet('dispatch');  // intent alone does not grant release authority
+		let latest = wanStatus();
+		if (!latest) { setNet('pause_failed'); return 'unavailable'; }
+		if (latest.proto != 'rg500l') { setNet('none'); return 'other_proto'; }
+		if (!latest.available) { setNet('external'); return 'external'; }
+		if (latest.up && latest.l3_device != state.link?.name) { setNet('pause_failed'); return 'pause_failed'; }
+		call(netid, 'notify_proto', { action:5, available:false });
+		if (!bus || bus.error()) { setNet('pause_failed'); return 'pause_failed'; }
+		w = wanStatus();
+		if (!w) { setNet('claim'); return 'pending'; }
+		if (w.proto != 'rg500l') { setNet('none'); return 'other_proto'; }
+		if (w.available) { setNet('pause_failed'); return 'pause_failed'; }
+		if (!drained(w)) { setNet('claim'); return 'pending'; }
+		setNet('owned'); return 'paused';
+	}
+
+	if (w.available) { setNet('none'); return 'open'; }
+	if (!member(net, ['claim','owned','drain_failed','release','release_failed'])) {
+		setNet('none');
+		return net == 'external' ? 'external' : 'unknown_owner';
+	}
+	if (member(net, ['release','release_failed']) && !retry) {
+		setNet('release_failed'); return 'release_failed';
+	}
+	setNet('release');
+	// RF and quota mutators converge here. Re-read the committed RF setting
+	// immediately before release; the dialing process independently checks it.
+	let current = cursor(), latest = config();
+	if (!current.load('/etc/config/network') || current.get('network','wan','proto') != 'rg500l') return 'other_proto';
+	cfg.flight = latest.flight;
+	if (cfg.flight) { setNet('owned'); return drained(w) ? 'paused' : 'pending'; }
+	if (latest.invalid || (latest.enabled && latest.pause && (!cfg.enabled || !cfg.pause ||
+	    latest.mode != cfg.mode || latest.bytes !== cfg.bytes || latest.billing != cfg.billing))) {
+		setNet('owned'); return 'pending_config';
+	}
+	w = wanStatus();
+	if (!w) { setNet('release_failed'); return 'unavailable'; }
+	if (w.proto != 'rg500l') { setNet('none'); return 'other_proto'; }
+	if (w.available) { setNet('none'); return 'open'; }
+	// netifd checks its current runtime autostart when availability returns,
+	// preserving an administrator's ifup or ifdown even during suspension.
+	call(netid, 'notify_proto', { action:5, available:true });
+	w = wanStatus();
+	if (w && w.proto == 'rg500l' && w.available) { setNet('none'); return 'open'; }
+	setNet('release_failed'); return 'release_failed';
+}
+
+const smsStates = ['queued','sending','done','failed','unknown','cancelled'];
+const smsErrors = ['invalid','disabled','stale_generation','full','busy','conflict','state','save_failed','not_found'];
+
+// Keep each distinct response (including per-part results) with its time. A
+// repeated queued/busy read on every sample must not keep writing the overlay.
+function remember(n, stage, reply) {
+	let key = sprintf('%J', reply);
+	for (let i = 0; i < length(n.receipts); i++) {
+		let seen = n.receipts[i];
+		if (seen.stage == stage && sprintf('%J', seen.reply) == key) {
+			if (n.last == i) return false;
+			n.last = i; return true;
+		}
+	}
+	n.last = length(n.receipts);
+	push(n.receipts, { stage, at:time(), reply });
+	return true;
+}
+function allAccepted(r) {
+	if (!r || r.status != 'done' || type(r.parts) != 'int' || r.parts < 1 ||
+	    type(r.results) != 'array' || length(r.results) != r.parts) return false;
+	for (let part in r.results) if (part != 'accepted') return false;
+	return true;
+}
+function correctDone(n) {
+	if (n?.status != 'done' || allAccepted(n.receipts[n.last]?.reply)) return false;
+	remember(n, 'status', { error:'invalid_reply' });
+	n.status = 'unknown';
+	return true;
+}
+function smsReply(r, id) {
+	if (!r) return { error:'transport' };
+	if (r.ok !== true) return { error:r.ok === false && member(r.error, smsErrors) ? r.error : 'invalid_reply' };
+	if (r.operation !== id || !member(r.status, smsStates) || type(r.parts) != 'int' || r.parts < 1 ||
+	    type(r.results) != 'array' || length(r.results) > r.parts) return { error:'invalid_reply' };
+	for (let item in r.results)
+		if (!member(item, ['pending','dispatching','accepted','failed','unknown','cancelled'])) return { error:'invalid_reply' };
+	if (r.status == 'done' && !allAccepted(r)) return { error:'invalid_reply' };
+	return { status:r.status, parts:r.parts, results:r.results };
+}
+function notice(p, key, reached) {
+	let n = p[key];
+	if (n) {
+		if (!member(n.status, ['reserved','queued','sending'])) return;
+		let receipt = smsReply(call('rg500l.mobile', 'send_status', { operation:n.id }), n.id);
+		let changed = remember(n, 'status', receipt);
+		let status = receipt.status ?? (member(receipt.error, ['not_found','invalid_reply']) ? 'unknown' : n.status);
+		if (changed || status != n.status) { n.status = status; save(); }
+		return;
+	}
+	if (!reached || !cfg.alert || !cfg.send) return;
+	let g = call('rg500l.mobile', 'send_generation');
+	let nonce = replace(trim(fs.readfile('/proc/sys/kernel/random/uuid') ?? ''), /-/g, '');
+	n = { id:null, status:'rejected', receipts:[], last:0 };
+	p[key] = n;
+	if (!g?.ok || type(g.generation) != 'int' || g.generation < 1 || g.generation > 9999999999 ||
+	    !match(g.boot ?? '', /^[0-9a-f]{32}$/) || !match(nonce, /^[0-9a-f]{32}$/)) {
+		remember(n, 'generation', { error:!g ? 'transport' : member(g.error, smsErrors) ? g.error : 'invalid_reply' });
+		save(); return;
+	}
+	remember(n, 'generation', { generation:g.generation, boot:g.boot, records:g.records, active:g.active, full:g.full });
+	n.id = 'g' + g.generation + '-' + g.boot + '-' + substr(nonce, 0, 16);
+	n.status = 'reserved';
+	save();  // Recovery may only query this ID, never submit again.
+	let msg = cfg.lang == 'en'
+		? (key == 'warn' ? 'RG500L: Cellular usage reached your warning threshold.' : 'RG500L: Cellular usage reached your data allowance.')
+		: (key == 'warn' ? 'RG500L：蜂窝流量已达到提醒阈值。' : 'RG500L：蜂窝流量已达到配额。');
+	let receipt = smsReply(call('rg500l.mobile', 'send', { operation:n.id, number:cfg.number, text:msg, confirm:true }), n.id);
+	remember(n, 'send', receipt);
+	n.status = receipt.status ?? (receipt.error == 'invalid_reply' ? 'unknown' :
+		member(receipt.error, ['transport','state','save_failed']) ? 'reserved' : 'rejected');
+	save();
+}
+function admittedResult(net) {
+	return member(net, ['open','paused','armed','external','pending','checkpoint']);
+}
+function pendingMeter(reason, closing) {
+	state.wait_meter = true;
+	save();
+	let net = closing ? 'checkpoint' : network(false);
+	return { ok:false, enabled:true, mode:cfg.mode, error:reason, network:admittedResult(net) ? 'pending_meter' : net };
+}
+function token(args, mode, period) {
+	if (args.confirm !== true) fail('confirm');
+	if (args.mode !== mode || args.period !== period || args.revision !== state.revision) fail('stale');
+}
+function measured(p, mode) {
+	if (!p) return p;
+	let c = readJSON(report);
+	if (!c || c.boot != boot || c.revision !== state.revision || c.mode != mode || c.period != p.period ||
+	    c.sample < p.stamp || !decimal(c.observed) || !decimal(c.used)) return p;
+	return { ...p, meter:c.observed, used:c.used, stamp:c.sample };
+}
+// A billing-day edit can select any start in the observed calendar month or
+// its predecessor. Earlier periods cannot return: the meter clamps clock
+// rollback. Keep both event records for every still-selectable start, including
+// unknown/rejected operations. Preserve unresolved gaps and exemptions if the
+// administrator returns to that same period. The once plan keeps its own record.
+function monthlyHistory(p, period, observed) {
+	let past = state.monthly_history ?? {};
+	if (p) past[p.period] = { warn:p.warn, limit:p.limit, gap:p.gap, exempt:p.exempt };
+	let current = past[period];
+	delete past[period];
+	if (!current && state.legacy_notice_day && period <= state.legacy_notice_day) {
+		// A paid attempt in this backdated period may already have fallen out
+		// of the old ledger. Suppress automatic backfill with an explicit reason.
+		current = { gap:'none', exempt:false };
+		for (let key in ['warn','limit']) {
+			let suppressed = { id:null, status:'rejected', receipts:[], last:0 };
+			remember(suppressed, 'history', { error:'missing_history' });
+			current[key] = suppressed;
+		}
+	}
+	let year = int(substr(observed, 0, 4)), month = int(substr(observed, 5, 2));
+	let oldest = sprintf('%04d-%02d-01', month == 1 ? year - 1 : year, month == 1 ? 12 : month - 1);
+	for (let start in keys(past)) if (start < oldest || start > observed) delete past[start];
+	if (state.legacy_notice_day && state.legacy_notice_day < oldest) delete state.legacy_notice_day;
+	if (length(keys(past)) > 62) fail('state');
+	state.monthly_history = past;
+	return current;
+}
+function evaluate(method, args, closing) {
+	state = loadState();
+	let before = state.gate, waited = state.wait_meter, retry = method == 'quota_retry', reconcile = method == 'reconcile';
+	// Before releasing a flight-mode hold with an active cutoff, check the
+	// existing meter header. A recently lowered cap or a new period may
+	// supersede the previous decision. Never initiate a sample or SMS here.
+	let unmetered = needsSample(state);
+	let verifyRelease = reconcile && cfg.enabled && cfg.pause && !cfg.flight && state.gate == 'open' &&
+		(unmetered || waited || member(state.net, ['claim','owned','drain_failed','release','release_failed']));
+	if (!cfg.enabled || (reconcile && !verifyRelease)) {
+		// A radio-only transition may commit ownership without a new sample.
+		// Carry the last observed quota high-water into that checkpoint too.
+		state[state.active] = measured(state[state.active], state.active);
+		if (retry) token(args, state.active, state[state.active]?.period ?? '-');
+		else if (!member(method, ['sample','reconcile'])) fail('disabled');
+		if (!cfg.invalid && (!cfg.enabled || !cfg.pause) && (state.gate != 'open' || waited || state[state.active]?.cutoff != null)) {
+			if (state[state.active]) state[state.active].cutoff = null;
+			state.gate = 'open'; state.wait_meter = false; save();
+		}
+		let net = closing ? 'checkpoint' : network(retry);
+		return { ok:admittedResult(net),
+			enabled:cfg.enabled, mode:state.active, period:state[state.active]?.period ?? '-', network:net };
+	}
+	if (verifyRelease) method = 'sample';
+	let p = state[cfg.mode], adjust = null;
+	if (method != 'sample' && args.confirm !== true) fail('confirm');
+	if (method == 'quota_calibrate') {
+		if (!amount(args.used)) fail('invalid');
+		adjust = args.used;
+	}
+	// Between overlay checkpoints use the most recent measured RAM baseline.
+	// A same-boot history reset must not erase already observed quota usage.
+	let m;
+	try { m = projection(measured(p, cfg.mode), adjust); }
+	catch (e) {
+		if (method == 'sample' && (verifyRelease || unmetered) && problem == 'meter')
+			return pendingMeter('meter', closing);
+		// An explicit exemption of the last known, still-owned quota hold
+		// does not require fresh counters. No estimate or new period is claimed.
+		if (problem != 'meter' || method != 'quota_resume' || !p || state.active != cfg.mode || state.gate != 'hold')
+			fail(problem ?? 'meter');
+		token(args, cfg.mode, p.period);
+		p.exempt = true; state.gate = 'open'; state.wait_meter = false; save();
+		let net = network(false);
+		return { ok:admittedResult(net),
+			enabled:true, mode:cfg.mode, period:p.period, exempt:true, gap:p.gap, meter_stale:true, network:net };
+	}
+	if (method != 'sample') token(args, cfg.mode, m.period);
+	if (m.period == '-') {
+		if (method != 'sample') fail('clock');
+		if (cfg.pause) return { ...pendingMeter('clock', closing), clock:m.clock };
+		return { ok:false, error:'clock', enabled:true, mode:cfg.mode, clock:m.clock, network:'unavailable' };
+	}
+	let fresh = !p || p.period != m.period, switched = cfg.mode != state.active;
+	let rebill = p && p.billing != cfg.billing && cfg.mode == 'monthly';
+	if (fresh) {
+		let prior = cfg.mode == 'monthly' ? monthlyHistory(p, m.period, day) : null;
+		if (!(rebill && m.period <= p.day)) p = { exempt:false, gap:'none' };
+		if (prior) {
+			p.exempt = prior.exempt;
+			if (prior.gap != 'none') p.gap = prior.gap;
+		}
+		p.warn = prior?.warn ?? null; p.limit = prior?.limit ?? null;
+	}
+	let cutoff = cfg.pause ? cfg.bytes : null;
+	let commit = fresh || switched || rebill || p.cutoff !== cutoff || !p.boot || p.boot != boot || p.clean != closing ||
+		p.day < day || m.gap != 'none' || method != 'sample' ||
+		(now - p.stamp >= 900 && (m.used !== p.used || m.total !== p.meter));
+	// Older ledgers could record done with missing or contradictory part results.
+	if (correctDone(p.warn)) commit = true;
+	if (correctDone(p.limit)) commit = true;
+	if (adjust != null) { p.gap = 'none'; p.exempt = false; }
+	else if (m.gap != 'none') p.gap = m.gap;
+	if (method == 'quota_resume') p.exempt = true;
+	p.period = m.period; p.used = m.used; p.meter = m.total; p.boot = boot;
+	p.day = m.clock == 'ok' ? day : (p.day ?? '1970-01-01');
+	p.billing = cfg.billing; p.cutoff = cutoff; p.stamp = now; p.clean = closing;
+	state[cfg.mode] = p; state.active = cfg.mode;
+	let complete = p.gap == 'none';
+	state.gate = cfg.pause && !p.exempt && (!complete || m.over) ? 'hold' : 'open';
+	state.wait_meter = false;
+	if (commit || before != state.gate || waited) save();
+	let net = closing ? 'checkpoint' : network(retry);
+	if (!closing && !reconcile) { notice(p, 'warn', complete && m.warning); notice(p, 'limit', complete && m.over); }
+	return { ok:admittedResult(net),
+		enabled:true, mode:cfg.mode, period:m.period, observed:m.total, used:m.used, remaining:complete ? m.remaining : null, bytes:cfg.bytes,
+		warn_bytes:cfg.warn, over:complete ? m.over : null, warning:complete ? m.warning : null, clock:m.clock, gap:p.gap, exempt:p.exempt,
+		gate:state.gate, network:net, pause:cfg.pause, alert:cfg.alert, send_allowed:cfg.send,
+		warn_event:p.warn, limit_event:p.limit, warn_notice:p.warn?.status ?? '', limit_notice:p.limit?.status ?? '' };
+}
+
+function execute(method) {
+	cfg = config();
+	if (cfg.invalid && !(cfg.flight && member(method, ['sample','refresh','reconcile']))) fail('config');
+	if (!cfg.enabled && !cfg.flight && !fs.lstat(file)) {
+		if (!member(method, ['sample','refresh','quota','reconcile'])) fail('disabled');
+		return { ok:true, enabled:false, quota_gate:'open', flight_mode:0, gate:'open', network:'open' };
+	}
+	let sampled = method == 'sample' ? ARGV[2] : split(trim(fs.readfile('/proc/uptime') ?? ''), '.')[0];
+	if (!decimal(sampled) || length(sampled) > 12) fail('meter');
+	now = int(sampled);
+	boot = trim(fs.readfile('/proc/sys/kernel/random/boot_id') ?? '');
+	if (!match(boot, bootRE)) fail('meter');
+	if (method == 'quota') {
+		let data = readJSON(report);
+		if (fs.lstat(syncing)) fail('storage');
+		if (fs.lstat(file)) state = loadState();
+		if (!data || data.boot != boot || data.enabled != cfg.enabled || data.flight_mode !== (cfg.flight ? 1 : 0) ||
+		    (state && !data.error && data.revision != state.revision) ||
+		    (cfg.enabled && !data.error && !data.meter_stale && (data.mode != cfg.mode || data.bytes !== cfg.bytes ||
+		     data.warn_bytes !== cfg.warn || data.pause !== cfg.pause || data.alert !== cfg.alert || data.send_allowed !== cfg.send)))
+			return { ok:false, enabled:cfg.enabled, error:'waiting', quota_gate:quotaGate(state),
+				flight_mode:cfg.flight ? 1 : 0, gate:(quotaGate(state) != 'open' || cfg.flight ? 'hold' : 'open') };
+		if (now < data.sample || now - data.sample > 90 || data.meter_stale) { data.ok = false; data.error = 'meter'; }
+		if (data.error == 'meter' && state) {
+			data.quota_gate = quotaGate(state); data.mode = state.active;
+			data.period = state[state.active]?.period; data.revision = state.revision;
+		}
+		if (correctDone(data.warn_event)) data.warn_notice = 'unknown';
+		if (correctDone(data.limit_event)) data.limit_notice = 'unknown';
+		return data;
+	}
+	let args = {};
+	if (method == 'sample') day = ARGV[1];
+	else {
+		if (!member(method, ['refresh','reconcile'])) {
+			try { args = json(fs.stdin.read('line')); } catch { fail('invalid'); }
+			if (type(args) != 'object') fail('invalid');
+		}
+		let t = localtime();
+		day = sprintf('%04d-%02d-%02d', t.year, t.mon, t.mday);
+	}
+	if (!match(day ?? '', dateRE)) fail('clock');
+	// RPCs and the sampler share one RAM lock. A busy request has made no change.
+	fs.mkdir(run, 0700);
+	guard = fs.open(run + '/quota.lock', 'a', 0600);
+	locked = guard && guard.lock('xn');
+	if (!locked) fail('busy');
+	cfg = config();
+	// A previous writer may have been interrupted between rename and directory
+	// fsync. Establish a durable baseline before declaring success or acting.
+	if (fs.lstat(syncing) && ((fs.lstat(file) && !syncPath(file)) || !syncPath(parent) || !fs.unlink(syncing)))
+		fail('storage');
+	if (cfg.invalid && !(cfg.flight && member(method, ['sample','refresh','reconcile']))) fail('config');
+	let result = evaluate(cfg.invalid ? 'reconcile' : method == 'refresh' ? 'sample' : method,
+		args, method == 'sample' && ARGV[3] == '1');
+	if (cfg.invalid) { result.ok = false; result.error = 'config'; }
+	result.quota_gate = quotaGate(state);
+	result.flight_mode = cfg.flight ? 1 : 0;
+	result.gate = result.quota_gate != 'open' || cfg.flight ? 'hold' : 'open';
+	if (method == 'reconcile')
+		return { ok:result.ok, quota_gate:result.quota_gate, flight_mode:result.flight_mode,
+			gate:result.gate, network:result.network, ...(result.error ? { error:result.error } : {}) };
+	result.boot = boot; result.sample = now; result.revision = state.revision;
+	if (!atomicWrite(report, sprintf('%J\n', result), false)) fail('storage');
+	return result;
+}
+let method = ARGV[0], result;
+if (method == 'dial') {
+	try {
+		cfg = config();
+		if (cfg.flight) { print('RG_FLIGHT_HOLD\n'); exit(2); }
+		if (fs.lstat(syncing) || (cfg.enabled && cfg.pause && cfg.invalid)) fail('state');
+		if (cfg.enabled && cfg.pause) boot = trim(fs.readfile('/proc/sys/kernel/random/boot_id') ?? '');
+		let v = fs.lstat(file) ? loadState() : null, gate = quotaGate(v);
+		if (gate == 'open') exit(0);
+		if (gate == 'unknown') print('RG_QUOTA_WAIT\n');
+		else print(v[v.active].gap == 'none' ? 'RG_QUOTA_HOLD\n' : 'RG_QUOTA_GAP\n');
+		exit(1);
+	} catch { print('RG_POLICY_STATE\n'); exit(1); }
+}
+if (!member(method, ['sample','refresh','reconcile','quota','quota_calibrate','quota_resume','quota_retry'])) exit(2);
+try { result = execute(method); }
+catch (e) {
+	let gate = cfg && state && !member(problem, ['storage','state','config']) ? quotaGate(state) : 'unknown';
+	result = { ok:false, error:problem ?? 'state', enabled:cfg?.enabled ?? false, quota_gate:gate,
+		flight_mode:cfg ? (cfg.flight ? 1 : 0) : null,
+		gate:(cfg?.flight || (gate == 'unknown' && cfg?.enabled && cfg.pause) ? 'hold' : gate), network:'unavailable' };
+	if (locked && member(result.error, ['storage','state','config','meter','clock'])) {
+		result.boot = boot; result.sample = now; result.mode = cfg?.mode;
+		result.bytes = cfg?.bytes; result.warn_bytes = cfg?.warn;
+		atomicWrite(report, sprintf('%J\n', result), false);
+	}
+}
+if (guard) guard.close();
+printf('%J\n', result);
+if (member(method, ['reconcile','refresh']) && !result.ok) exit(1);

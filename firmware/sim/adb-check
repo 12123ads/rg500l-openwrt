@@ -14,7 +14,9 @@ echo 02:00:00:00:00:01 >/etc/rg500l/usb0
 echo 02:00:00:00:00:02 >/etc/rg500l/host
 . /etc/init.d/rg-usb
 # Run the command supplied to procd directly. Exercise both ACM settings.
-uci() { echo "$at"; }
+uci() {
+    case "$3" in rg_ports.usb.mode) echo ecm;; rg_ports.usb.at) echo "$serial_port";; *) return 1;; esac
+}
 procd_open_instance() { :; }
 procd_set_param() {
     if [ "$1" = command ]; then
@@ -43,12 +45,12 @@ ecm() {
     echo RG-ECM-DATA
 }
 
-at=0
-if grep -qw rg_at=1 /proc/cmdline; then at=1; fi
+serial_port=0
+if grep -qw rg_at=1 /proc/cmdline; then serial_port=1; fi
 start_service
 base=/sys/kernel/config/usb_gadget/rg
 ecm
-[ "$at" = 0 ] || test -L "$base/configs/c.1/acm.GS0"
+[ "$serial_port" = 0 ] || test -L "$base/configs/c.1/acm.GS0"
 cat /sys/class/udc/dummy_udc.0/current_speed
 test -L "$base/configs/c.1/ffs.adb"
 # The only ADB server in this VM is started below, on loopback.
@@ -69,7 +71,7 @@ wait "$worker" || :
 [ ! -L "$base/configs/c.1/ffs.adb" ]
 [ "$(cat "$base/UDC")" = dummy_udc.0 ]
 ecm
-/usr/libexec/rg-adb dummy_udc.0 &
+/usr/libexec/rg-adb dummy_udc.0 ecm "$serial_port" 1 &
 worker=$!
 # A second host identity must not depend on the first client's keys.
 export HOME=/tmp/host2

@@ -1,0 +1,1155 @@
+--- a/drivers/mtd/nand/ecc-mtk.c
++++ b/drivers/mtd/nand/ecc-mtk.c
+@@ -53,6 +53,7 @@
+ 	u8 ecc_mode_shift;
+ 	u32 parity_bits;
+ 	int pg_irq_sel;
++	bool mt6880_init;
+ };
+ 
+ struct mtk_ecc {
+@@ -261,6 +262,9 @@
+ 
+ 	mtk_ecc_wait_idle(ecc, ECC_DECODE);
+ 	writel(ECC_OP_DISABLE, ecc->regs + ECC_DECCON);
++	/* MT6880 nfiecc_init sets bit 0 at 0x21c after disabling both engines. */
++	if (ecc->caps->mt6880_init)
++		writel(BIT(0), ecc->regs + 0x21c);
+ }
+ 
+ static struct mtk_ecc *mtk_ecc_get(struct device_node *np)
+@@ -326,7 +330,7 @@
+ 		return ret;
+ 	}
+ 
+-	if (config->mode != ECC_NFI_MODE || op != ECC_ENCODE) {
++	if (!ecc->caps->mt6880_init && (config->mode != ECC_NFI_MODE || op != ECC_ENCODE)) {
+ 		init_completion(&ecc->done);
+ 		reg_val = ECC_IRQ_EN;
+ 		/*
+@@ -381,6 +385,19 @@
+ {
+ 	int ret;
+ 
++	/* NFI encoding has no completion IRQ. Check idle before PAGEPROG. */
++	if (ecc->caps->mt6880_init && op == ECC_ENCODE)
++		return mtk_ecc_wait_idle(ecc, op);
++
++	if (ecc->caps->mt6880_init && op == ECC_DECODE) {
++		u32 done;
++		ret = readl_poll_timeout_atomic(ecc->regs + ecc->caps->ecc_regs[ECC_DECDONE],
++						done, done & ecc->sectors, 1, 20000);
++		if (ret)
++			dev_err(ecc->dev, "ECC PIO timeout: done=%x mask=%x cfg=%x\n",
++				done, ecc->sectors, readl(ecc->regs + ECC_DECCNFG));
++		return ret;
++	}
+ 	ret = wait_for_completion_timeout(&ecc->done, msecs_to_jiffies(500));
+ 	if (!ret) {
+ 		dev_err(ecc->dev, "%s timeout - interrupt did not arrive)\n",
+@@ -510,8 +527,24 @@
+ 	.pg_irq_sel = 1,
+ };
+ 
++static const struct mtk_ecc_caps mtk_ecc_caps_mt6880 = {
++	.err_mask = GENMASK(4, 0),
++	.err_shift = 8,
++	.ecc_strength = ecc_strength_mt7986,
++	.ecc_regs = mt2712_ecc_regs,
++	.num_ecc_strength = ARRAY_SIZE(ecc_strength_mt7986),
++	.ecc_mode_shift = 5,
++	.parity_bits = 14,
++	.pg_irq_sel = 1,
++	.mt6880_init = true,
++};
++
+ static const struct of_device_id mtk_ecc_dt_match[] = {
+ 	{
++		.compatible = "mediatek,mt6880-ecc",
++		.data = &mtk_ecc_caps_mt6880,
++	},
++	{
+ 		.compatible = "mediatek,mt2701-ecc",
+ 		.data = &mtk_ecc_caps_mt2701,
+ 	}, {
+--- a/drivers/mtd/nand/raw/mtk_nand.c
++++ b/drivers/mtd/nand/raw/mtk_nand.c
+@@ -14,8 +14,11 @@
+ #include <linux/mtd/rawnand.h>
+ #include <linux/mtd/mtd.h>
+ #include <linux/module.h>
++#include <linux/init.h>
++#include <linux/ctype.h>
+ #include <linux/iopoll.h>
+ #include <linux/of.h>
++#include <linux/sizes.h>
+ #include <linux/mtd/nand-ecc-mtk.h>
+ 
+ /* NAND controller register definition */
+@@ -105,6 +108,7 @@
+ 	u8 nfi_clk_div;
+ 	u8 max_sector;
+ 	u32 max_sector_size;
++	bool mt6880_layout;
+ };
+ 
+ struct mtk_nfc_bad_mark_ctl {
+@@ -128,6 +132,10 @@
+ 	struct mtk_nfc_bad_mark_ctl bad_mark;
+ 	struct mtk_nfc_fdm fdm;
+ 	u32 spare_per_sector;
++	bool ubi;
++	bool io_failed;
++	int (*write_oob)(struct mtd_info *, loff_t, struct mtd_oob_ops *);
++	int (*erase)(struct mtd_info *, struct erase_info *);
+ 
+ 	int nsels;
+ 	u8 sels[] __counted_by(nsels);
+@@ -255,7 +263,7 @@
+ 	return readb_relaxed(nfc->regs + reg);
+ }
+ 
+-static void mtk_nfc_hw_reset(struct mtk_nfc *nfc)
++static int mtk_nfc_hw_reset(struct mtk_nfc *nfc)
+ {
+ 	struct device *dev = nfc->dev;
+ 	u32 val;
+@@ -266,7 +274,7 @@
+ 
+ 	/* wait for the master to finish the last transaction */
+ 	ret = readl_poll_timeout(nfc->regs + NFI_MASTER_STA, val,
+-				 !(val & MASTER_STA_MASK), 50,
++				 !(val & (nfc->caps->mt6880_layout ? GENMASK(1, 0) : MASTER_STA_MASK)), 50,
+ 				 MTK_RESET_TIMEOUT);
+ 	if (ret)
+ 		dev_warn(dev, "master active in reset [0x%x] = 0x%x\n",
+@@ -275,6 +283,8 @@
+ 	/* ensure any status register affected by the NFI master is reset */
+ 	nfi_writel(nfc, CON_FIFO_FLUSH | CON_NFI_RST, NFI_CON);
+ 	nfi_writew(nfc, STAR_DE, NFI_STRDATA);
++
++	return ret;
+ }
+ 
+ static int mtk_nfc_send_command(struct mtk_nfc *nfc, u8 command)
+@@ -386,7 +396,7 @@
+ 	return 0;
+ }
+ 
+-static inline void mtk_nfc_wait_ioready(struct mtk_nfc *nfc)
++static inline int mtk_nfc_wait_ioready(struct mtk_nfc *nfc)
+ {
+ 	int rc;
+ 	u8 val;
+@@ -395,9 +405,10 @@
+ 				       val & PIO_DI_RDY, 10, MTK_TIMEOUT);
+ 	if (rc < 0)
+ 		dev_err(nfc->dev, "data not ready\n");
++	return rc;
+ }
+ 
+-static inline u8 mtk_nfc_read_byte(struct nand_chip *chip)
++static inline int mtk_nfc_read_byte(struct nand_chip *chip)
+ {
+ 	struct mtk_nfc *nfc = nand_get_controller_data(chip);
+ 	u32 reg;
+@@ -420,17 +431,23 @@
+ 		nfi_writew(nfc, STAR_EN, NFI_STRDATA);
+ 	}
+ 
+-	mtk_nfc_wait_ioready(nfc);
++	if (mtk_nfc_wait_ioready(nfc) && nfc->caps->mt6880_layout)
++		return -ETIMEDOUT;
+ 
+ 	return nfi_readb(nfc, NFI_DATAR);
+ }
+ 
+-static void mtk_nfc_read_buf(struct nand_chip *chip, u8 *buf, int len)
++static int mtk_nfc_read_buf(struct nand_chip *chip, u8 *buf, int len)
+ {
+-	int i;
++	int i, val;
+ 
+-	for (i = 0; i < len; i++)
+-		buf[i] = mtk_nfc_read_byte(chip);
++	for (i = 0; i < len; i++) {
++		val = mtk_nfc_read_byte(chip);
++		if (val < 0)
++			return val;
++		buf[i] = val;
++	}
++	return 0;
+ }
+ 
+ static void mtk_nfc_write_byte(struct nand_chip *chip, u8 byte)
+@@ -468,19 +485,22 @@
+ 	struct mtk_nfc *nfc = nand_get_controller_data(chip);
+ 	unsigned int i;
+ 	u32 status;
++	int ret;
+ 
+ 	switch (instr->type) {
+ 	case NAND_OP_CMD_INSTR:
+-		mtk_nfc_send_command(nfc, instr->ctx.cmd.opcode);
+-		return 0;
++		ret = mtk_nfc_send_command(nfc, instr->ctx.cmd.opcode);
++		return nfc->caps->mt6880_layout ? ret : 0;
+ 	case NAND_OP_ADDR_INSTR:
+-		for (i = 0; i < instr->ctx.addr.naddrs; i++)
+-			mtk_nfc_send_address(nfc, instr->ctx.addr.addrs[i]);
++		for (i = 0; i < instr->ctx.addr.naddrs; i++) {
++			ret = mtk_nfc_send_address(nfc, instr->ctx.addr.addrs[i]);
++			if (ret && nfc->caps->mt6880_layout)
++				return ret;
++		}
+ 		return 0;
+ 	case NAND_OP_DATA_IN_INSTR:
+-		mtk_nfc_read_buf(chip, instr->ctx.data.buf.in,
+-				 instr->ctx.data.len);
+-		return 0;
++		return mtk_nfc_read_buf(chip, instr->ctx.data.buf.in,
++					instr->ctx.data.len);
+ 	case NAND_OP_DATA_OUT_INSTR:
+ 		mtk_nfc_write_buf(chip, instr->ctx.data.buf.out,
+ 				  instr->ctx.data.len);
+@@ -506,18 +526,167 @@
+ 	nfi_writel(nfc, mtk_nand->sels[cs], NFI_CSEL);
+ }
+ 
++/* Absolute chip offsets from the verified AB256 table, never from DT. */
++struct mt6880_partition {
++	const char *name;
++	u64 start, end; /* exclusive end */
++	bool writable;
++};
++
++static const struct mt6880_partition mt6880_parts[] = {
++#include "rg500l-parts.h"
++};
++static_assert(ARRAY_SIZE(mt6880_parts) == 50);
++
++#define RG_MISC		3
++
++/* Check before splitting requests, and again before issuing bus cycles. */
++static bool mt6880_resident_range(u64 start, u64 len)
++{
++	unsigned int i;
++
++	if (!len || !IS_ALIGNED(start, SZ_4K) || !IS_ALIGNED(len, SZ_4K))
++		return false;
++
++	for (i = 0; i < ARRAY_SIZE(mt6880_parts); i++) {
++		const struct mt6880_partition *part = &mt6880_parts[i];
++
++		if (start >= part->start && start < part->end)
++			return part->writable && len <= part->end - start;
++	}
++	return false;
++}
++
++static bool mt6880_ubi_page_allowed(unsigned int page)
++{
++	return mt6880_resident_range((u64)page * SZ_4K, SZ_4K);
++}
++
++static bool mt6880_ubi_erase_page(unsigned int page)
++{
++	return IS_ALIGNED(page, SZ_256K / SZ_4K) &&
++	       mt6880_resident_range((u64)page * SZ_4K, SZ_256K);
++}
++
++/* Called under the NAND lock, immediately before a bus sequence. */
++static bool mt6880_ubi_target_ok(struct nand_chip *chip)
++{
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++
++	return priv->ubi && !(chip->options & NAND_ROM) &&
++	       !chip->cur_cs && !priv->sels[0];
++}
++
++/*
++ * No program commands (even standalone confirms), feature writes or vendor
++ * opcodes via exec_op. Check the entire operation before issuing any cycles.
++ * Only accept the exact 6.18 nand_erase_op form. Reconstruct the address
++ * locally instead of passing a caller's instruction stream to hardware.
++ */
++static int mt6880_check_op(const struct nand_operation *op, bool unlocked,
++			   int *erase_page)
++{
++	const struct nand_op_instr *in = op->instrs;
++	const u8 *addr;
++	unsigned int i;
++
++	if (erase_page)
++		*erase_page = -1;
++	if (!in || !op->ninstrs)
++		return -EINVAL;
++
++	if (op->deassert_wp) {
++		int page;
++
++		if (!unlocked || op->cs || op->ninstrs != 4 ||
++		    in[0].type != NAND_OP_CMD_INSTR ||
++		    in[0].ctx.cmd.opcode != NAND_CMD_ERASE1 ||
++		    in[1].type != NAND_OP_ADDR_INSTR ||
++		    in[1].ctx.addr.naddrs != 3 ||
++		    in[2].type != NAND_OP_CMD_INSTR ||
++		    in[2].ctx.cmd.opcode != NAND_CMD_ERASE2 ||
++		    in[3].type != NAND_OP_WAITRDY_INSTR)
++			return -EROFS;
++
++		addr = in[1].ctx.addr.addrs;
++		if (!addr)
++			return -EROFS;
++		page = addr[0] | addr[1] << 8 | addr[2] << 16;
++		if (!mt6880_ubi_erase_page(page))
++			return -EROFS;
++		if (erase_page)
++			*erase_page = page;
++		return 0;
++	}
++
++	for (i = 0; i < op->ninstrs; i++) {
++		switch (in[i].type) {
++		case NAND_OP_CMD_INSTR:
++			switch (in[i].ctx.cmd.opcode) {
++			case NAND_CMD_READ0:
++			case NAND_CMD_READSTART:
++			case NAND_CMD_READID:
++			case NAND_CMD_STATUS:
++			case NAND_CMD_RESET:
++			case NAND_CMD_PARAM:
++			case NAND_CMD_GET_FEATURES:
++			case NAND_CMD_RNDOUT:
++			case NAND_CMD_RNDOUTSTART:
++				break;
++			default:
++				return -EOPNOTSUPP;
++			}
++			break;
++		case NAND_OP_ADDR_INSTR:
++		case NAND_OP_DATA_IN_INSTR:
++		case NAND_OP_WAITRDY_INSTR:
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++	}
++	return 0;
++}
++
++/* The BBT scan can absorb I/O errors. Never unlock after such an error. */
++static void mt6880_io_error(struct nand_chip *chip)
++{
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++
++	priv->io_failed = true;
++	priv->ubi = false;
++	chip->options |= NAND_ROM;
++}
++
++static int mt6880_guarded_op(struct nand_chip *chip, int page, const u8 *buf);
++
+ static int mtk_nfc_exec_op(struct nand_chip *chip,
+ 			   const struct nand_operation *op,
+ 			   bool check_only)
+ {
+ 	struct mtk_nfc *nfc = nand_get_controller_data(chip);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
+ 	unsigned int i;
++	int page = -1;
+ 	int ret = 0;
+ 
++	if (nfc->caps->mt6880_layout) {
++		if (op->cs >= priv->nsels)
++			return -EINVAL;
++		ret = mt6880_check_op(op, priv->ubi, &page);
++		if (ret || check_only)
++			return ret;
++		if (op->deassert_wp)
++			return mt6880_guarded_op(chip, page, NULL);
++	}
+ 	if (check_only)
+ 		return 0;
+ 
+-	mtk_nfc_hw_reset(nfc);
++	ret = mtk_nfc_hw_reset(nfc);
++	if (ret && nfc->caps->mt6880_layout) {
++		mt6880_io_error(chip);
++		return ret;
++	}
+ 	nfi_writew(nfc, CNFG_OP_CUST, NFI_CNFG);
+ 	mtk_nfc_select_target(chip, op->cs);
+ 
+@@ -527,6 +696,8 @@
+ 			break;
+ 	}
+ 
++	if (ret && nfc->caps->mt6880_layout)
++		mt6880_io_error(chip);
+ 	return ret;
+ }
+ 
+@@ -771,6 +942,139 @@
+ 	}
+ }
+ 
++/* SEQIN and the five address cycles are complete. Never start AP DMA. */
++static int mt6880_write_pio(struct nand_chip *chip, const u8 *buf)
++{
++	struct mtk_nfc *nfc = nand_get_controller_data(chip);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	ktime_t deadline;
++	u32 val;
++	unsigned int i;
++	int ret;
++
++	nfi_writel(nfc, CNFG_OP_CUST | CNFG_AUTO_FMT_EN | CNFG_HW_ECC_EN, NFI_CNFG);
++	nfc->ecc_cfg.mode = ECC_NFI_MODE;
++	nfc->ecc_cfg.op = ECC_ENCODE;
++	nfc->ecc_cfg.sectors = chip->ecc.steps;
++	ret = mtk_ecc_enable(nfc->ecc, &nfc->ecc_cfg);
++	if (ret)
++		goto out;
++
++	/* Preserve the physical BBM even when the data byte there is zero. */
++	memset(chip->oob_poi, 0xff, mtd->oobsize);
++	memcpy(nfc->buffer, buf, mtd->writesize);
++	priv->bad_mark.bm_swap(mtd, nfc->buffer, 0);
++	mtk_nfc_write_fdm(chip);
++	chip->oob_poi[0] = 0xff;
++
++	/* Also cap the page as a whole if every FIFO word is slow. */
++	deadline = ktime_add_us(ktime_get(), MTK_TIMEOUT);
++	nfi_writel(nfc, (chip->ecc.steps << CON_SEC_SHIFT) | CON_BWR, NFI_CON);
++	nfi_writel(nfc, STAR_EN, NFI_STRDATA);
++	for (i = 0; i < mtd->writesize; i += sizeof(val)) {
++		ret = readl_poll_timeout_atomic(nfc->regs + NFI_PIO_DIRDY, val,
++						val & PIO_DI_RDY, 0, 20000);
++		if (ret)
++			goto disable;
++		if (ktime_after(ktime_get(), deadline)) {
++			ret = -ETIMEDOUT;
++			goto disable;
++		}
++		memcpy(&val, nfc->buffer + i, sizeof(val));
++		nfi_writel(nfc, val, NFI_DATAW);
++	}
++
++	ret = readl_poll_timeout(nfc->regs + NFI_ADDRCNTR, val,
++				 ADDRCNTR_SEC(val) == chip->ecc.steps, 10, MTK_TIMEOUT);
++	if (!ret)
++		ret = mtk_ecc_wait_done(nfc->ecc, ECC_ENCODE);
++disable:
++	nfi_writel(nfc, STAR_DE, NFI_STRDATA);
++	nfi_writel(nfc, 0, NFI_CON);
++	mtk_ecc_disable(nfc->ecc);
++out:
++	nfi_writel(nfc, CNFG_OP_CUST, NFI_CNFG);
++	return ret;
++}
++
++static int mt6880_status(struct nand_chip *chip)
++{
++	u8 status;
++	int ret;
++
++	ret = nand_status_op(chip, &status);
++	if (ret)
++		return ret;
++	if (!(status & NAND_STATUS_READY) || !(status & NAND_STATUS_WP) ||
++	    (status & NAND_STATUS_FAIL))
++		return -EIO;
++	return 0;
++}
++
++/*
++ * The only destructive bus sequences. NULL means erase. NAND core holds
++ * the controller lock throughout. No pending program state across calls.
++ */
++static int mt6880_guarded_op(struct nand_chip *chip, int page, const u8 *buf)
++{
++	struct mtk_nfc *nfc = nand_get_controller_data(chip);
++	u8 addr[] = { 0, 0, page, page >> 8, page >> 16 };
++	u32 val;
++	unsigned int i;
++	int ret;
++
++	if (!mt6880_ubi_target_ok(chip) ||
++	    (buf ? !mt6880_ubi_page_allowed(page) :
++		   !mt6880_ubi_erase_page(page)))
++		return -EROFS;
++
++	ret = mt6880_status(chip);
++	if (ret)
++		goto fail;
++	ret = mtk_nfc_hw_reset(nfc);
++	if (ret)
++		goto fail;
++	nfi_writew(nfc, CNFG_OP_CUST, NFI_CNFG);
++	ret = mtk_nfc_hw_runtime_config(nand_to_mtd(chip));
++	if (ret)
++		goto fail;
++	nfi_writel(nfc, 0, NFI_CSEL);
++	ret = mtk_nfc_send_command(nfc, buf ? NAND_CMD_SEQIN : NAND_CMD_ERASE1);
++	if (ret)
++		goto fail;
++	for (i = buf ? 0 : 2; i < ARRAY_SIZE(addr); i++) {
++		ret = mtk_nfc_send_address(nfc, addr[i]);
++		if (ret)
++			goto fail;
++	}
++
++	if (buf) {
++		udelay(1); /* tADL */
++		ret = mt6880_write_pio(chip, buf);
++		if (ret)
++			goto fail;
++	}
++
++	ret = mtk_nfc_send_command(nfc, buf ? NAND_CMD_PAGEPROG : NAND_CMD_ERASE2);
++	if (ret)
++		goto fail;
++	udelay(1); /* tWB before sampling R/B */
++	ret = readl_poll_timeout(nfc->regs + NFI_STA, val, !(val & STA_BUSY),
++				 10, MTK_TIMEOUT);
++	if (ret)
++		goto fail;
++	ret = mt6880_status(chip);
++	if (!ret)
++		return 0;
++fail:
++	/* Abort any pending SEQIN, and refuse further writes until reprobe. */
++	mt6880_io_error(chip);
++	dev_err(nfc->dev, "guarded operation failed (%d), writes disabled\n", ret);
++	nand_reset_op(chip);
++	return ret;
++}
++
+ static int mtk_nfc_do_write_page(struct mtd_info *mtd, struct nand_chip *chip,
+ 				 const u8 *buf, int page, int len)
+ {
+@@ -832,6 +1136,10 @@
+ 	u32 reg;
+ 	int ret;
+ 
++	/* The legacy DMA path must never drive MT6880. */
++	if (nfc->caps->mt6880_layout)
++		return -EROFS;
++
+ 	mtk_nfc_select_target(chip, chip->cur_cs);
+ 	nand_prog_page_begin_op(chip, page, 0, NULL, 0);
+ 
+@@ -877,6 +1185,14 @@
+ static int mtk_nfc_write_page_hwecc(struct nand_chip *chip, const u8 *buf,
+ 				    int oob_on, int page)
+ {
++	struct mtk_nfc *nfc = nand_get_controller_data(chip);
++
++	if (nfc->caps->mt6880_layout) {
++		if (!buf || oob_on)
++			return -EROFS;
++		return mt6880_guarded_op(chip, page, buf);
++	}
++
+ 	return mtk_nfc_write_page(nand_to_mtd(chip), chip, buf, page, 0);
+ }
+ 
+@@ -886,6 +1202,9 @@
+ 	struct mtd_info *mtd = nand_to_mtd(chip);
+ 	struct mtk_nfc *nfc = nand_get_controller_data(chip);
+ 
++	if (nfc->caps->mt6880_layout)
++		return -EROFS;
++
+ 	mtk_nfc_format_page(mtd, buf);
+ 	return mtk_nfc_write_page(mtd, chip, nfc->buffer, pg, 1);
+ }
+@@ -898,6 +1217,9 @@
+ 	struct mtk_nfc *nfc = nand_get_controller_data(chip);
+ 	int ret;
+ 
++	if (nfc->caps->mt6880_layout)
++		return -EROFS;
++
+ 	ret = mtk_nfc_format_subpage(mtd, offset, data_len, buf);
+ 	if (ret < 0)
+ 		return ret;
+@@ -936,6 +1258,56 @@
+ 	return stats.bitflips;
+ }
+ 
++/* MT6880: use the FIFO instead of starting a DMA transaction on the AP bus. */
++static int mt6880_read_pio(struct mtd_info *mtd, struct nand_chip *chip, u8 *buf,
++			  unsigned int start, unsigned int sectors, int len, int raw)
++{
++	struct mtk_nfc *nfc = nand_get_controller_data(chip);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++	u32 cfg = CNFG_OP_CUST | CNFG_READ_EN, val;
++	int i, ret;
++
++	if (!raw) {
++		cfg |= CNFG_AUTO_FMT_EN | CNFG_HW_ECC_EN;
++		nfc->ecc_cfg.mode = ECC_NFI_MODE;
++		nfc->ecc_cfg.sectors = sectors;
++		nfc->ecc_cfg.op = ECC_DECODE;
++		ret = mtk_ecc_enable(nfc->ecc, &nfc->ecc_cfg);
++		if (ret)
++			return ret;
++	}
++	nfi_writel(nfc, cfg, NFI_CNFG);
++	nfi_writel(nfc, (sectors << CON_SEC_SHIFT) | CON_BRD, NFI_CON);
++	nfi_writel(nfc, STAR_EN, NFI_STRDATA);
++	for (i = 0; i < len; i += 4) {
++		ret = readl_poll_timeout_atomic(nfc->regs + NFI_PIO_DIRDY,
++						val, val & PIO_DI_RDY, 0, 20000);
++		if (ret) {
++			dev_err(nfc->dev, "PIO timeout raw=%d i=%d cnt=%x status=%x\n",
++				raw, i, nfi_readl(nfc, NFI_ADDRCNTR), nfi_readl(nfc, NFI_STA));
++			break;
++		}
++		val = nfi_readl(nfc, NFI_DATAR);
++		memcpy(buf + i, &val, sizeof(val));
++	}
++	if (raw)
++		dev_info_once(nfc->dev, "BBT PIO test: %4ph\n", buf);
++	if (!raw) {
++		if (!ret)
++			ret = mtk_ecc_wait_done(nfc->ecc, ECC_DECODE);
++		if (!ret) {
++			ret = mtk_nfc_update_ecc_stats(mtd, buf, start, sectors);
++			mtk_nfc_read_fdm(chip, start, sectors);
++			if (priv->bad_mark.sec >= start && priv->bad_mark.sec < start + sectors)
++				priv->bad_mark.bm_swap(mtd, buf - start * chip->ecc.size, 0);
++		}
++		mtk_ecc_disable(nfc->ecc);
++	}
++	nfi_writel(nfc, 0, NFI_CNFG);
++	nfi_writel(nfc, 0, NFI_CON);
++	return ret;
++}
++
+ static int mtk_nfc_read_subpage(struct mtd_info *mtd, struct nand_chip *chip,
+ 				u32 data_offs, u32 readlen,
+ 				u8 *bufpoi, int page, int raw)
+@@ -960,7 +1332,15 @@
+ 	len = sectors * chip->ecc.size + (raw ? sectors * spare : 0);
+ 	buf = bufpoi + start * chip->ecc.size;
+ 
+-	nand_read_page_op(chip, page, column, NULL, 0);
++	rc = nand_read_page_op(chip, page, column, NULL, 0);
++	if (rc)
++		return rc;
++	if (nfc->caps->mt6880_layout) {
++		rc = mt6880_read_pio(mtd, chip, buf, start, sectors, len, raw);
++		if (rc || mtd->ecc_stats.failed)
++			mt6880_io_error(chip);
++		return rc;
++	}
+ 
+ 	addr = dma_map_single(nfc->dev, buf, len, DMA_FROM_DEVICE);
+ 	rc = dma_mapping_error(nfc->dev, addr);
+@@ -1084,8 +1464,10 @@
+ 	return mtk_nfc_read_page_raw(chip, NULL, 1, page);
+ }
+ 
+-static inline void mtk_nfc_hw_init(struct mtk_nfc *nfc)
++static inline int mtk_nfc_hw_init(struct mtk_nfc *nfc)
+ {
++	int ret;
++
+ 	/*
+ 	 * CNRNB: nand ready/busy register
+ 	 * -------------------------------
+@@ -1095,10 +1477,12 @@
+ 	nfi_writew(nfc, 0xf1, NFI_CNRNB);
+ 	nfi_writel(nfc, PAGEFMT_8K_16K, NFI_PAGEFMT);
+ 
+-	mtk_nfc_hw_reset(nfc);
++	ret = mtk_nfc_hw_reset(nfc);
+ 
+ 	nfi_readl(nfc, NFI_INTR_STA);
+ 	nfi_writel(nfc, 0, NFI_INTR_EN);
++
++	return ret;
+ }
+ 
+ static irqreturn_t mtk_nfc_irq(int irq, void *id)
+@@ -1128,9 +1512,15 @@
+ 
+ 	eccsteps = mtd->writesize / chip->ecc.size;
+ 
+-	if (section >= eccsteps)
++	if (section < 0 || section >= eccsteps)
+ 		return -ERANGE;
+ 
++	/* MT6880 protects all eight FDM bytes; only the last two are free. */
++	if (((struct mtk_nfc *)nand_get_controller_data(chip))->caps->mt6880_layout) {
++		oob_region->length = 2;
++		oob_region->offset = (section + 1) * fdm->reg_size - 2;
++		return 0;
++	}
+ 	oob_region->length = fdm->reg_size - fdm->ecc_size;
+ 	oob_region->offset = section * fdm->reg_size + fdm->ecc_size;
+ 
+@@ -1174,7 +1564,7 @@
+ 		fdm->reg_size = NFI_FDM_MAX_SIZE;
+ 
+ 	/* bad block mark storage */
+-	fdm->ecc_size = 1;
++	fdm->ecc_size = nfc->caps->mt6880_layout ? 8 : 1;
+ }
+ 
+ static void mtk_nfc_set_bad_mark_ctl(struct mtk_nfc_bad_mark_ctl *bm_ctl,
+@@ -1336,6 +1726,380 @@
+ 	.exec_op = mtk_nfc_exec_op,
+ };
+ 
++/* The NAND core records the table locations in these per-chip descriptors. */
++static int mt6880_init_bbt(struct device *dev, struct nand_chip *nand)
++{
++	static u8 patterns[2][4] = { { 'B', 'b', 't', '0' },
++				     { '1', 't', 'b', 'B' } };
++	struct nand_bbt_descr *desc;
++	int i;
++
++	desc = devm_kcalloc(dev, ARRAY_SIZE(patterns), sizeof(*desc), GFP_KERNEL);
++	if (!desc)
++		return -ENOMEM;
++	for (i = 0; i < ARRAY_SIZE(patterns); i++) {
++		desc[i].options = NAND_BBT_LASTBLOCK | NAND_BBT_2BIT |
++			NAND_BBT_VERSION | NAND_BBT_NO_OOB | NAND_BBT_PERCHIP;
++		desc[i].pattern = patterns[i];
++		desc[i].len = sizeof(patterns[i]);
++		desc[i].veroffs = sizeof(patterns[i]);
++		desc[i].maxblocks = 4;
++		desc[i].reserved_block_code = 1;
++	}
++	nand->bbt_td = &desc[0];
++	nand->bbt_md = &desc[1];
++	nand->bbt_options |= NAND_BBT_USE_FLASH | NAND_BBT_NO_OOB;
++	return 0;
++}
++
++static bool mt6880_geometry(struct nand_chip *chip)
++{
++	static const u8 id[] = { 0xad, 0xa3, 0x81, 0x16, 0x20, 0x02 };
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++	struct mtd_info *mtd = nand_to_mtd(chip);
++
++	return priv->nsels == 1 && !priv->sels[0] && nand_is_slc(chip) &&
++	       chip->id.len == sizeof(id) && !memcmp(chip->id.data, id, sizeof(id)) &&
++	       mtd->size == SZ_1G && mtd->erasesize == SZ_256K &&
++	       mtd->writesize == SZ_4K && mtd->oobsize == 256 &&
++	       chip->subpagesize == SZ_4K && (chip->options & NAND_ROW_ADDR_3) &&
++	       chip->ecc.size == SZ_512 && chip->ecc.steps == 8 &&
++	       chip->ecc.strength == 12 && priv->spare_per_sector == 32 &&
++	       priv->fdm.reg_size == 8 && priv->fdm.ecc_size == 8 &&
++	       chip->badblockpos == 0 && priv->bad_mark.sec == 7 &&
++	       priv->bad_mark.pos == 288;
++}
++
++/* Bbt0 / 1tbB, one version byte, then 4096 two-bit entries, low pair first. */
++#define RG_BBT_MAP	5
++#define RG_BBT_BYTES	(SZ_1G / SZ_256K / 4)
++
++/* Pin the two tail PEBs and version expected by the AB256 test fixture. */
++static bool mt6880_bbt_page(int page)
++{
++	return page == SZ_1G / SZ_4K - SZ_256K / SZ_4K ||
++	       page == SZ_1G / SZ_4K - 2 * (SZ_256K / SZ_4K);
++}
++
++/* Peer media health is a maintenance prerequisite, never a boot gate. */
++static bool mt6880_write_block_ok(struct mtd_info *mtd, u64 block)
++{
++	unsigned int i;
++
++	if (mtd_block_isbad(mtd, block))
++		return false;
++	if ((block >= mt6880_parts[RG_MISC].start && block < mt6880_parts[RG_MISC].end) ||
++	    (block >= mt6880_parts[RG_ACTIVE_ROOT].start &&
++	     block < mt6880_parts[RG_ACTIVE_ROOT].end))
++		return true;
++
++	for (i = 0; i < 2; i++) {
++		u8 marker;
++		struct mtd_oob_ops ops = {
++			.mode = MTD_OPS_RAW,
++			.oobbuf = &marker,
++			.ooblen = 1,
++		};
++
++		if (mtd_read_oob(mtd, block + i * SZ_4K, &ops) ||
++		    ops.oobretlen != 1 || marker != 0xff)
++			return false;
++	}
++	return true;
++}
++
++static int mt6880_ubi_write_oob(struct mtd_info *mtd, loff_t to,
++				struct mtd_oob_ops *ops)
++{
++	struct nand_chip *chip = mtd_to_nand(mtd);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++	u64 block;
++
++	if (!priv->ubi || priv->io_failed || (chip->options & NAND_ROM) ||
++	    priv->sels[0] || !ops || !ops->datbuf ||
++	    ops->oobbuf || ops->ooblen ||
++	    (ops->mode != MTD_OPS_PLACE_OOB && ops->mode != MTD_OPS_AUTO_OOB) ||
++	    !mt6880_resident_range(to, ops->len))
++		return -EROFS;
++	for (block = round_down(to, SZ_256K); block < (u64)to + ops->len;
++	     block += SZ_256K)
++		if (!mt6880_write_block_ok(mtd, block))
++			return -EIO;
++	return priv->write_oob(mtd, to, ops);
++}
++
++static int mt6880_ubi_erase(struct mtd_info *mtd, struct erase_info *instr)
++{
++	struct nand_chip *chip = mtd_to_nand(mtd);
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++
++	if (!priv->ubi || priv->io_failed || (chip->options & NAND_ROM) ||
++	    priv->sels[0] || !instr ||
++	    instr->len != SZ_256K || !IS_ALIGNED(instr->addr, SZ_256K) ||
++	    !mt6880_resident_range(instr->addr, instr->len))
++		return -EROFS;
++	if (!mt6880_write_block_ok(mtd, instr->addr))
++		return -EIO;
++	return priv->erase(mtd, instr);
++}
++
++/* Match every partition in ofpart enumeration order, including disabled nodes. */
++static bool mt6880_ubi_layout_ok(struct device_node *np)
++{
++	struct device_node *nfi __free(device_node) = of_get_parent(np);
++	struct device_node *parts __free(device_node) = of_get_child_by_name(np, "partitions");
++	struct device_node *ecc __free(device_node) = NULL;
++	const char *label;
++	u32 reg[2], cells, end = 0;
++	unsigned int index = 0;
++
++	if (!of_machine_is_compatible("cyber,rg500l-eu-aa") ||
++	    !nfi || of_get_child_count(nfi) != 1 || !of_device_is_available(np) ||
++	    of_property_count_u32_elems(np, "reg") != 1)
++		return false;
++	ecc = of_parse_phandle(nfi, "nand-ecc-engine", 0);
++	if (!ecc || !of_device_is_compatible(ecc, "mediatek,mt6880-ecc"))
++		return false;
++
++	if (!parts || !of_device_is_available(parts) ||
++	    of_get_child_count(parts) != ARRAY_SIZE(mt6880_parts) ||
++	    !of_device_is_compatible(parts, "fixed-partitions") ||
++	    of_property_read_u32(parts, "#address-cells", &cells) || cells != 1 ||
++	    of_property_read_u32(parts, "#size-cells", &cells) || cells != 1)
++		return false;
++
++	for_each_child_of_node_scoped(parts, part) {
++		const struct mt6880_partition *expected;
++		int len;
++		bool ro = of_find_property(part, "read-only", &len);
++
++		if (index >= ARRAY_SIZE(mt6880_parts) || !of_device_is_available(part) ||
++		    (ro && len) || of_property_count_strings(part, "label") != 1 ||
++		    of_property_read_bool(part, "slc-mode") ||
++		    of_property_read_string(part, "label", &label) ||
++		    of_property_count_u32_elems(part, "reg") != 2 ||
++		    of_property_read_u32_array(part, "reg", reg, 2) ||
++		    reg[0] != end || !reg[1] || !IS_ALIGNED(reg[1], SZ_256K) ||
++		    (u64)reg[0] + reg[1] > SZ_1G)
++			return false;
++
++		expected = &mt6880_parts[index++];
++		end += reg[1];
++		if (strcmp(label, expected->name) || reg[0] != expected->start ||
++		    end != expected->end || ro == expected->writable)
++			return false;
++	}
++	return index == ARRAY_SIZE(mt6880_parts) && end == 0x3ff00000 &&
++	       mt6880_parts[RG_MISC].writable;
++}
++
++static u8 mt6880_bbt_entry(const u8 *table, unsigned int block)
++{
++	return (table[RG_BBT_MAP + block / 4] >> (2 * (block % 4))) & 3;
++}
++
++static bool mt6880_ubi_tables_match(const u8 *main, const u8 *mirror)
++{
++	unsigned int last = SZ_1G / SZ_256K - 1;
++	unsigned int i;
++
++	/* Version 1, and byte-for-byte the same table apart from its magic. */
++	if (memcmp(main, "Bbt0", 4) || memcmp(mirror, "1tbB", 4) ||
++	    main[4] != 1 || mirror[4] != 1 ||
++	    memcmp(main + 4, mirror + 4, 1 + RG_BBT_BYTES))
++		return false;
++
++	/* The two fixed table PEBs stay good (11) or reserved (01). */
++	for (i = 0; i < 2; i++)
++		if (!(mt6880_bbt_entry(main, last - i) & 1))
++			return false;
++	return true;
++}
++
++/* Require matching good BBT entries and both erased SLC markers per block. */
++static bool mt6880_ubi_blocks_ok(struct mtd_info *mtd, const u8 *bbt,
++				 const struct mt6880_partition *part)
++{
++	u64 block;
++
++	for (block = part->start; block < part->end; block += SZ_256K) {
++		unsigned int i;
++
++		if (mt6880_bbt_entry(bbt, block / SZ_256K) != 3 ||
++		    mtd_block_isbad(mtd, block))
++			return false;
++		for (i = 0; i < 2; i++) {
++			u8 marker;
++			struct mtd_oob_ops ops = {
++				.mode = MTD_OPS_RAW,
++				.oobbuf = &marker,
++				.ooblen = 1,
++			};
++
++			if (mtd_read_oob(mtd, block + i * SZ_4K, &ops) ||
++			    ops.oobretlen != 1 || marker != 0xff)
++				return false;
++		}
++	}
++	return true;
++}
++
++static bool mt6880_ubi_bbt_ok(struct nand_chip *chip)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	int pages[] = { chip->bbt_td->pages[0], chip->bbt_md->pages[0] };
++	u8 *buf __free(kfree) = NULL;
++	size_t len;
++	int i;
++
++	if (!chip->bbt || ((chip->bbt_td->options | chip->bbt_md->options) &
++			   (NAND_BBT_CREATE | NAND_BBT_WRITE)) ||
++	    !mt6880_bbt_page(pages[0]) || !mt6880_bbt_page(pages[1]) ||
++	    pages[0] == pages[1]) {
++		dev_warn(mtd->dev.parent, "ubi BBT metadata rejected\n");
++		return false;
++	}
++
++	buf = kmalloc(2 * SZ_4K, GFP_KERNEL);
++	if (!buf)
++		return false;
++	for (i = 0; i < ARRAY_SIZE(pages); i++) {
++		chip->pagecache.page = -1;
++		if (mtd_read(mtd, (loff_t)pages[i] * SZ_4K, SZ_4K, &len,
++			     buf + i * SZ_4K) || len != SZ_4K ||
++		    mtd->ecc_stats.failed || mtd->ecc_stats.corrected) {
++			dev_warn(mtd->dev.parent, "ubi BBT read rejected copy %d\n", i);
++			return false;
++		}
++	}
++	if (!mt6880_ubi_tables_match(buf, buf + SZ_4K)) {
++		dev_warn(mtd->dev.parent, "ubi BBT contents rejected\n");
++		return false;
++	}
++
++	return mt6880_ubi_blocks_ok(mtd, buf, &mt6880_parts[RG_MISC]) &&
++	       mt6880_ubi_blocks_ok(mtd, buf, &mt6880_parts[RG_ACTIVE_ROOT]);
++}
++
++static bool mt6880_ubi_arg(const char *arg, size_t len, const char *prefix)
++{
++	size_t n = strlen(prefix);
++
++	return len >= n && !memcmp(arg, prefix, n);
++}
++
++/*
++ * UBI must only attach from our own init, after the guarded MTD is open.
++ * Reject auto-attach, alternate init and splitter arguments; the rest of the
++ * live LK command line is never rewritten.
++ */
++static bool mt6880_ubi_bootargs_ok(void)
++{
++	const char *p = saved_command_line;
++	unsigned int bootslot = 0;
++
++	if (!p)
++		return false;
++
++	while (*p) {
++		const char *start;
++		size_t len;
++		bool quoted = false;
++
++		while (isspace(*p))
++			p++;
++		if (!*p)
++			break;
++		/* Reject quoted names and never count a slot inside a value. */
++		if (*p == '"')
++			return false;
++		start = p;
++		while (*p && (quoted || !isspace(*p))) {
++			if (*p == '"')
++				quoted = !quoted;
++			p++;
++		}
++		len = p - start;
++		if (quoted || (len == 2 && !memcmp(start, "--", len)) ||
++		    (len == sizeof("bootslot") - 1 && !memcmp(start, "bootslot", len)))
++			return false;
++
++		if (len == sizeof("bootslot=" RG_SLOT) - 1 &&
++		    !memcmp(start, "bootslot=" RG_SLOT, len))
++			bootslot++;
++		else if (mt6880_ubi_arg(start, len, "bootslot="))
++			return false;
++
++		if (mt6880_ubi_arg(start, len, "ubi.") ||
++		    mt6880_ubi_arg(start, len, "mtdparts=") ||
++		    mt6880_ubi_arg(start, len, "rgtest") ||
++		    mt6880_ubi_arg(start, len, "rdinit=") ||
++		    mt6880_ubi_arg(start, len, "init="))
++			return false;
++	}
++	return bootslot == 1;
++}
++
++static bool mt6880_ab_selector(struct device_node *np)
++{
++	struct property *prop;
++	unsigned int selectors = 0;
++	const char *action;
++
++	if (!of_chosen || of_property_count_strings(of_chosen, "rg500l,action") != 1 ||
++	    of_property_read_string(of_chosen, "rg500l,action", &action) ||
++	    strcmp(action, RG_ACTION))
++		return false;
++	for_each_property_of_node(np, prop) {
++		if (strncmp(prop->name, "rg500l,", 7))
++			continue;
++		if (strcmp(prop->name, "rg500l," RG_ACTION) || prop->length)
++			return false;
++		selectors++;
++	}
++	return selectors == 1;
++}
++
++static void mt6880_setup_ubi(struct nand_chip *chip, struct device_node *np)
++{
++	struct mtk_nfc_nand_chip *priv = to_mtk_nand(chip);
++	struct mtd_info *mtd = nand_to_mtd(chip);
++
++	/* Markbad can erase before writing the marker. Never enter that path. */
++	mtd->_block_markbad = NULL;
++	mtd->_panic_write = NULL;
++
++	if (!mt6880_ab_selector(np)) {
++		dev_warn(mtd->dev.parent, "AB selector rejected\n");
++		return;
++	}
++	if (!mt6880_ubi_bootargs_ok()) {
++		dev_warn(mtd->dev.parent, "ubi bootargs rejected\n");
++		return;
++	}
++	if (!mt6880_geometry(chip)) {
++		dev_warn(mtd->dev.parent, "ubi geometry rejected\n");
++		return;
++	}
++	if (!mt6880_ubi_layout_ok(np)) {
++		dev_warn(mtd->dev.parent, "ubi partition layout rejected\n");
++		return;
++	}
++	if (!mt6880_ubi_bbt_ok(chip) || priv->io_failed) {
++		dev_warn(mtd->dev.parent, "ubi BBT/ECC checks failed, keeping NAND read-only\n");
++		return;
++	}
++
++	priv->write_oob = mtd->_write_oob;
++	priv->erase = mtd->_erase;
++	mtd->_write_oob = mt6880_ubi_write_oob;
++	mtd->_erase = mt6880_ubi_erase;
++	priv->ubi = true;
++	chip->options &= ~NAND_ROM;
++	mtd->flags = MTD_CAP_NANDFLASH;
++	dev_warn(mtd->dev.parent, "RG-AB policy " RG_ACTION "\n");
++}
++
+ static int mtk_nfc_nand_chip_init(struct device *dev, struct mtk_nfc *nfc,
+ 				  struct device_node *np)
+ {
+@@ -1384,11 +2148,19 @@
+ 
+ 	nand = &chip->nand;
+ 	nand->controller = &nfc->controller;
++	/* Always scan with write protection, including the flash BBT. */
++	if (nfc->caps->mt6880_layout) {
++		nand->options |= NAND_ROM | NAND_NO_SUBPAGE_WRITE;
++		ret = mt6880_init_bbt(dev, nand);
++		if (ret)
++			return ret;
++	}
+ 
+ 	nand_set_flash_node(nand, np);
+ 	nand_set_controller_data(nand, nfc);
+ 
+-	nand->options |= NAND_USES_DMA | NAND_SUBPAGE_READ;
++	if (!nfc->caps->mt6880_layout)
++		nand->options |= NAND_USES_DMA | NAND_SUBPAGE_READ;
+ 
+ 	/* set default mode in case dt entry is missing */
+ 	nand->ecc.engine_type = NAND_ECC_ENGINE_TYPE_ON_HOST;
+@@ -1411,12 +2183,23 @@
+ 	mtd->name = MTK_NAME;
+ 	mtd_set_ooblayout(mtd, &mtk_nfc_ooblayout_ops);
+ 
+-	mtk_nfc_hw_init(nfc);
++	if (mtk_nfc_hw_init(nfc) && nfc->caps->mt6880_layout)
++		mt6880_io_error(nand);
+ 
+ 	ret = nand_scan(nand, nsels);
+ 	if (ret)
+ 		return ret;
+ 
++	if (nfc->caps->mt6880_layout && nand->bbt_td->pages[0] < 0 &&
++	    nand->bbt_md->pages[0] < 0) {
++		dev_err(dev, "No readable Cyber500E bad-block table\n");
++		nand_cleanup(nand);
++		return -ENODATA;
++	}
++
++	if (nfc->caps->mt6880_layout)
++		mt6880_setup_ubi(nand, np);
++
+ 	ret = mtd_device_register(mtd, NULL, 0);
+ 	if (ret) {
+ 		dev_err(dev, "mtd parse partition error\n");
+@@ -1489,8 +2272,23 @@
+ 	.max_sector_size = 512,
+ };
+ 
++static const struct mtk_nfc_caps mtk_nfc_caps_mt6880 = {
++	.spare_size = spare_size_mt2712,
++	.num_spare_size = ARRAY_SIZE(spare_size_mt2712),
++	.pageformat_spare_shift = 16,
++	/* Use the full input clock for conservative SDR timing calculations. */
++	.nfi_clk_div = 1,
++	.max_sector = 8,
++	.max_sector_size = 512,
++	.mt6880_layout = true,
++};
++
+ static const struct of_device_id mtk_nfc_id_table[] = {
+ 	{
++		.compatible = "mediatek,mt6880-nfc",
++		.data = &mtk_nfc_caps_mt6880,
++	},
++	{
+ 		.compatible = "mediatek,mt2701-nfc",
+ 		.data = &mtk_nfc_caps_mt2701,
+ 	}, {

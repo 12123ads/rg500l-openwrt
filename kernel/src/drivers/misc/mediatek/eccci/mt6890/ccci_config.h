@@ -91,16 +91,9 @@
 #define _DPMAIF_GEN98_CODA_
 /* Data packets originate from or are destined for DPMAIF */
 #define DATA_PLANE_DPMAIF
-#ifdef CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT
-#define _DPMAIF_MED_SUPPORT_
-#endif
 //#ifdef CONFIG_MTK_TINYSYS_SCP_SUPPORT
 //#define FEATURE_SCP_CCCI_SUPPORT
 //#endif
-#define ENABLE_CPU_AFFINITY_WITH_MED
-#define IRQ_AFFINITY_WITH_MED (0x02)
-#define TASK_AFFINITY_WITH_MED (0x06)
-#define CCCI_CPUNUM (4)
 /* @mt6298 }*/
 
 /* USIP share memory enable on CPE */

@@ -1,0 +1,39 @@
+#!/bin/sh
+# After a confirmed whitelist write, complete the CFUN 4 -> 1 transition even
+# when the requesting browser disconnects. netifd handles registration timing.
+trap '' HUP INT TERM
+at() {
+	timeout -s KILL 4 chroot /modemroot /usr/bin/mipc_wan_cli --at_cmd "$1"
+}
+ok() {
+	printf '%s\n' "$1" | tr -d '\r' | grep -qx OK
+}
+online=$1
+off=false
+on=false
+recovery=null
+redial=null
+reply=$(at 'AT+CFUN=4') && ok "$reply" && off=true
+sleep 2
+reply=$(at 'AT+CFUN=1') && ok "$reply" && on=true
+if [ "$on" = false ]; then
+	# A lost reply does not mean the write failed. Only restore again when
+	# the device explicitly reports that its RF is still disabled.
+	state=$(at 'AT+CFUN?' | tr -d '\r')
+	if printf '%s\n' "$state" | grep -Eq '^\+CFUN: *1$'; then
+		on=true
+	elif printf '%s\n' "$state" | grep -Eq '^\+CFUN: *4$'; then
+		recovery=false
+		reply=$(at 'AT+CFUN=1') && ok "$reply" && { on=true; recovery=true; }
+	fi
+fi
+if [ "$online" = true ] && [ "$on" = true ] && /usr/libexec/rg500l/quota dial >/dev/null; then
+	# An administrative ifdown during CFUN must survive the reselect.
+	wan=$(ubus -t 3 call network.interface.wan status)
+	if [ "$(jsonfilter -s "$wan" -e '@.proto')" = rg500l ] &&
+	   [ "$(jsonfilter -s "$wan" -e '@.autostart')" = true ]; then
+		redial=false
+		echo '{}' | /usr/libexec/rpcd/rg500l call redial >/dev/null && redial=true
+	fi
+fi
+printf '{"off":%s,"on":%s,"restore":%s,"redial":%s}\n' "$off" "$on" "$recovery" "$redial"

@@ -30,6 +30,7 @@
 #include <net/addrconf.h>
 #include <net/arp.h>
 #include <net/ip.h>
+#include <net/gro.h>
 #include <net/ip6_checksum.h>
 #include <net/ipv6.h>
 #include <net/sch_generic.h>
@@ -918,8 +919,13 @@ static int ccmni_start_xmit(struct sk_buff *skb, struct net_device *dev)
 	if (tag->guard_pattern == MDT_TAG_PATTERN) {
 		if (ccmni->md_id == MD_SYS1) {
 			count = sizeof(tag->info);
-			memcpy(skb_tail_pointer(skb), &(tag->info), count);
-			skb->len += count;
+			if (skb_linearize_cow(skb))
+				goto drop;
+			if (skb_tailroom(skb) < count &&
+			    pskb_expand_head(skb, 0, count - skb_tailroom(skb), GFP_ATOMIC))
+				goto drop;
+			tag = (struct md_tag_packet *)skb->head;
+			skb_put_data(skb, &tag->info, count);
 		} else {
 			CCMNI_DBG_MSG(ccmni->md_id, "%s: MD%d not support MDT tag\n",
 					dev->name, (ccmni->md_id + 1));
@@ -1023,17 +1029,17 @@ tx_busy:
 		ccmni->tx_busy_cnt[is_ack]++;
 	}
 
-	if (mac_len) {
+	if (count)
+		skb_trim(skb, skb->len - count);
+	if (mac_len > 0) {
 		skb_push(skb, mac_len);
 		skb_reset_mac_header(skb);
-		if (skb->len > skb_len)
-			skb->len = skb_len;
 	}
-
 	return NETDEV_TX_BUSY;
 
 arp_err:
 nd_err:
+drop:
 	dev_kfree_skb(skb);
 	dev->stats.tx_dropped++;
 	return NETDEV_TX_OK;
@@ -1063,7 +1069,9 @@ static void ccmni_tx_timeout(struct net_device *dev, unsigned int txqueue)
 			(ccmni->dev->watchdog_timeo/HZ));
 
 	dev->stats.tx_errors++;
-	if (atomic_read(&ccmni->usage) > 0)
+	/* A flow-controlled ring is woken by descriptor reclaim. */
+	if (!(ccmni_ctl_blk[ccmni->md_id]->ccci_ops->md_ability & MODEM_CAP_TXBUSY_STOP) &&
+	    atomic_read(&ccmni->usage) > 0)
 		netif_tx_wake_all_queues(dev);
 }
 
@@ -2056,6 +2064,7 @@ static int ccmni_rx_callback(int md_id, int ccmni_idx, struct sk_buff *skb,
 			spin_lock_bh(ccmni->spinlock);
 			napi_gro_receive(ccmni->napi, skb);
 			ccmni_gro_flush(ccmni);
+			gro_normal_list(&ccmni->napi->gro);
 			spin_unlock_bh(ccmni->spinlock);
 			preempt_enable();
 		} else {
@@ -2118,6 +2127,7 @@ static void ccmni_queue_state_callback(int md_id, int ccmni_idx,
 		spin_lock_bh(ccmni->spinlock);
 		ccmni->rx_gro_cnt++;
 		napi_gro_flush(ccmni->napi, false);
+		gro_normal_list(&ccmni->napi->gro);
 		spin_unlock_bh(ccmni->spinlock);
 		preempt_enable();
 		break;

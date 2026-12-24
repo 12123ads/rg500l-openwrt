@@ -171,7 +171,7 @@ int main(void) {
 
     def test_manual_adc_strobes(self):
         source = (HERE / "pmif/rg500l-pmif.c").read_text()
-        start = source[source.index("static int rg_start_conversion("):
+        start = source[source.index("static int rg_bus_store("):
                        source.index("#ifdef RG_ADC_ONCE\nstatic ssize_t adc_once_store(")]
         self.run_c(r"""
 #include <assert.h>
@@ -297,6 +297,17 @@ int main(void)
     s = (struct samples){ .data = {0, 0x10000, 0xc000} };
     assert(rg_adc_fresh(&s, fetch, RG_BATADC, &mv) == -ETIMEDOUT && s.next == 2);
 
+    unsigned char tag[804] = {200}, record[28] = {0};
+    const unsigned char *matched = 0;
+    tag[67] = record[15] = 0xa5;
+    assert(!rg_pmic_unit_cell(tag, sizeof(tag), record, sizeof(record), &matched));
+    assert(matched == record + 16);
+    record[15] ^= 1;
+    matched = 0;
+    assert(rg_pmic_unit_cell(tag, sizeof(tag), record, sizeof(record), &matched) == -ENODEV && !matched);
+    assert(rg_pmic_unit_cell(tag, 800, record, sizeof(record), &matched) == -EINVAL);
+    assert(rg_pmic_unit_cell(tag, sizeof(tag), record, 12, &matched) == -EINVAL);
+
     unsigned char cell[12] = {0, 0x72, 9, 64, 6, 64, 6, 64, 6, 64, 6, 0};
     struct rg_pmic_cal cal;
     int temp;
@@ -379,6 +390,44 @@ int main(void)
     assert(rg_ntc_trim(values, fetch, result) == -ENODATA);
     values[0] = values[1] = values[2] = 255;
     assert(rg_ntc_trim(values, fetch, result) == -ENODATA);
+}
+""")
+
+    def test_calendar_commit_stops_on_error(self):
+        self.run_c(r"""
+#include <assert.h>
+#include "snapshot.h"
+static unsigned mode, written, fail_at, busy;
+static const unsigned regs[]={0x50d,0x592,0x594,0x596,0x598,0x59a,0x59c,0x59e,0x5c2,0x50d};
+static const unsigned vals[]={0xa0,56,34,12,24,0x103,12,58,1,0xa1};
+static int get(void *c,unsigned reg,unsigned *v) {
+    (void)c;
+    if (reg==0x50d) *v=mode;
+    else if (reg==0x588) *v=busy;
+    else {assert(reg==0x59a); *v=0x103;}
+    return 0;
+}
+static int put(void *c,unsigned reg,unsigned v) {
+    (void)c;
+    assert(written<10 && reg==regs[written] && v==vals[written]);
+    if (++written==fail_at) return -ETIMEDOUT;
+    if (reg==0x50d) mode=v;
+    return 0;
+}
+int main(void) {
+    struct rg_calendar tm={2026,12,24,12,34,56};
+    int started;
+    for (fail_at=0;fail_at<=10;fail_at++) {
+        written=0;mode=0xa1;
+        int rc=rg_calendar_stage(0,get,put,&tm,&started);
+        assert(started && written==(fail_at?fail_at:10) && rc==(fail_at?-ETIMEDOUT:0));
+    }
+    mode=0xa1;busy=64;written=0;
+    assert(rg_calendar_stage(0,get,put,&tm,&started)==-EBUSY && !started && !written);
+    busy=0;mode=0xa0;
+    assert(rg_calendar_stage(0,get,put,&tm,&started)==-EACCES && !started && !written);
+    tm.day=32;
+    assert(rg_calendar_stage(0,get,put,&tm,&started)==-EINVAL && !started && !written);
 }
 """)
 

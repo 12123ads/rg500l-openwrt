@@ -104,7 +104,7 @@ static int token_field(const char **p, char *out, size_t capacity)
     return 1;
 }
 
-static int region(const char **p, struct ab_region *r, unsigned version)
+static int region(const char **p, struct ab_region *r)
 {
     char token[128];
     snprintf(token, sizeof(token), "{\"capacity\":%u,\"kind\":\"", r->capacity);
@@ -113,9 +113,6 @@ static int region(const char **p, struct ab_region *r, unsigned version)
     if (!r->length) {
         if (!take(p, "system")) return 0;
         r->kind = AB_SYSTEM;
-    } else if (version == 1) {
-        if (!take(p, "pinned")) return 0;
-        r->kind = AB_PINNED;
     } else if (take(p, "payload")) {
         r->kind = AB_PAYLOAD;
     } else {
@@ -125,7 +122,7 @@ static int region(const char **p, struct ab_region *r, unsigned version)
     snprintf(token, sizeof(token), "\",\"label\":\"%s\",\"length\":", r->label);
     if (!take(p, token) || !number(p, &r->length) || r->length > r->capacity ||
         (!strcmp(r->name, "root_ro.sig") && r->length != 3680) ||
-        ((r->kind == AB_CLONE || r->kind == AB_PINNED) && r->length != r->capacity))
+        (r->kind == AB_CLONE && r->length != r->capacity))
         return 0;
     snprintf(token, sizeof(token), ",\"mtd\":%u,\"name\":\"", r->mtd);
     if (!take(p, token))
@@ -138,7 +135,7 @@ static int region(const char **p, struct ab_region *r, unsigned version)
         return 0;
     snprintf(token, sizeof(token), "\",\"offset\":%u,\"sha256\":\"", r->offset);
     return take(p, token) &&
-        (r->kind == AB_PINNED ? take(p, r->sha256) : field(p, r->sha256, 64)) &&
+        field(p, r->sha256, 64) &&
         take(p, "\"}");
 }
 
@@ -146,10 +143,10 @@ static int parse(const char *p, struct ab_release *out)
 {
     if (!take(&p, "{\"batch\":\"") || !field(&p, out->batch, 32) ||
         !take(&p, "\",\"board\":\"cyber,rg500l-eu-aa\",\"format\":\"rg500l-ab256-release-v") ||
-        !number(&p, &out->version) || (out->version != 1 && out->version != 2) ||
+        !number(&p, &out->version) || out->version != 2 ||
         !take(&p, "\",\"layout\":\"ae906066bc0a30388f5c4af065c2485829647cb7643a0f29053ce5e949253711\","
-              "\"serial\":") || !number(&p, &out->serial) || out->serial < 8 ||
-        (out->version == 2) != (out->serial >= 10) || !take(&p, ",\"slots\":{"))
+              "\"serial\":") || !number(&p, &out->serial) || out->serial < 10 ||
+        !take(&p, ",\"slots\":{"))
         return 0;
     for (int i = 0; i < 2; i++) {
         struct ab_slot *s = &out->slots[i];
@@ -162,7 +159,7 @@ static int parse(const char *p, struct ab_release *out)
             return 0;
         for (int j = 0; j < 16; j++) {
             struct ab_region *r = &s->regions[j];
-            if ((j && !take(&p, ",")) || !region(&p, r, out->version))
+            if ((j && !take(&p, ",")) || !region(&p, r))
                 return 0;
             if (i) {
                 const struct ab_region *a = &out->slots[0].regions[j];
@@ -183,12 +180,11 @@ static int parse(const char *p, struct ab_release *out)
         !strcmp(out->slots[0].root_sha256, out->slots[1].root_sha256) ||
         !take(&p, "},\"target\":\"mediatek/mt6890\""))
         return 0;
-    if (out->version == 2 &&
-        (!take(&p, ",\"vendor_info\":{\"ENDC\":\"") ||
+    if (!take(&p, ",\"vendor_info\":{\"ENDC\":\"") ||
          !token_field(&p, out->endc, sizeof(out->endc)) || strchr("._-", out->endc[0]) ||
          !take(&p, "\",\"length\":") || !number(&p, &out->vendor_length) ||
          out->vendor_length > AB_VENDOR_LIMIT || !take(&p, ",\"sha256\":\"") ||
-         !field(&p, out->vendor_sha256, 64) || !take(&p, "\"}")))
+         !field(&p, out->vendor_sha256, 64) || !take(&p, "\"}"))
         return 0;
     return take(&p, "}\n") && !*p;
 }
@@ -413,7 +409,7 @@ static int verify(const char *dir, const char *key, struct ab_release *out, enum
     int extras = 0;
     for (int j = 0; j < 16; j++)
         extras += result.slots[0].regions[j].kind == AB_PAYLOAD;
-    int vendor = result.version == 2 && mode != PREVIOUS;
+    int vendor = mode != PREVIOUS;
     if (!count_is(root, mode == PREVIOUS ? 2 : 4 + vendor + !!extras))
         goto done;
     if (vendor) {

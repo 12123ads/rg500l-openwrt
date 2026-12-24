@@ -17,7 +17,7 @@ struct ab_input {
     struct stat before;
     z_stream z;
     uint64_t received,consumed;
-    int gzip,eof,ended;
+    int gzip,eof,ended,sourcefd;
     unsigned char buffer[32768];
 };
 

@@ -1,0 +1,3 @@
+config schedule 'main'
+	option enabled '0'
+	option revision '0'

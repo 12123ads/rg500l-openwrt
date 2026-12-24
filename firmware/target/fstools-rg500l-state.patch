@@ -1,0 +1,39 @@
+--- a/libfstools/overlay.c
++++ b/libfstools/overlay.c
+@@ -39,6 +39,7 @@
+ #define OVERLAYDIR "/rom/overlay"
+ 
+ static bool keep_sysupgrade;
++static const char *keep_boot_state;
+ 
+ static int
+ handle_rmdir(const char *dir)
+@@ -80,6 +81,9 @@
+ 	glob_t gl;
+ 	int j;
+ 
++	if (keep_boot_state && !strcmp(dir, keep_boot_state))
++		return;
++
+ 	if (dirlen + sizeof("/*") > globdirlen) {
+ 		/* Alloc extra 256 B to avoid too many reallocs */
+ 		size_t len = dirlen + sizeof("/*") + 256;
+@@ -139,8 +143,18 @@
+ void
+ overlay_delete(const char *dir, bool _keep_sysupgrade)
+ {
++	char state[4096];
++	/* AB256 boot metadata lives outside upper and is not user configuration.
++	 * Retain it for signature verification and slot repair after factory reset.
++	 */
++	if ((!access("/rom/etc/rg500l/release", R_OK) ||
++	     !access("/etc/rg500l/release", R_OK)) &&
++	    snprintf(state, sizeof(state), "%s%srg-ab/", dir,
++	             dir[strlen(dir) - 1] == '/' ? "" : "/") < (int)sizeof(state))
++		keep_boot_state = state;
+ 	keep_sysupgrade = _keep_sysupgrade;
+ 	foreachdir(dir, handle_rmdir);
++	keep_boot_state = NULL;
+ }
+ 
+ static int

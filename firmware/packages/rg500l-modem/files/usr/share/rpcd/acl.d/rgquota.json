@@ -1,0 +1,7 @@
+{
+  "rg500l-settings": {
+    "description": "Read RG500L quota estimates and manage cellular data policy",
+    "read": { "ubus": { "rgstats": ["quota"] } },
+    "write": { "ubus": { "rgstats": ["quota_calibrate", "quota_resume", "quota_retry"] } }
+  }
+}

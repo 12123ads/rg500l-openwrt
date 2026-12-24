@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# The standard LED service applies its system configuration at S96.
+START=97
+USE_PROCD=1
+
+start_service() {
+	/usr/libexec/rg-panel reload
+}
+
+stop_service() {
+	/usr/libexec/rg-panel stop
+}
+
+service_triggers() {
+	procd_add_reload_trigger rg_panel
+}

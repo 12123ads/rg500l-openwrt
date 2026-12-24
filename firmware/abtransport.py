@@ -11,11 +11,10 @@ import subprocess
 import sys
 import time
 
-from kernel import trial
 from kernel.mtk import require
-from . import TOP, downloadtrace, upgrade
+from . import TOP, abbackup, downloadtrace, upgrade
 from .full import spflash
-from .fullimage import load_layout
+from .fullimage import PMT, load_layout
 
 APP = "SP_Flash_Tool_v6.2124_Linux"
 FACTORY = TOP / "private/input/RG500L-EU_OpenWrt_23.05.3_AB256"
@@ -134,13 +133,9 @@ def _receipt(directory, port):
             trace["handshake"] in ("brom", "preloader-v3") and trace["da_reboot_ack"] is True,
             "unexpected DA transcript or missing reboot acknowledgement")
     pmt = upgrade.read(directory / "pmt.bin", 524288)
-    require(len(pmt) == 524288 and hashlib.sha256(pmt).hexdigest() == trial.PMT, "wrong PMT")
+    require(len(pmt) == 524288 and hashlib.sha256(pmt).hexdigest() == PMT, "wrong PMT")
     misc = upgrade.read(directory / "misc.bin", 1048576)
-    record = misc[2048:2080]
-    require(len(misc) == 1048576 and record[:8] == bytes.fromhex("00414230ffffffff") and
-            all(misc[n:n+32] == record for n in range(2048, len(misc), 262144)),
-            "invalid or divergent misc records")
-    control = record[8:16]
+    control = abbackup.decode_control(misc)
     require(sorted(control[::4]) == [14, 15] and max(control[1::4]) <= 6 and
             max(control[2::4]) <= 1 and not any(control[3::4]), "invalid slot fields")
     return dict(trace, control=control.hex(), misc_sha256=hashlib.sha256(misc).hexdigest())

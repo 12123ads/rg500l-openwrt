@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from firmware import abbuild, abhealth, abrelease
+from firmware import WORK, abbuild, abrelease
 
 
 HARNESS = r"""
@@ -18,12 +18,6 @@ static int file_fd(unsigned slot,int j) { return FILE_FD+16*slot+j; }
 static int raw_fd(unsigned slot,int j) { return RAW_FD+16*slot+j; }
 
 static struct ab_live live;
-static struct ab_txn txn;
-int __wrap_ab_txn_read(const char *dir,struct ab_txn *t) {
-    assert(!strcmp(dir,AB_STATE));
-    *t=txn;
-    return 0;
-}
 int __real_fstat(int,struct stat *);
 int __real_close(int);
 ssize_t __real_read(int,void *,size_t);
@@ -99,11 +93,6 @@ int __wrap_fcntl(int fd,int cmd,...) {
 }
 static const char *const values[]={"misc\n","90:6\n","7340032\n"};
 int ab_live_read(struct ab_live *out) { *out=live; return 0; }
-int __wrap_clock_gettime(clockid_t id,struct timespec *ts) {
-    assert(id==CLOCK_BOOTTIME);
-    ts->tv_sec=live.uptime;
-    return 0;
-}
 int __wrap_open(const char *path,int flags,...) {
     if (full) {
         unsigned id;
@@ -295,80 +284,31 @@ static void reset(int fault,int stop) {
     memset(m->misc,255,sizeof(image_t));
     for (int i=0;i<4;i++) {
         memcpy(m->misc[i]+HEAD,"\0AB0\xff\xff\xff\xff",8);
-        memcpy(m->misc[i]+HEAD+8,(unsigned char[]){15,5,0,0,14,0,1,0},8);
+        memcpy(m->misc[i]+HEAD+8,(unsigned char[]){15,0,0,0,14,0,1,0},8);
         m->misc[i][BLOCK-1]=i;
     }
 }
 static void controls(void) {
-    live=(struct ab_live){.uptime=239,.state="pending",.control="0f0500000e000100",
+    live=(struct ab_live){.serial=10,.state="pending",.control="0f0000000e000100",
                           .id="00000000-0000-0000-0000-000000000000"};
     const char *ok="0f0001000e000100";
     reset(0,0);
-    assert(!ab_control(&live,ok) && m->erases==4 && m->syncs==4);
+    assert(!ab_factory_control(&live,ok) && m->erases==4 && m->syncs==4);
     for (int i=0;i<4;i++) {
         assert(m->order[i]==3-i && m->misc[i][BLOCK-1]==i);
         assert(!memcmp(m->misc[i]+HEAD+8,(unsigned char[]){15,0,1,0,14,0,1,0},8));
     }
     for (int i=1;i<=4;i++) {
         reset(1,i);
-        assert(ab_control(&live,ok)<0 && m->erases==i && m->syncs==i-1);
+        assert(ab_factory_control(&live,ok)<0 && m->erases==i && m->syncs==i-1);
     }
     for (int i=2;i<=6;i++) {
         reset(i,1);
-        assert(ab_control(&live,ok)<0 && m->erases==(i<5));
+        assert(ab_factory_control(&live,ok)<0 && m->erases==(i<5));
     }
     reset(0,0);
     m->misc[1][HEAD+31]^=1;
-    assert(ab_control(&live,ok)<0 && !m->erases);
-    live.uptime=240;
-    assert(!transition(&live,ok));
-    live.uptime=299;
-    assert(!transition(&live,"0f0600000e000100"));
-    live.uptime=300;
-    assert(transition(&live,"0f0600000e000100"));
-    live=(struct ab_live){.active=1,.uptime=239,.state="pending",.control="0e0001000f060000"};
-    assert(transition(&live,"0e0001000f000100"));
-    live.rollback=1;
-    assert(!transition(&live,"0e0001000f000100"));
-    live=(struct ab_live){.active=1,.uptime=18,.state="confirmed",.control="0e0401000f010100"};
-    assert(!transition(&live,"0e0401000f000100"));
-    assert(transition(&live,"0e0600000f000100"));
-    live.control[3]='3';
-    assert(transition(&live,"0e0301000f000100"));
-    assert(!transition(&live,"0e0001000f000100"));
-    strcpy(live.control,"0e0600000f000100");
-    assert(isolated(&live) && transition(&live,"0f0500000e000100"));
-    strcpy(live.state,"recovery");
-    assert(isolated(&live));
-    assert(transition(&live,"0f0500000e000100"));
-    assert(!transition(&live,"0f0600000e000100"));
-    strcpy(live.control,"0e0600000f010100");
-    assert(!isolated(&live) && transition(&live,"0f0500000e000100"));
-    assert(transition(&live,"0e0600000f000100"));
-    strcpy(live.control,"0e0600000f070100");
-    assert(!transition(&live,"0f0500000e000100"));
-}
-static void fallback(void) {
-    for (unsigned a=0;a<2;a++) {
-        const char *next=a?"0f0001000e060000":"0e0600000f000100";
-        live=(struct ab_live){.active=a,.state="pending"};
-        strcpy(live.control,a?"0e0001000f050000":"0f0500000e000100");
-        for (char n='4';n<='7';n++) {
-            live.control[8*a+3]=n;
-            live.uptime=239;
-            assert(!transition(&live,next));
-            live.uptime=299;
-            assert(!transition(&live,next));
-            live.uptime=300;
-            assert(transition(&live,next)==(n=='5'||n=='6'));
-        }
-        live.control[8*a+3]='6';
-        live.control[8*(1-a)+5]='0';
-        assert(!transition(&live,next));
-        live.control[8*(1-a)+5]='1';
-        live.control[8*a+5]='1';
-        assert(!transition(&live,next));
-    }
+    assert(ab_factory_control(&live,ok)<0 && !m->erases);
 }
 static void writer(void) {
     for (int i=0;i<=6;i++) {
@@ -388,164 +328,6 @@ static void writer(void) {
             assert(m->misc[0][PAGE]==42 && m->misc[0][PAGE+1]==255);
             assert(m->misc[1][BLOCK-1]==255);
         }
-    }
-}
-/* Exercise recovery through the manager and the physical writer together. */
-static int changes,restarts;
-static struct ab_package incoming;
-static int select_control(const struct ab_live *l,const char *next) {
-    assert(!strcmp(l->control,live.control) && transition(l,next));
-    strcpy(live.control,next);
-    changes++;
-    return 0;
-}
-static int restart_test(void) { restarts++; return 0; }
-#define isolated flow_isolated
-#define ab_control select_control
-#define ab_restart restart_test
-#include "abflow.c"
-#undef ab_restart
-#undef ab_control
-#undef isolated
-int __wrap_ab_txn_write(const char *dir,const struct ab_txn *t) {
-    assert(!strcmp(dir,AB_STATE));
-    txn=*t;
-    return 0;
-}
-int ab_services(const struct ab_live *l) { return l->rollback; }
-int ab_applied(char b[33],char d[65]) { strcpy(b,live.batch); strcpy(d,hash); return 0; }
-int ab_capture(char d[65]) { strcpy(d,hash); return 0; }
-int ab_load(const char *path,struct ab_package *p)
-{ assert(!strcmp(path,AB_NEW)); *p=incoming; return 0; }
-int ab_receipt(const struct ab_live *l,const struct ab_release *r,const char *c)
-{ (void)l; (void)r; (void)c; abort(); }
-int ab_stage(const struct ab_package *p,const struct ab_release *r,
-             const struct ab_txn *s,char path[256],char digest[65]) {
-    assert(p->r.serial>r->serial && !strcmp(s->boot_id,live.id));
-    strcpy(path,"/tmp/rg-ab-cache.abcdef.ubi");
-    strcpy(digest,hash);
-    return 0;
-}
-int __wrap_unlink(const char *path) {
-    extern int __real_unlink(const char *);
-    return !strcmp(path,"/tmp/rg-ab-cache.abcdef.ubi")?0:__real_unlink(path);
-}
-int ab_previous(struct ab_release *r) { (void)r; abort(); }
-static void joint(struct ab_package *p) {
-    struct ab_package cur={0};
-    cur.r.serial=live.serial;
-    strcpy(cur.r.batch,live.batch);
-    incoming=*p;
-    struct ab_live original=live;
-    struct ab_txn saved=txn;
-    for (int i=0;i<4;i++) {
-        reset(0,0);
-        changes=restarts=0;
-        live=original;
-        txn=saved;
-        strcpy(live.state,"recovery");
-        if (i==1) strcpy(txn.phase,"syncing");
-        if (i==2) strcpy(txn.boot_id,live.id);
-        if (i==3) live.control[8*(1-live.active)+3]='5';
-        if (i>=2) {
-            assert(ab_resume(&live,&cur,txn.batch) && !changes && !m->opened && !restarts);
-            continue;
-        }
-        assert(!ab_resume(&live,&cur,txn.batch));
-        assert(changes==(i?1:2) && restarts==1 && !strcmp(txn.phase,"pending"));
-        assert(m->opened==(i?0u:3u));
-        assert(!strcmp(txn.boot_id,i?saved.boot_id:live.id));
-    }
-    live=original;
-    txn=saved;
-    reset(0,0);
-}
-static void transaction(void) {
-    full=1;
-    reset(0,0);
-    assert(!ab_sha256_fd(MEDIA_FD,BLOCK,hash));
-    struct ab_package p={0};
-    memset(&p.f,-1,sizeof(p.f));
-    p.r.version=1;
-    p.r.serial=9;
-    live.serial=8;
-    memset(live.batch,'a',32);
-    memset(p.r.batch,'b',32);
-    strcpy(p.r.manifest_sha256,hash);
-    txn.serial=9;
-    strcpy(txn.batch,p.r.batch);
-    strcpy(txn.manifest_sha256,hash);
-    strcpy(txn.config_sha256,hash);
-    strcpy(txn.purpose,"upgrade");
-    strcpy(txn.phase,"writing");
-    for (unsigned a=0;a<2;a++) {
-        live.active=a;
-        strcpy(live.state,a?"recovery":"confirmed");
-        strcpy(live.control,a?"0e0600000f000100":"0f0001000e060000");
-        txn.source='a'+a;
-        txn.target='b'-a;
-        strcpy(txn.control,live.control);
-        strcpy(live.id,"00000000-0000-0000-0000-000000000000");
-        live.id[0]='a'+a;
-        strcpy(txn.boot_id,live.id);
-        struct ab_slot *s=&p.r.slots[1-a];
-        memcpy(s->regions,ab_expected[1-a],sizeof(s->regions));
-        fixture=s;
-        for (int j=BOOT;j<=ROOT;j++) {
-            s->regions[j].length=BLOCK;
-            strcpy(s->regions[j].sha256,hash);
-            p.f.fd[1-a][j]=file_fd(1-a,j);
-        }
-        const char *path="/tmp/rg-ab-cache.abcdef.ubi";
-        unsigned diff;
-        reset(0,0);
-        assert(!ab_prepare_io(&live,&p.r,0,&diff) && diff==0x7000 && !m->opened);
-        s->regions[15].offset++;
-        assert(ab_prepare_io(&live,&p.r,0,&diff)<0 && !m->opened);
-        s->regions[15].offset--;
-        assert(ab_program(&live,&p,path,hash,0,NULL)<0 && !m->opened);
-        assert(ab_program(&live,&p,path,hash,1u<<ROOT,NULL)<0 && !m->opened);
-        assert(ab_program(&live,&p,path,hash,0x8000|diff,NULL)<0 && !m->opened);
-        assert(ab_program(&live,&p,"","",diff,NULL)<0 && !m->opened);
-        strcpy(txn.phase,"syncing");
-        assert(ab_program(&live,&p,path,hash,diff,NULL)<0 && !m->opened);
-        strcpy(txn.phase,"writing");
-        for (int fault=5;fault<=6;fault++) {
-            reset(fault,0);
-            assert(ab_prepare_io(&live,&p.r,0,&diff)<0 && !m->opened);
-        }
-        for (int j=BOOT;j<=ROOT;j++) {
-            reset(7,expected_fd(j));
-            assert(ab_program(&live,&p,path,hash,diff,NULL)<0 && !m->opened);
-        }
-        for (int fault=0;fault<=4;fault++) {
-            for (int stop=fault?1:3;stop<=3;stop++) {
-                reset(fault,stop);
-                assert((ab_program(&live,&p,path,hash,diff,NULL)==0)==!fault);
-                assert(m->opened==(unsigned)stop);
-                assert(m->syncs==stop-(fault>0 && fault<4));
-                for (unsigned j=0;j<m->opened;j++)
-                    assert(m->targets[j]==s->regions[ROOT-j].mtd);
-                if (!fault) assert(m->writes==3*BLOCK/PAGE && m->erases==6);
-            }
-        }
-        /* A wide kernel can still install the v1 triplet. */
-        struct ab_txn saved=txn;
-        struct ab_package legacy=p;
-        legacy.r.serial=live.serial=txn.serial=10;
-        strcpy(txn.batch,live.batch);
-        strcpy(legacy.r.batch,live.batch);
-        strcpy(txn.purpose,"mirror");
-        reset(0,0);
-        assert(!ab_prepare_io(&live,&legacy.r,1,&diff) && diff==0x7000);
-        assert(!ab_program(&live,&legacy,path,hash,diff,NULL) && m->opened==3);
-        live.serial=8;
-        txn=saved;
-        reset(0,0);
-        live.id[35]='9';
-        assert(ab_program(&live,&p,path,hash,diff,NULL)<0 && !m->opened);
-        live.control[8*a+3]='1';
-        joint(&p);
     }
 }
 static void halves(char word[17],const char *self,const char *peer) {
@@ -568,6 +350,14 @@ static void factory_controls(void) {
     live=(struct ab_live){.serial=10,.id="00000000-0000-0000-0000-000000000000"};
     for (unsigned a=0;a<2;a++) {
         live.active=a;
+        char visit[17];
+        halves(visit,"0e000100","0f000100");
+        state("confirmed","0f000100","0e000100");
+        assert(visit_transition(&live,visit) && !factory_transition(&live,visit));
+        state("confirmed","0f000100","0e010100");
+        assert(!visit_transition(&live,visit));
+        state("pending","0f000000","0e000100");
+        assert(!visit_transition(&live,visit));
         state("confirmed","0f020100","0e010100");
         assert(allows("0f020102","0e010000"));
         assert(!allows("0e020100","0f030000")); /* Cannot skip the outgoing marker. */
@@ -596,9 +386,6 @@ static void factory_controls(void) {
 
         state("recovery","0f000102","0e040000");
         assert(allows("0f000102","0e000000") && !allows("0f000100","0e000100"));
-        live.rollback=1;
-        assert(!allows("0f000102","0e000000"));
-        live.rollback=0;
         state("confirmed","0f000100","0e030100");
         assert(!allows("0f000100","0e000100"));
     }
@@ -644,6 +431,8 @@ static void complete_bank(void) {
 
 static void factory_program(void) {
     full=2;
+    reset(0,0);
+    assert(!ab_sha256_fd(MEDIA_FD,BLOCK,hash));
     const char *path="/tmp/rg-ab-cache.abcdef.ubi";
     for (unsigned a=0;a<2;a++) {
         live=(struct ab_live){.active=a,.serial=10,.batch="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -753,9 +542,7 @@ int main(void) {
     m=mmap(NULL,sizeof(*m),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(m!=MAP_FAILED);
     controls();
-    fallback();
     writer();
-    transaction();
     factory_controls();
     factory_program();
     assert(!m->unsafe_writes);
@@ -766,7 +553,7 @@ int main(void) {
 
 class PhysicalIO(unittest.TestCase):
     def test_control_and_program(self):
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
             folder = Path(tmp)
             pins = {k: "0"*64 for k in abrelease.ORDER if k not in abrelease.SYSTEM}
             # Two erase blocks exercise both payload and erased tail under QEMU.
@@ -776,11 +563,10 @@ class PhysicalIO(unittest.TestCase):
                     header = header.replace(f", {size}, {length}, \"".encode(),
                                             f", 524288, {524288 if length else 0}, \"".encode())
             (folder / "abparts.h").write_bytes(header)
-            (folder / "abrefs.h").write_text(abhealth.header({}, "0"*64, "1"*64))
             src = folder / "exercise.c"
             src.write_text(HARNESS)
-            calls = "open read close fstat ioctl pread pwrite syscall reboot clock_gettime"
-            calls += " opendir readdir closedir fopen fcntl unlink ab_txn_read ab_txn_write"
+            calls = "open read close fstat ioctl pread pwrite syscall reboot"
+            calls += " opendir readdir closedir fopen fcntl"
             abbuild.program(folder, "exercise", [src, "abmanifest.c", "abtxn.c"],
                             flags=["-ffunction-sections", "-Wl,--gc-sections",
                                    *[f"-Wl,--wrap={name}" for name in calls.split()]])

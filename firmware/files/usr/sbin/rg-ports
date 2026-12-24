@@ -33,16 +33,22 @@ gadget=/sys/kernel/config/usb_gadget/rg
 # Configfs link names are arbitrary. Check their targets in each configuration.
 adb=unknown
 ecm=unknown
+network=unknown
 if [ -d "$gadget/configs/c.1" ]; then
 	adb=unlinked
 	ecm=unlinked
+	network=none
 	for link in "$gadget"/configs/*/*; do
 		[ -L "$link" ] || continue
 		target=$(readlink -f "$link") || continue
 		[ -d "$target" ] || continue
 		case "$target" in
 			"$gadget/functions/ffs.adb") adb=linked;;
-			"$gadget/functions/ecm.usb0") ecm=linked;;
+			"$gadget/functions/ecm.usb0"|"$gadget/functions/ncm.usb0"|"$gadget/functions/rndis.usb0")
+				mode=${target##*/}; mode=${mode%.usb0}
+				[ "$mode" != ecm ] || ecm=linked
+				case "$network" in none|"$mode") network=$mode;; *) network=conflict;; esac
+				;;
 		esac
 	done
 fi
@@ -64,7 +70,7 @@ case "$adb:$binding:$(field "$udc/state"):$ffs:$daemon" in
 	linked:*) exposure=incomplete;;
 	*) exposure=unknown;;
 esac
-echo "ADB rg_ffs=$adb functionfs=$ffs adbd=$daemon rg_exposure=$exposure ECM=$ecm udc=$binding"
+echo "ADB rg_ffs=$adb functionfs=$ffs adbd=$daemon rg_exposure=$exposure ECM=$ecm network=$network udc=$binding"
 
 # Device tree strings include a trailing NUL.
 property() {

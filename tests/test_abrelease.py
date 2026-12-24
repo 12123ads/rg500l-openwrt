@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from firmware import WORK, abrelease as ar, abupdate, fullimage, mtdpolicy, ubi, upgrade
+from firmware import WORK, abrelease as ar, abmedia, fullimage, mtdpolicy, ubi, upgrade
 
 
 class Release(unittest.TestCase):
@@ -16,7 +16,7 @@ class Release(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pins = {name: fullimage.sha(name.encode()) for name in ar.ORDER if name not in ar.SYSTEM}
-        cls.candidates = tuple(ar.Candidate(abupdate.Bundle(s, s.encode(), s.encode()*3680,
+        cls.candidates = tuple(ar.Candidate(abmedia.Bundle(s, s.encode(), s.encode()*3680,
                               b"boot-"+s.encode()), "a"*64, "b"*64, s.encode()*(24*ubi.LEB))
                                for s in "ab")
 
@@ -50,11 +50,11 @@ class Release(unittest.TestCase):
         for value in ("", "{{unresolved}}", "$$SEC1$$", "x\n", "a"*257):
             with self.subTest(size=len(value)):
                 options = dict(env, RG500L_TRIAL_SECRET=value)
-                run = subprocess.run([*cmd, "build", *(["unused"]*6)], capture_output=True, env=options)
+                run = subprocess.run([*cmd, "build", *(["unused"]*4), "--serial", "10"], capture_output=True, env=options)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn(b"login", run.stderr)
                 self.assertNotIn(b"Traceback", run.stderr)
-        for extra in (["verify", ".", ".", "bad"], ["build", *(["unused"]*6), "--serial", "7"]):
+        for extra in (["verify", ".", ".", "bad", "--backup", "."], ["build", *(["unused"]*4), "--serial", "7"]):
             run = subprocess.run([*cmd, *extra], capture_output=True, env=env)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn(b"STOP:", run.stderr)
@@ -77,7 +77,7 @@ class Release(unittest.TestCase):
                 ar.marker(serial, "0"*32, "a")
 
     def test_rebuilt_policy(self):
-        raw = ar.record(8, "3"*32, self.candidates, self.pins)
+        raw = ar.record(10, "3"*32, self.candidates, self.pins, vendor_info=self.vendor)
         slots = json.loads(raw)["slots"]
         for slot, nums in zip("ab", ((10, 11, *range(17, 30), 43), (12, 13, *range(30, 43), 44))):
             rows = slots[slot]["regions"]
@@ -86,9 +86,9 @@ class Release(unittest.TestCase):
                              ["boot-verified.img", "root_ro.sig", "rootfs.ubi"])
             self.assertEqual(rows[0]["sha256"], self.pins["mcf1"])
         with self.assertRaises(ValueError):
-            ar.record(8, "3"*32, self.candidates[::-1], self.pins)
+            ar.record(10, "3"*32, self.candidates[::-1], self.pins, vendor_info=self.vendor)
         with self.assertRaises(ValueError):
-            ar.record(8, "3"*32, self.candidates, {})
+            ar.record(10, "3"*32, self.candidates, {}, vendor_info=self.vendor)
         with self.assertRaises(ValueError):
             json.loads('{"a":1,"a":2}', object_pairs_hook=ar._unique)
 
@@ -133,8 +133,6 @@ class Release(unittest.TestCase):
             self.assertEqual(data["format"], ar.FORMAT_V2)
             self.assertEqual(data["vendor_info"], {"ENDC": "ENDC_211028", "length": len(self.vendor),
                                                     "sha256": fullimage.sha(self.vendor)})
-            with self.assertRaisesRegex(ValueError, "archived v1"):
-                ar.verify_archived(tree, pub, pin, d)
             for slot in "ab":
                 rows = data["slots"][slot]["regions"]
                 self.assertEqual([r["kind"] for r in rows].count("clone"), 11)
@@ -171,7 +169,7 @@ class Release(unittest.TestCase):
                 members = tar.getmembers()
                 self.assertEqual([m.name for m in members],
                                  ["manifest.json", "manifest.sig", "vendor_info",
-                                  *(f"{s}/{n}" for s in "ab" for n in abupdate.NAMES),
+                                  *(f"{s}/{n}" for s in "ab" for n in abmedia.NAMES),
                                   "payload/MCF_OTA_1.img", "payload/tee-new.img"])
                 self.assertTrue(all(m.isreg() for m in members))
                 self.assertEqual(tar.extractfile("vendor_info").read(), self.vendor)
@@ -247,13 +245,13 @@ class Release(unittest.TestCase):
             base = Path(tmp)
             pub, key, dest = base/"pub", base/"key", base/"out"
             subprocess.run([upgrade.USIGN, "-G", "-p", pub, "-s", key], check=True)
-            pin = ar.publish(dest, pub, key, 8, "3"*32, self.candidates, self.pins)
+            pin = ar.publish(dest, pub, key, 10, "3"*32, self.candidates, self.pins, vendor_info=self.vendor)
             raw, data, bundles = ar.authenticate(dest, pub, pin)
-            self.assertEqual(raw, ar.record(8, "3"*32, self.candidates, self.pins))
-            self.assertEqual(data["serial"], 8)
+            self.assertEqual(raw, ar.record(10, "3"*32, self.candidates, self.pins, vendor_info=self.vendor))
+            self.assertEqual(data["serial"], 10)
             self.assertEqual(bundles, [c.bundle for c in self.candidates])
             def inspect(bundle, public, expected):
-                self.assertEqual(expected, ar.marker(8, "3"*32, bundle.slot))
+                self.assertEqual(expected, ar.marker(10, "3"*32, bundle.slot))
                 original = self.candidates[bundle.slot == "b"]
                 return original, b"account"
 
@@ -261,8 +259,8 @@ class Release(unittest.TestCase):
             data["slots"]["b"]["regions"][0]["mtd"] = 10
             invalid = (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode()
             for payload in (invalid, raw.replace(b'"layout":', b'"junk":0,"layout":'),
-                            raw.replace(b'"serial":8', b'"serial":8,"serial":8'),
-                            raw.replace(ar.FORMAT.encode(), b"rg500l-offline-pair-v1")):
+                            raw.replace(b'"serial":10', b'"serial":10,"serial":10'),
+                            raw.replace(ar.FORMAT_V2.encode(), b"rg500l-offline-pair-v1")):
                 (dest/"manifest.json").write_bytes(payload)
                 (dest/"manifest.sig").write_bytes(upgrade.sign(payload, key))
                 with self.assertRaises(ValueError):
@@ -279,7 +277,7 @@ class Release(unittest.TestCase):
                 ar.checked_pair(dest, pub, pin, self.pins, inspect)
             target.write_bytes(self.candidates[0].bundle.boot)
             with self.assertRaises(ValueError):
-                ar.publish(dest, pub, key, 8, "3"*32, self.candidates, self.pins)
+                ar.publish(dest, pub, key, 10, "3"*32, self.candidates, self.pins, vendor_info=self.vendor)
             with self.assertRaises(ValueError):
                 ar.authenticate(dest, pub, "f"*64)
             piece = dest/"a"/upgrade.BOOT

@@ -17,9 +17,11 @@ class Guards(unittest.TestCase):
     def test_detached_mirrors(self):
         source = bytearray(b"\xa5" * (1 << 20))
         offsets = [i * 262144 + 2048 for i in range(4)]
-        for start in offsets:
-            source[start:start + 16] = bytes.fromhex("00414230ffffffff0f0101000e000100")
-        self.assertEqual(abbackup._control(source), "0f0101000e000100")
+        for retry in range(7):
+            control = f"0f{retry:02x}01000e000100"
+            for start in offsets:
+                source[start:start + 16] = bytes.fromhex("00414230ffffffff" + control)
+            self.assertEqual(abbackup._control(source), control)
         source[offsets[-1] + 31] ^= 1
         before = bytes(source)
         with self.assertRaisesRegex(ValueError, "mirror tails"):
@@ -37,6 +39,10 @@ class Guards(unittest.TestCase):
             source[start + 9:start + 11] = b"\x01\x00"
         with self.assertRaises(ValueError):
             abbackup._control(bytes(source))
+        for start in offsets:
+            source[start + 8:start + 16] = bytes.fromhex("0e0001000f000100")
+        with self.assertRaisesRegex(ValueError, "expected confirmed A"):
+            abbackup._control(source)
 
     def test_short_and_unknown(self):
         for raw in (b"", mtk.MARK, bytes(512)):

@@ -60,7 +60,6 @@ enum CCCI_FSM_COMMAND {
 	CCCI_COMMAND_WDT, /* from MD */
 	CCCI_COMMAND_EE, /* from MD */
 	CCCI_COMMAND_MD_HANG, /* from status polling thread */
-	CCCI_COMMAND_MED_EE, /* from MED*/
 	CCCI_COMMAND_MAX,
 };
 

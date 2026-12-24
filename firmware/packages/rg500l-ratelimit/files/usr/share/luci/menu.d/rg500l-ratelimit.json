@@ -1,0 +1,15 @@
+{
+  "admin/network/rg500l-ratelimit": {
+    "title": "客户端限速",
+    "order": 64,
+    "action": {
+      "type": "view",
+      "path": "rg500l/ratelimit"
+    },
+    "depends": {
+      "acl": [
+        "rg500l-ratelimit"
+      ]
+    }
+  }
+}

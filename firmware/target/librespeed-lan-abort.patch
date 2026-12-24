@@ -1,0 +1,11 @@
+--- a/web/assets/speedtest_worker.js
++++ b/web/assets/speedtest_worker.js
+@@ -266,6 +266,8 @@
+ function clearRequests() {
+ 	tverb("stopping pending XHRs");
+ 	if (xhr) {
++		// IP lookup and telemetry use one request, transfer tests use an array.
++		if (!Array.isArray(xhr)) xhr = [xhr];
+ 		for (var i = 0; i < xhr.length; i++) {
+ 			try {
+ 				xhr[i].onprogress = null;

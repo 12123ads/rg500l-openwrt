@@ -1,0 +1,6 @@
+{
+  "rgmodule-id": {
+    "description": "显式读取本机蜂窝模块 IMEI",
+    "read": { "ubus": { "rgmodule": ["imei"] } }
+  }
+}

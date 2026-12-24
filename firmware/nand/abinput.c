@@ -135,7 +135,7 @@ static int file_source(const char *path,struct stat *st)
     if (pin<0) return -1;
     int fd=-1;
     if (!fstat(pin,st) && S_ISREG(st->st_mode) && st->st_uid==geteuid() &&
-        !(st->st_mode&0022) && st->st_nlink==1 && st->st_size>0 && st->st_size<=LIMIT) {
+        !(st->st_mode&0022) && st->st_nlink==1 && st->st_size>0 && st->st_size<=LIMIT+65536) {
         char name[48];
         snprintf(name,sizeof(name),"/proc/self/fd/%d",pin);
         fd=open(name,O_RDONLY|O_CLOEXEC|O_NOATIME);
@@ -158,10 +158,26 @@ int ab_input_open(struct ab_input *in,const char *path)
 {
     if (!path || !*path || *path=='-') return -1;
     memset(in,0,sizeof(*in));
+    in->sourcefd=-1;
     size_t scheme=0;
     if (!strncmp(path,"http://",7)) scheme=7;
     else if (!strncmp(path,"https://",8)) scheme=8;
-    if (scheme) {
+    if (!strncmp(path,"container:",10)) {
+        in->sourcefd=file_source(path+10,&in->before);
+        if (in->sourcefd<0) return -1;
+        char descriptor[48];
+        snprintf(descriptor,sizeof(descriptor),"/proc/self/fd/%d",in->sourcefd);
+        char *const args[]={ROM_LOADER,"--library-path","/rom/lib:/rom/usr/lib",
+            "/rom/bin/busybox","tar","-xOf",descriptor,
+            "sysupgrade-quectel_rg500l-eu/ab256.ota",NULL};
+        int rc=fcntl(in->sourcefd,F_SETFD,0) ||
+               command(&in->channel,ROM_LOADER,args,-1,3600);
+        if (fcntl(in->sourcefd,F_SETFD,FD_CLOEXEC) || rc) {
+            close(in->sourcefd);
+            if (!rc) finish_channel(&in->channel,0);
+            return -1;
+        }
+    } else if (scheme) {
         if (fetch(&in->channel,path,scheme)) return -1;
     } else {
         in->channel.fd=file_source(path,&in->before);
@@ -170,12 +186,17 @@ int ab_input_open(struct ab_input *in,const char *path)
     size_t n=0;
     while (n<2) {
         ssize_t got=wire(in,in->buffer+n,2-n);
-        if (got<=0) return finish_channel(&in->channel,0);
+        if (got<=0) {
+            if (in->sourcefd>=0) close(in->sourcefd);
+            return finish_channel(&in->channel,0);
+        }
         n+=got;
     }
     in->gzip=in->buffer[0]==0x1f && in->buffer[1]==0x8b;
-    if (in->gzip && inflateInit2(&in->z,MAX_WBITS+16)!=Z_OK)
+    if (in->gzip && inflateInit2(&in->z,MAX_WBITS+16)!=Z_OK) {
+        if (in->sourcefd>=0) close(in->sourcefd);
         return finish_channel(&in->channel,0);
+    }
     in->z.next_in=in->buffer;
     in->z.avail_in=n;
     return 0;
@@ -240,13 +261,14 @@ int ab_input_finish(struct ab_input *in,int success)
         ok=ok && in->ended && !in->z.avail_in && !wire(in,&extra,1);
         if (inflateEnd(&in->z)!=Z_OK) ok=0;
     }
-    if (ok && !in->channel.pid) {
+    if (ok && (!in->channel.pid || in->sourcefd>=0)) {
         const struct stat *s=&in->before;
         struct stat t;
-        ok=!fstat(in->channel.fd,&t) && t.st_size==s->st_size &&
+        ok=!fstat(in->sourcefd>=0?in->sourcefd:in->channel.fd,&t) && t.st_size==s->st_size &&
            t.st_ctim.tv_sec==s->st_ctim.tv_sec && t.st_ctim.tv_nsec==s->st_ctim.tv_nsec &&
            t.st_mtim.tv_sec==s->st_mtim.tv_sec && t.st_mtim.tv_nsec==s->st_mtim.tv_nsec;
     }
+    if (in->sourcefd>=0 && close(in->sourcefd)) ok=0;
     return finish_channel(&in->channel,ok);
 }
 
