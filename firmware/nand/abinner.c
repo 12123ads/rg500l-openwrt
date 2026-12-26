@@ -240,9 +240,15 @@ static int tree_ok(const void *dt, unsigned size, const struct ab_release *relea
                             identity, s->preinit, NULL};
     const char *selector = slot ? "rg500l,ab-b" : "rg500l,ab-a", *empty = NULL;
     int nand = fdt_path_offset(dt, "/nfi@11005000/nand@0");
-    /* Release 39 introduces PID1-admitted, persistent MED; older releases stay direct. */
-    unsigned count = release->serial >= 39 ? 8 : 7;
-    return properties(dt, fdt_path_offset(dt, "/chosen"), keys, values, count) &&
+    int chosen = fdt_path_offset(dt, "/chosen"), len;
+    fdt_getprop(dt, chosen, keys[7], &len);
+    if (len != 0 && len != -FDT_ERR_NOTFOUND)
+        return 0;
+    int med = len == 0;
+    /* Signed releases through 39 have fixed transport profiles. */
+    if (release->serial <= 39 && med != (release->serial == 39))
+        return 0;
+    return properties(dt, chosen, keys, values, med ? 8 : 7) &&
         properties(dt, nand, &selector, &empty, 1) && partitions_ok(dt, nand, slot);
 }
 

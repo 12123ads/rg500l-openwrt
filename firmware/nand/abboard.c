@@ -266,7 +266,8 @@ static void selectors(const char *path,const char *allowed,unsigned serial)
                   !strcmp(key,"root-sha256") || !strcmp(key,"root-lebs") || !strcmp(key,"data-lebs"));
         }
     }
-    CHECK(!closedir(d) && found==(allowed!=NULL) && med==(!allowed && serial>=39));
+    CHECK(!closedir(d) && found==(allowed!=NULL));
+    if (!allowed && serial==39) CHECK(med);
 }
 
 static void live_read(struct ab_live *l)

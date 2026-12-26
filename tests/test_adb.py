@@ -10,6 +10,25 @@ from firmware import HERE, TOP, PRIVATE, WORK, adb, disk, upgrade
 
 
 class ADB(unittest.TestCase):
+    def test_initramfs_program_modes(self):
+        names = ("init", "bin/busybox", "resident-preinit")
+        with tempfile.TemporaryDirectory(dir=WORK) as name:
+            folder = Path(name)
+            for path in names:
+                upgrade.put(folder / path, path.encode(), 0o444 if path == "resident-preinit" else 0o755)
+
+            def members():
+                raw = subprocess.check_output(["cpio", "-o", "-H", "newc", "--owner=0:0", "--quiet"],
+                                              cwd=folder, input=("\n".join(names) + "\n").encode())
+                return adb.members(raw, names)
+
+            self.assertEqual(members(), {path: path.encode() for path in names})
+            for path in ("init", "bin/busybox"):
+                (folder / path).chmod(0o655)
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "unsafe initramfs member " + path):
+                    members()
+                (folder / path).chmod(0o755)
+
     @unittest.skipUnless((PRIVATE / "original/mtd29").exists(), "requires the local signed A")
     def test_factory_files(self):
         with tempfile.TemporaryDirectory(dir=WORK) as name:

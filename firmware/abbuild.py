@@ -9,7 +9,7 @@ import tempfile
 
 from kernel import mtk, pack
 from kernel.mtk import require
-from . import HERE, WORK, abmedia, abrelease as ar, abtools, disk, fullimage, image, mtdpolicy, root, ubi, upgrade
+from . import HERE, WORK, abmedia, abrelease as ar, abtools, adb, disk, fullimage, image, mtdpolicy, root, ubi, upgrade
 
 NAND = HERE / "nand"
 
@@ -117,20 +117,31 @@ def inspect(bundle, public, expected, desc, pins, extra=None):
             desc["root_lebs"] * ubi.LEB == len(volume), "wrong logical root")
     number, batch, _ = expected.decode("ascii").splitlines()
     serial = int(number)
-    tree = image.release_tree(desc["kernel"], volume, slot, serial=serial, batch=batch,
-                              preinit=desc["preinit"])
+    tree = mtk.boot_tree(bundle.boot)
     kernel = image.validated(bundle.boot, tree)
+    med = image.check_release_tree(tree, desc["kernel"], volume, slot, serial=serial,
+                                   batch=batch, preinit=desc["preinit"])
     key = fullimage.sha(kernel)
     require(key == desc["kernel"], "kernel differs from receipt")
     image.check_adb(kernel, tree)
     squash = ubi.payload(volume)
+    rd = image.release_ramdisk(kernel)
+    image.check_release_kernel(kernel, rd, slot, serial=serial, ppe=True, med=med)
+    dependencies = ("bin/busybox", "lib/libc.so", "lib/libgcc_s.so.1")
+    members = adb.members(gzip.decompress(rd), ("init", "resident-preinit", *dependencies))
+    pre = fullimage.sha(members["resident-preinit"])
+    abtools.arm64(members["init"])
+    require(desc["root_sha256"].encode() in members["init"] and expected + b"\0" in members["init"],
+            "wrong PID1 root or release binding")
+    require(pre == desc["preinit"], "wrong signed preinit binding")
     with upgrade.memory(squash) as fd:
-        shadow = disk.check_release_root(fd, public, expected)
-    with tempfile.TemporaryDirectory(dir=WORK) as name:
-        tmp = Path(name)
-        rd = release_initramfs(tmp, squash, volume, slot, serial=serial)
-        image.check_release_kernel(kernel, rd, slot, serial=serial, ppe=True)
-        pre = fullimage.sha(upgrade.read(tmp / "preinit", 32768))
+        shadow = disk.check_signed_root(fd, public, expected)
+        entries = root.entries(fd, dependencies)
+        for name in dependencies:
+            size = root.regular_file(entries, name, executable=name == "bin/busybox", maximum=16 << 20)
+            require(name in members and len(members[name]) == size and
+                    members[name] == root.read_file(fd, name, size), "changed early userspace dependency: " + name)
+            abtools.arm64(members[name])
     item = ar.Candidate(bundle, key, pre, volume)
     require(item.description(pins, extra) == desc, "wrong signed component descriptions")
     return item, shadow
@@ -140,8 +151,11 @@ def inspect(bundle, public, expected, desc, pins, extra=None):
 HOOK = "lib/preinit/02_default_set_state"
 
 
-def release_initramfs(tmp, squash, volume, slot, *, serial):
+def release_initramfs(tmp, squash, volume, slot, *, serial, med=None):
 
+    if med is None:
+        med = image.med_resident(serial)
+    image.check_med_mode(serial, med)
     action = mtdpolicy.release_action(slot)
     require(24 * ubi.LEB <= len(volume) <= 32 * ubi.LEB and not len(volume) % ubi.LEB
             and volume.startswith(squash) and len(ubi.payload(volume)) <= len(squash),
@@ -167,7 +181,7 @@ def release_initramfs(tmp, squash, volume, slot, *, serial):
                f'#define RG_RELEASE {json.dumps(release.decode("ascii"))}\n')
     source = tmp / "persistboot.c"
     source.write_bytes(defines.encode() + (NAND / "persistboot.c").read_bytes())
-    if image.med_resident(serial):
+    if med:
         subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch",
                         "-p1", "-i", NAND / "persistboot-med.patch"], cwd=tmp, check=True)
     digest = _compile(tmp, source, mask, volume)

@@ -140,28 +140,49 @@ class Inner(unittest.TestCase):
                         wrong = image.release_tree(self.key, self.volume, active, **expected)
                     self.verify(1, slot=slot, binding=expected, boot=image.sign(self.kernel, wrong))
 
-    def test_resident_med_profile_is_versioned_and_not_a_trial(self):
-        path = self.tmp / "med-profile.dtb"
-        for slot in (0, 1):
-            binding = dict(BINDING, serial=39)
-            tree = image.release_tree(self.key, self.volume, "ab"[slot], **binding)
-            self.verify(0, slot=slot, binding=binding, boot=image.sign(self.kernel, tree))
-            mutations = (("-d", "rg500l,med-resident", ()),
-                         ("-t", "rg500l,med-resident", ("enabled",)),
-                         ("-p", "rg500l,med-trial", ()),
-                         ("-p", "rg500l,med-peer", ()))
-            for operation, prop, value in mutations:
-                with self.subTest(slot=slot, operation=operation, prop=prop):
+    def test_signed_transport_modes(self):
+        path = self.tmp / "transport.dtb"
+        for slot, active in enumerate("ab"):
+            for serial, med in ((38, False), (39, True), (40, False), (40, True),
+                                (41, False), (41, True)):
+                with self.subTest(slot=active, serial=serial, med=med):
+                    binding = dict(BINDING, serial=serial)
+                    tree = image.release_tree(self.key, self.volume, active, med=med, **binding)
+                    self.verify(0, slot=slot, binding=binding, boot=image.sign(self.kernel, tree))
+                    if serial <= 39:
+                        path.write_bytes(tree)
+                        option = "-d" if med else "-p"
+                        subprocess.run(["fdtput", option, path, "/chosen", "rg500l,med-resident"],
+                                       check=True)
+                        self.verify(1, slot=slot, binding=binding,
+                                    boot=image.sign(self.kernel, path.read_bytes()))
+
+    def test_signed_invalid_med_properties(self):
+        path = self.tmp / "med-properties.dtb"
+        for slot, serial in ((0, 39), (1, 39), (1, 41)):
+            binding = dict(BINDING, serial=serial)
+            tree = image.release_tree(self.key, self.volume, "ab"[slot], med=True, **binding)
+            for options, prop, values in ((["-t", "s"], "rg500l,med-resident", ["enabled"]),
+                                          ([], "rg500l,med-trial", []),
+                                          ([], "rg500l,med-peer", []),
+                                          ([], "rg500l,unknown", [])):
+                with self.subTest(slot=slot, serial=serial, prop=prop):
                     path.write_bytes(tree)
-                    args = ["fdtput", operation]
-                    if operation == "-t":
-                        args.append("s")
-                    subprocess.run([*args, path, "/chosen", prop, *value], check=True)
+                    subprocess.run(["fdtput", *options, path, "/chosen", prop, *values], check=True)
                     self.verify(1, slot=slot, binding=binding,
                                 boot=image.sign(self.kernel, path.read_bytes()))
         path.write_bytes(self.tree)
-        subprocess.run(["fdtput", "-p", path, "/chosen", "rg500l,med-resident"], check=True)
+        subprocess.run(["fdtput", path, "/chosen", "rg500l,med-resident"], check=True)
         self.verify(1, boot=image.sign(self.kernel, path.read_bytes()))
+
+    def test_duplicate_signed_med_marker(self):
+        binding = dict(BINDING, serial=40)
+        path = self.tmp / "duplicate-marker.dtb"
+        path.write_bytes(image.release_tree(self.key, self.volume, "a", med=True, **binding))
+        # fdtput replaces existing keys. Rename a second, equal-length key in the string table.
+        subprocess.run(["fdtput", path, "/chosen", "second-med-resident"], check=True)
+        duplicate = path.read_bytes().replace(b"second-med-resident\0", b"rg500l,med-resident\0", 1)
+        self.verify(1, binding=binding, boot=image.sign(self.kernel, duplicate))
 
     def test_manifest_binding(self):
         for field, value in (("serial", 9), ("batch", "ef"*16), ("preinit", "ac"*32)):
