@@ -4,7 +4,7 @@
 
 ## 在电脑上准备升级包
 
-本页所在 `main` 分支默认构建序号 40，使用 direct/PPE，不启用 MED；尚未签发或实机验收 40。`med` 分支保留已验收的常驻 MED39。main 禁止新建 39，但仍识别其签名镜像和运行身份。旧 39 的升级校验器要求后续发行继续带 MED 标记，不能直接据此接受 main 的 direct40；跨分支部署须另行完成匹配校验器迁移与现场验收，不使用强制升级。下段为已部署 MED39 的历史交付身份，不是 main 新构建的产物。
+本页所在 `main` 分支默认构建序号 40，使用 direct/PPE，不启用 MED；`med` 分支默认启用 MED。两分支的新校验器均接受序号 40 起的两种已签名模式，并交叉核对设备树、内核与 PID1，不再按序号猜测模式。序号 39 保留原 MED 身份，main 禁止新建 39。此源码修复没有更新已部署 MED39 的旧校验器：从该旧系统首次切到 direct 仍须另行完成匹配校验器迁移，不使用强制升级。本轮未签发或部署新固件，下段仅为既有 MED39 的交付身份。
 
 当前序号 **39**，已部署批次 `053da744384527379eb2f9b9bd8f265b`，启用常驻 MED。交付容器为 [`dist/rg500l-eu-med39-sysupgrade.bin`](../dist/rg500l-eu-med39-sysupgrade.bin)，大小 29,724,413 字节，SHA-256 为 `ab564b325b5ce328759c2a35d5decc4d71dbe48cf7b8b010eb2cfb6bfd49037a`；内层清单 SHA-256 为 `facc42c74509b69417d7ca32abbea6709e1994d52fe982bd7a167f21ae51ff11`。两槽各占 32/32 个根卷 LEB，数据卷各 908 LEB，沿用 ROM 维护公钥 `669e40fae849403c`。板型参数为 `RG_PCIE_PORT=1 RG_SERIAL=39`。发行构建和复验使用 `--clone-from "$SOURCE_OTA" f211df9cced88ef25fb913623329be3c8183024fcf7f8899bbe63467769ffbd5`，其中 `SOURCE_OTA` 是已部署的序号 38 内层包。内层包和验收回执位于 `log/med-daily39-mmfuez_z/`，旧 38 归档和配套软件说明保留在[序号 38](history/releases.md#序号-38)。
 
@@ -37,6 +37,8 @@ python3 -B -m firmware.absysupgrade verify "$IMAGE"
 tar -xOf "$IMAGE" sysupgrade-quectel_rg500l-eu/ab256.ota | cmp - "$OTA"
 sha256sum "$IMAGE"
 ```
+
+历史包的 `verify` 以独立清单摘要、维护公钥和同机备份为信任输入，读取并核对包内签名根、设备树和嵌入启动归档，不读取当前 `root-mediatek` 或重编旧 PID1，也不执行包内程序。新包的构建阶段仍逐文件核对当前安装树。离线复验仍需现有 SquashFS 工具及用于独立目标校验的交叉工具链/QEMU。
 
 已有容器时跳过 `wrap`；从头构建整套交付物可执行一次 `make firmware-release BACKUP="$BACKUP" PUBLIC="$PUBLIC_KEY" SECRET="$SECRET" SERIAL="$SERIAL" OTA="$OTA" IMAGE="$IMAGE" FW_JOBS=8`。外层文件摘要用于核对上传，签名与内层清单摘要用于核对发行身份。选用额外非系统载荷或已验证的前一发行作为克隆来源时，构建和复验使用同一来源及独立摘要，参数见 `python3 -B -m firmware.abrelease build --help`。
 

@@ -34,33 +34,44 @@ class Board(unittest.TestCase):
             main.write_text(r"""
 #include "abboard.c"
 #include <assert.h>
+static void make_marker(const char *path)
+{
+    int fd=open(path,O_WRONLY|O_CREAT|O_EXCL,0600);
+    assert(fd>=0 && !close(fd));
+}
 static void check_selectors(unsigned serial,int success)
 {
     pid_t pid=fork();
     assert(pid>=0);
-    if (!pid) { selectors("chosen/",NULL,serial); _exit(0); }
+    if (!pid) {
+        selectors("chosen/",NULL,serial);
+        selectors("nand-a/","ab-a",serial);
+        selectors("nand-b/","ab-b",serial);
+        _exit(0);
+    }
     int status;
     assert(waitpid(pid,&status,0)==pid && WIFEXITED(status));
     assert((WEXITSTATUS(status)==0)==success);
 }
 int main(void)
 {
-    assert(!mkdir("chosen",0700));
-    check_selectors(38,1);
-    check_selectors(39,0);
-    check_selectors(40,1);
-    int marker=open("chosen/rg500l,med-resident",O_WRONLY|O_CREAT|O_EXCL,0600);
-    assert(marker>=0 && !close(marker));
-    check_selectors(39,1);
-    check_selectors(38,0);
+    assert(!mkdir("chosen",0700) && !mkdir("nand-a",0700) && !mkdir("nand-b",0700));
+    make_marker("nand-a/rg500l,ab-a");
+    make_marker("nand-b/rg500l,ab-b");
+    for (unsigned serial=38;serial<=41;serial++) check_selectors(serial,serial!=39);
+    make_marker("chosen/rg500l,med-resident");
+    for (unsigned serial=38;serial<=41;serial++) check_selectors(serial,serial>=39);
+    make_marker("nand-a/rg500l,med-resident");
     check_selectors(40,0);
-    marker=open("chosen/rg500l,med-trial",O_WRONLY|O_CREAT|O_EXCL,0600);
-    assert(marker>=0 && !close(marker));
+    assert(!unlink("nand-a/rg500l,med-resident"));
+    make_marker("chosen/rg500l,med-trial");
     check_selectors(39,0);
+    check_selectors(40,0);
     assert(!unlink("chosen/rg500l,med-trial"));
-    marker=open("chosen/rg500l,med-resident",O_WRONLY);
+    int marker=open("chosen/rg500l,med-resident",O_WRONLY);
     assert(marker>=0 && write(marker,"x",1)==1 && !close(marker));
     check_selectors(39,0);
+    check_selectors(41,0);
     unsigned char h[4][32]={{0,65,66,48,255,255,255,255,15,5,0,0,14,0,1,0}};
     for (int i=1;i<4;i++) memcpy(h[i],h[0],32);
     assert(record_ok(h,9,0));

@@ -16,8 +16,8 @@ import subprocess
 import tempfile
 import zlib
 
-from kernel.mtk import require
-from . import WORK, abbackup, abmedia, fullimage, identity, mtdpolicy, root, ubi, upgrade
+from kernel.mtk import require, boot_tree
+from . import HERE, WORK, abbackup, abmedia, fullimage, identity, mtdpolicy, root, ubi, upgrade
 
 FORMAT_V2 = "rg500l-ab256-release-v2"
 OTA_SERIAL = 10
@@ -605,6 +605,8 @@ def verify(directory, public, pin, backup, *, previous=None):
         def inspect(bundle, public, expected):
             return abbuild.inspect(bundle, public, expected, data["slots"][bundle.slot], pins, extra)
         release = _check_contents(raw, data, bundles, public, pins, inspect)
+        require(len({b"rg500l,med-resident" in boot_tree(bundle.boot) for bundle in bundles}) == 1,
+                "different slot transport modes")
         abbuild.cross_check(tree, public, pin, baseline, data)
         return release
 
@@ -653,7 +655,9 @@ def build(backup, public, secret, directory, serial, *, payloads=(), previous=No
           vendor_info=None):
     _profile()
     require(serial >= OTA_SERIAL, "only v2 OTA releases are built")
-    require(serial != 39, "Release 39 is MED-only; build it on the med branch")
+    if serial == 39:
+        require("CONFIG_RG500L_MED_RESIDENT=y" in (HERE / "target/config-6.18").read_text().splitlines(),
+                "Release 39 is MED-only; build it on the med branch")
     batch = secrets.token_hex(16)
     marker(serial, batch, "a")
     release_password()

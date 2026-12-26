@@ -9,7 +9,7 @@ import struct
 import subprocess
 import time
 
-from kernel.mtk import require
+from kernel.mtk import require, boot_tree
 from firmware import HERE, TOP, abbuild, abmedia, abseed, abrelease as ar, check, fullimage, image, mtdpolicy, ubi, upgrade
 from firmware.sim import abpreloader
 
@@ -137,7 +137,7 @@ def scanner(folder, candidate, serial):
     tmp = folder / ("scanner-" + b.slot)
     tmp.mkdir()
     abbuild.release_initramfs(tmp, ubi.payload(candidate.volume), candidate.volume, b.slot,
-                           serial=serial)
+                             serial=serial, med=image.MED_RESIDENT_DT in boot_tree(b.boot))
     # The physical boot hook includes OpenWrt's original set_state definition.
     # Keep it in the guest too, after adapting only the early ROM path and I/O.
     prefix = (abbuild.NAND / "01_rg500l_ab").read_bytes()

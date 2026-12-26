@@ -10,14 +10,21 @@ from . import HERE, abrelease as ar, abtools, adb, fullimage, image, root, ubi, 
 TARGET_ROOT = image.TREE / "build_dir" / image.TARGET / "root-mediatek"
 MODULE_DIR = "lib/modules/6.18.67"
 PPE_MODULES = ("nf_conntrack.ko", "nf_flow_table.ko")
+MODULE_PATHS = tuple(f"{MODULE_DIR}/{name}" for name in PPE_MODULES)
 LOCAL_FILES = ("etc/dropbear/authorized_keys", "root/.ssh/authorized_keys", "etc/rg500l/macs",
                "etc/rg500l-trial", "lib/preinit/01_rg500l_trial", "etc/rg500l-test-version")
+FORBIDDEN = (*LOCAL_FILES, "sbin/rgfull", "etc/rg500l/peer", "etc/rg500l/simulated",
+             "usr/sbin/rg-abhealth", "etc/rg500l/release-keys")
 REQUIRED = ("usr/sbin/dropbear", "usr/sbin/uhttpd", "www/luci-static/resources/luci.js",
             "sbin/upgraded", "usr/bin/fwtool", "usr/sbin/rg-ab", "bin/uclient-fetch",
             "opt/rg500l/vendor/usr/bin/mipc_wan_cli", "opt/rg500l/vendor/usr/bin/ql_datacall")
-STOCK = ("sbin/sysupgrade", "usr/libexec/validate_firmware_image", "lib/upgrade/fwtool.sh",
-         "lib/upgrade/common.sh", "lib/upgrade/stage2", "lib/upgrade/do_stage2",
-         "www/luci-static/resources/view/system/flash.js", "usr/share/rpcd/acl.d/luci-mod-system.json")
+STOCK_EXEC = ("sbin/sysupgrade", "usr/libexec/validate_firmware_image", "lib/upgrade/stage2",
+              "lib/upgrade/do_stage2", "sbin/procd", "etc/init.d/rg-identity")
+STOCK = (*STOCK_EXEC, "lib/upgrade/fwtool.sh", "lib/upgrade/common.sh", "lib/upgrade/platform.sh",
+         "etc/uci-defaults/99-rg500l-ppe", "lib/rg500l/config.sh", "www/luci-static/resources/view/system/flash.js",
+         "usr/share/rpcd/acl.d/luci-mod-system.json")
+AB_SCRIPTS = ("etc/init.d/rg-ab", "lib/rg500l/download-check")
+TOOL_DIRS = ("usr/lib/rg-ab", "usr/lib/rg-ab/bin", "usr/lib/rg-ab/lib")
 LINKS = {"etc/rc.d/S10rg-identity": "../init.d/rg-identity", "etc/rc.d/S99rg-ab": "../init.d/rg-ab"}
 
 
@@ -64,7 +71,7 @@ def build_root(folder, public, expected, extras):
     subprocess.run(["cp", "-a", "--reflink=auto", TARGET_ROOT, directory], check=True)
     for name in LOCAL_FILES:
         (directory / name).unlink(missing_ok=True)
-    for rel in ("usr/lib/rg-ab", "usr/lib/rg-ab/bin", "usr/lib/rg-ab/lib"):
+    for rel in TOOL_DIRS:
         d = directory / rel
         d.mkdir(exist_ok=True)
         d.chmod(0o755)
@@ -94,44 +101,51 @@ def build_root(folder, public, expected, extras):
 def check_release_root(fd, public, expected, extras=None):
     from . import abbuild
 
-    adb.check_root(fd)
-    files = root_files(public, expected)
     supplied = extras if extras is not None else (abbuild.scripts() | abtools.files() | pcie_trial_files())
-    files.update(supplied)
-    paths = set(STOCK) | {"sbin/procd", "lib/upgrade/platform.sh", "etc/init.d/rg-identity",
-                          "etc/uci-defaults/99-rg500l-ppe", "lib/rg500l/config.sh"}
+    files = supplied | root_files(public, expected)
+    paths = {*STOCK, *MODULE_PATHS}
     for package in (HERE / "packages").glob("*/files"):
         paths.update(p.relative_to(package).as_posix() for p in package.rglob("*") if p.is_file())
-    paths.update(f"{MODULE_DIR}/{name}" for name in PPE_MODULES)
-    forbidden = (*LOCAL_FILES, "sbin/rgfull", "etc/rg500l/peer", "etc/rg500l/simulated",
-                 "usr/sbin/rg-abhealth", "etc/rg500l/release-keys")
-    entries = root.entries(fd, {*paths, *files, *LINKS, *REQUIRED, *forbidden, "etc/shadow",
-                                "usr/lib/rg-ab", "usr/lib/rg-ab/bin", "usr/lib/rg-ab/lib"})
-    require(not entries.keys() & set(forbidden), "local identity or trial code in release")
+    for name in paths:
+        path = TARGET_ROOT / name
+        mode = stat.S_IMODE(path.stat().st_mode)
+        files[name] = (upgrade.read(path.resolve(), 4 << 20), mode)
+    return _check_root(fd, files, current_scripts=True)
+
+
+def check_signed_root(fd, public, expected):
+    """Inspect a root whose complete volume signature and digest the caller has verified."""
+    return _check_root(fd, root_files(public, expected), current_scripts=False)
+
+
+def _check_root(fd, files, *, current_scripts):
+    adb.check_root(fd, current_scripts=current_scripts)
+    entries = root.entries(fd, {*STOCK, *AB_SCRIPTS, *MODULE_PATHS, *files, *LINKS,
+                                *REQUIRED, *FORBIDDEN, *TOOL_DIRS, "etc/shadow"})
+    require(all(name not in entries for name in FORBIDDEN), "local identity or trial code in release")
     for name, target in LINKS.items():
         root.link(entries, name, target)
     for name in REQUIRED:
         root.regular_file(entries, name, minimum=2)
     require(entries["usr/sbin/rg-ab"][0] == "-rwx------", "wrong manager permissions")
-    for name in ("usr/lib/rg-ab", "usr/lib/rg-ab/bin", "usr/lib/rg-ab/lib"):
-        require(entries[name][0] == "drwxr-xr-x", "wrong tool directory permissions: " + name)
-    for name in paths:
-        path = TARGET_ROOT / name
-        mode = stat.S_IMODE(path.stat().st_mode)
-        files[name] = (upgrade.read(path.resolve(), 4 << 20), mode)
+    for name in TOOL_DIRS:
+        require(name in entries and entries[name][0] == "drwxr-xr-x",
+                "wrong tool directory permissions: " + name)
+    for name in (*STOCK, *AB_SCRIPTS, *MODULE_PATHS):
+        root.regular_file(entries, name, executable=name in STOCK_EXEC or name in AB_SCRIPTS)
     for name, (data, mode) in files.items():
         root.regular_file(entries, name)
-        require(entries[name][0] == stat.filemode(stat.S_IFREG | mode)
+        require(entries[name][0] == stat.filemode(stat.S_IFREG | mode) and entries[name][1] == len(data)
                 and root.read_file(fd, name, len(data)) == data, "changed installed file: " + name)
-    procd = files["sbin/procd"][0]
-    abtools.arm64(procd)
-    require(all(marker in procd for marker in (b"/rom/lib/rg500l/download-check\0", b"reboot_download\0",
-                b"rg500l-download-started\0", b"/sbin/upgraded\0", b"UPGRADE_OPT_\0")),
-            "missing guarded native procd handler")
-    for name in PPE_MODULES:
-        data = files[f"{MODULE_DIR}/{name}"][0]
+    for name in ("sbin/procd", *MODULE_PATHS):
+        data = files[name][0] if name in files else root.read_file(fd, name, 4 << 20)
         abtools.arm64(data)
-        require(b"vermagic=6.18.67 " in data, "wrong module ABI: " + name)
+        if name == "sbin/procd":
+            require(all(marker in data for marker in (b"/rom/lib/rg500l/download-check\0", b"reboot_download\0",
+                        b"rg500l-download-started\0", b"/sbin/upgraded\0", b"UPGRADE_OPT_\0")),
+                    "missing guarded native procd handler")
+        else:
+            require(b"vermagic=6.18.67 " in data, "wrong module ABI: " + name)
     return release_shadow(fd, entries)
 
 

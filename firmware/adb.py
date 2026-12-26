@@ -23,17 +23,23 @@ SCRIPTS = {INIT: HERE / "files" / INIT, GADGET: HERE / "adb/gadget.sh"}
 USB = "etc/config/usb"
 USB_CONFIG = b"config usb 'adb'\n\toption service_adb_enable '1'\n"
 PATHS = (*FACTORY, *SCRIPTS, USB)
+INITRD_EXEC = ("init", "bin/busybox", DAEMON, *SCRIPTS)
 OBSOLETE = ("usr/libexec/rg-adbd", "etc/uci-defaults/99-rg-adb")
 
 
-def verify(files):
-    require(set(PATHS) <= files.keys() and not files.keys() & set(OBSOLETE),
+def _verify(paths, read, *, current_scripts):
+    require(all(path in paths for path in PATHS) and not any(path in paths for path in OBSOLETE),
             "missing factory USB files or stale diagnostic service")
-    require(files[USB] == USB_CONFIG, "ADB service disabled or USB settings changed")
+    require(read(USB) == USB_CONFIG, "ADB service disabled or USB settings changed")
     for path, (_, pin) in FACTORY.items():
-        require(hashlib.sha256(files[path]).hexdigest() == pin, f"wrong USB input: {path}")
-    for path, src in SCRIPTS.items():
-        require(files[path] == src.read_bytes(), f"stale USB script: {path}")
+        require(hashlib.sha256(read(path)).hexdigest() == pin, f"wrong USB input: {path}")
+    if current_scripts:
+        for path, src in SCRIPTS.items():
+            require(read(path) == src.read_bytes(), f"stale USB script: {path}")
+
+
+def verify(files):
+    _verify(files, files.__getitem__, current_scripts=True)
 
 
 def stage(tree):
@@ -56,13 +62,13 @@ def stage(tree):
         upgrade.put(tree / path, data, 0o755 if path == DAEMON or path in SCRIPTS else 0o644)
 
 
-def check_root(fd):
+def check_root(fd, *, current_scripts=True):
     link = "etc/rc.d/S13rg-usb"
     index = root.entries(fd, (*PATHS, *OBSOLETE, link))
     root.link(index, link, "../init.d/rg-usb")
     for path in PATHS:
-        root.regular_file(index, path, executable=path == DAEMON or path in SCRIPTS)
-    verify({p: root.read_file(fd, p, 1 << 20) for p in (*PATHS, *OBSOLETE) if p in index})
+        root.regular_file(index, path, executable=path == DAEMON or path in SCRIPTS, maximum=1 << 20)
+    _verify(index, lambda path: root.read_file(fd, path, 1 << 20), current_scripts=current_scripts)
 
 
 def check_initrd(kernel):
@@ -94,7 +100,7 @@ def members(raw, wanted):
             path = name.decode("ascii")
             require(path not in found and stat.S_ISREG(mode) and not uid and not gid and
                     nlink == 1 and not mode & 0o022 and
-                    (path not in (*SCRIPTS, DAEMON) or mode & 0o100),
+                    (path not in INITRD_EXEC or mode & 0o100),
                     "unsafe initramfs member " + path)
             found[path] = raw[start:start+length]
     return found

@@ -23,10 +23,11 @@ boot() (
     action="ab-$slot"
     printf '%s\000' "$action" | cmp -s - /proc/device-tree/chosen/rg500l,action
     med=/proc/device-tree/chosen/rg500l,med-resident
-    if [ "$serial" -eq 39 ]; then
-        [ -f "$med" ] && [ ! -s "$med" ] || exit 1
-    else
-        [ ! -e "$med" ]
+    [ ! -L "$med" ] || exit 1
+    if [ -e "$med" ]; then
+        [ "$serial" -ge 39 ] && [ -f "$med" ] && [ ! -s "$med" ] || exit 1
+    elif [ "$serial" -eq 39 ]; then
+        exit 1
     fi
     awk -v slot="$slot" '
         { for (i=1;i<=NF;i++) if ($i ~ /^bootslot=/) {

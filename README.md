@@ -9,7 +9,7 @@
 | 处理失联、拒写或配置损坏，找同机备份 | [故障与恢复](firmware/RECOVERY.md) |
 | 判断功能是否在对应硬件上通过 | [能力对照](firmware/COMPARISON.md) · [待验证项](ROADMAP.md) |
 
-本分支 `main` 不启用 MED，使用 direct/PPE，默认构建序号 40；`med` 保存启用常驻 MED 的序号 39 版本。两者保留持久 UBIFS 和标准 A/B 升级。main 保留旧 MED39 的验签与身份识别，但禁止新建 39，序号 40 及以后不启用 MED；PMIF-P 供电修正继续保留。分支切换不改变设备，当前主线 40 尚未签发或实机验收。当前槽位与实测结果只在[实机状态](firmware/EL2_FAILURE.md#当前状态)维护，历史过程从该页索引按需查阅；未完成的验收集中在 [ROADMAP](ROADMAP.md)。
+本分支 `main` 不启用 MED，使用 direct/PPE，默认构建序号 40；`med` 保存启用常驻 MED 的序号 39 版本。两者保留持久 UBIFS 和标准 A/B 升级。main 默认构建 direct，med 默认构建 MED；序号 40 起，两分支使用相同验包规则，从已签名设备树读取模式并核对内核和 PID1。旧 MED39 保持原身份，main 禁止新建 39；PMIF-P 供电修正继续保留。分支切换不改变设备，当前主线 40 尚未签发或实机验收。当前槽位与实测结果只在[实机状态](firmware/EL2_FAILURE.md#当前状态)维护，历史过程从该页索引按需查阅；未完成的验收集中在 [ROADMAP](ROADMAP.md)。
 
 ## 目录与修改入口
 
