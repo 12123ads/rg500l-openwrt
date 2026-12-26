@@ -59,7 +59,7 @@ SOURCE_PATTERNS = {
     "firmware/packages/luci-app-rg500l/files/usr/libexec/rpcd": "rgslots rgmodule",
     "firmware/packages/rg500l-webui": """
         API.md LICENSE* NOTICE* home-index.uc legacy-index.sh
-        files/usr/share/rg500l-webui/uhttpd.json
+        files/www/cgi-bin/rg500l-hostname files/usr/share/rg500l-webui/uhttpd.json
         files/usr/share/ucode/luci/controller/*.uc files/usr/share/ucode/rg500l/*.uc
         frontend/LICENSE* frontend/NOTICE* frontend/*.md frontend/*.json frontend/*.ts frontend/*.html
         frontend/src/**/* frontend/public/**/* frontend/scripts/* frontend/licenses/**/* frontend/tests/*.ts

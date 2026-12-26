@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rg500l-webui
 PKG_VERSION:=1.0
-PKG_RELEASE:=19
+PKG_RELEASE:=20
 PKG_LICENSE:=GPL-2.0-only MIT BSD-2-Clause
 PKG_FILE_DEPENDS:=$(CURDIR)/frontend/src $(wildcard $(CURDIR)/frontend/public $(CURDIR)/frontend/scripts $(CURDIR)/frontend/*.json $(CURDIR)/frontend/*.ts $(CURDIR)/frontend/*.html)
 

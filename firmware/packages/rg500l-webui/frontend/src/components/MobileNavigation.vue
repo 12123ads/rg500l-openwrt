@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { deviceName } from "../deviceName"
 import { t } from '../i18n'
 import { ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
@@ -70,7 +71,7 @@ onUnmounted(() => { wide.removeEventListener('change', onResize); if (open.value
           </div>
         </nav>
         <div class="mobile-drawer__logout"><LogoutButton /></div>
-        <div class="mobile-drawer__footer">39Wrt <span>FWA WebUI</span></div>
+        <div class="mobile-drawer__footer">{{ deviceName }} <span>FWA WebUI</span></div>
       </div>
     </dialog>
   </Teleport>

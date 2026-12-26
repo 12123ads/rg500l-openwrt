@@ -1,4 +1,5 @@
 import { watch } from 'vue'
+import { deviceName, loadDeviceName } from './deviceName'
 import { locale, t } from './i18n'
 import { createRouter, createWebHashHistory } from 'vue-router'
 import { pages } from './navigation'
@@ -52,7 +53,8 @@ export const router = createRouter({
   scrollBehavior: (_to, _from, savedPosition) => savedPosition || { top: 0 },
 })
 installNavigationRecovery(router)
-watch([router.currentRoute, locale], ([route]) => {
+void loadDeviceName()
+watch([router.currentRoute, locale, deviceName], ([route]) => {
   const title = (route.meta.page as typeof pages[number] | undefined)?.title
-  document.title = title ? '39Wrt · ' + t(title) : '39Wrt'
+  document.title = title ? deviceName.value + ' · ' + t(title) : deviceName.value
 }, { immediate: true })

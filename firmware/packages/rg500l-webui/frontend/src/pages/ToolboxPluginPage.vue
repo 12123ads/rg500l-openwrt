@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { deviceName } from "../deviceName"
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {useRoute} from 'vue-router'
 import {locale,t,errorText} from '../i18n'
@@ -43,7 +44,7 @@ async function message(event:MessageEvent){
 }
 watch(()=>route.params.id,load,{immediate:true})
 watch(locale,context)
-watch(title,value=>{document.title='39Wrt · '+value})
+watch([title, deviceName], ([value, name])=>{document.title=name+' · '+value})
 watch(()=>toolbox.value?.plugins,items=>{if(items && plugin.value && !items.some(p=>p.id===plugin.value?.id)){++serial;content.value='';channel='';error.value='插件不可用'}})
 const themeObserver=new MutationObserver(context), colorScheme=matchMedia('(prefers-color-scheme: dark)')
 onMounted(()=>{window.addEventListener('message',message);themeObserver.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});colorScheme.addEventListener('change',context)})
