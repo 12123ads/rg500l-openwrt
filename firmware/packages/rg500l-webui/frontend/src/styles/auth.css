@@ -4,7 +4,7 @@
 .auth-river__veil { position: absolute; inset: 0; background: radial-gradient(ellipse at 48% 35%, var(--glass-veil), transparent 68%), linear-gradient(180deg, var(--glass-veil), transparent 50%, var(--glass-veil)); }
 .auth-header { width: 100%; max-width: calc(var(--content-width) + var(--gutter) * 2); margin-inline: auto; display: flex; align-items: center; justify-content: space-between; padding: max(1.25rem, env(safe-area-inset-top)) clamp(1.25rem, 4vw, 4rem) 1rem; }
 .auth-header .wordmark { font-size: 1.75rem; }
-.auth-header .wordmark span { color: inherit; opacity: .7; }
+
 .auth-header .popover-trigger { background: var(--glass-control); }
 .auth-main { flex: 1; display: grid; place-items: center; padding: 2rem 1rem; }
 .auth-card { color:var(--text); width: min(100%, 27rem); padding: 2rem; border-radius: var(--radius-lg); background: var(--glass-card); border: 1px solid var(--border); box-shadow: var(--shadow-popup); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); }

@@ -71,7 +71,7 @@ onUnmounted(() => { wide.removeEventListener('change', onResize); if (open.value
           </div>
         </nav>
         <div class="mobile-drawer__logout"><LogoutButton /></div>
-        <div class="mobile-drawer__footer">{{ deviceName }} <span>FWA WebUI</span></div>
+        <div class="mobile-drawer__footer">{{ deviceName }}</div>
       </div>
     </dialog>
   </Teleport>

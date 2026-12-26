@@ -128,7 +128,7 @@ onBeforeUnmount(() => { active=false;cancelButton();document.removeEventListener
 <template>
   <div class="auth-page">
     <AuthRiver />
-    <header class="auth-header"><span class="wordmark">{{ deviceName }}<span>FWA</span></span><div class="auth-header-actions"><LanguagePicker /><AppearancePicker /></div></header>
+    <header class="auth-header"><span class="wordmark">{{ deviceName }}</span><div class="auth-header-actions"><LanguagePicker /><AppearancePicker /></div></header>
     <main class="auth-main">
       <Transition name="auth-step" mode="out-in">
         <section :key="phase" class="auth-card" :aria-busy="busy || authLoading" aria-labelledby="auth-title">

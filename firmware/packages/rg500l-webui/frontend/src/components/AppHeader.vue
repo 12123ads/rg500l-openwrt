@@ -25,7 +25,7 @@ onBeforeUnmount(() => {
 <template>
   <header ref="header" class="app-header">
     <div class="app-header__inner">
-      <RouterLink class="wordmark" to="/" :aria-label="deviceName + ' · ' + t('总览')">{{ deviceName }}<span>FWA</span></RouterLink>
+      <RouterLink class="wordmark" to="/" :aria-label="deviceName + ' · ' + t('总览')">{{ deviceName }}</RouterLink>
       <PrimaryNavigation />
       <div class="header-actions">
         <LanguagePicker /><AppearancePicker /><div class="header-logout"><LogoutButton /></div>

@@ -29,7 +29,7 @@ svg { display: block; }
 .app-header { position: sticky; top: 0; z-index: 30; background: var(--surface); border-bottom: 1px solid var(--border); container: app-header / inline-size; }
 .app-header__inner { width: 100%; max-width: calc(var(--content-width) + var(--gutter) * 2); margin: 0 auto; padding: max(.75rem, env(safe-area-inset-top)) var(--gutter) .75rem; min-height: 4.5rem; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: var(--space-6); }
 .wordmark { font-size: 1.375rem; font-weight: var(--weight-bold); letter-spacing: -.05em; display: inline-flex; align-items: baseline; gap: .6rem; justify-self: start; line-height: 2rem; }
-.wordmark > span { color: var(--text-tertiary); font-size: .625rem; letter-spacing: .12em; font-weight: var(--weight-semibold); }
+
 .header-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 .primary-nav { display: flex; align-items: center; gap: .25rem; }
 .nav-link, .primary-nav .popover-trigger { min-height: 2.75rem; padding: .625rem .85rem; border-radius: var(--radius-sm); font-size: var(--font-md); font-weight: var(--weight-medium); white-space: nowrap; color: var(--text-secondary); }
@@ -55,7 +55,7 @@ svg { display: block; }
 @media (max-width: 42rem) {
   .app-header__inner { min-height: 3.75rem; padding-top: max(.5rem, env(safe-area-inset-top)); padding-bottom: .5rem; gap: var(--space-3); }
   .wordmark { font-size: 1.25rem; }
-  .wordmark > span { display: none; }
+
   .page-container { padding-top: var(--space-6); }
 }
 @media (prefers-reduced-motion: reduce) {
