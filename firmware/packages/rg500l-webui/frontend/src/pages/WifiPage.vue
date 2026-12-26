@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { t, errorText, formatDate } from '../i18n'
-import { apStatusText } from '../data/apWifi'
+import { t, errorText } from '../i18n'
+import { apChanges } from '../data/apWifi'
+import ApStations from '../components/ApStations.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { refreshWifi, saveWifi, useWifi, wifiDetails, type WifiAccessTarget, type WifiConfig, type WifiDetails, type WifiMode } from '../composables/useWifi'
@@ -22,11 +23,9 @@ const details = ref<WifiDetails>(), loading = ref(true), error = ref(''), select
 const mode = ref<WifiMode>('independent'), members = ref<string[]>([]), baseline = ref('')
 const band = computed(() => index.value?.bands.find(b => route.name === 'wifi-' + b.id))
 const radioStates = computed(() => (band.value?.interfaces || Object.keys(index.value?.hostapd || {})).map(name => index.value?.hostapd?.[name]))
-const radioStatus = computed(() => index.value?.ap
-  ? apStatusText(index.value.ap, selectedInterface.value, t, ms => formatDate(ms, { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
-  : radioStates.value.includes('DFS') ? '雷达检测中（DFS）' : radioStates.value.some(s => s === 'ACS' || s === 'HT_SCAN') ? '自动选频中' : '')
+const radioStatus = computed(() => radioStates.value.includes('DFS') ? '雷达检测中（DFS）' : radioStates.value.some(s => s === 'ACS' || s === 'HT_SCAN') ? '自动选频中' : '')
 let radioTimer: ReturnType<typeof setInterval> | undefined
-onMounted(() => { radioTimer = setInterval(() => { if (!document.hidden) void refreshWifi(true) }, 5000) })
+onMounted(() => { radioTimer = setInterval(() => { if (!document.hidden && !busy.value) void refreshWifi(true) }, index.value?.ap ? 15000 : 5000) })
 onBeforeUnmount(() => clearInterval(radioTimer))
 const modePage = computed(() => !band.value)
 const compatibleRadio = computed(() => details.value?.configs.some(c => c.band === '2g' && c.compatibility))
@@ -60,8 +59,10 @@ const combinations = computed(() => {
 })
 const combination = computed({get: () => members.value.join(','), set: value => { members.value = value.split(',') }})
 const disabled = computed(() => busy.value || loading.value)
-const settingsLocked = computed(() => disabled.value || !!index.value?.ap)
-const dirty = computed(() => !index.value?.ap && details.value && baseline.value !== signature())
+const dirty = computed(() => details.value && baseline.value !== signature())
+const changed = computed(() => !!details.value && details.value.index.revision !== index.value?.revision)
+const settingsLocked = computed(() => disabled.value || !!index.value?.ap && (!band.value?.configurable || !!indexError.value || changed.value))
+const notice = computed(() => error.value || indexError.value || index.value?.ap?.error || (dirty.value && changed.value ? '配置已变更，请撤销草稿' : ''))
 const modes = computed(() => {
   const options = [{ id: 'independent', label: '独立配置' }]
   if (index.value?.unified_supported && (!compatibleRadio.value || index.value.mode === 'unified')) {
@@ -72,6 +73,7 @@ const modes = computed(() => {
 })
 const compatibleEncryptions = ['none', 'psk-mixed', 'psk2']
 const encryptions = computed(() => {
+  if (current.value?.encryptions) return current.value.encryptions
   if (modePage.value || band.value?.id === '6g') return ['owe', 'sae']
   if (compatibleRadio.value) return compatibleEncryptions
   return ['none', 'owe', 'psk2', 'psk-mixed', 'sae', 'sae-mixed']
@@ -82,10 +84,10 @@ const incompatibleSecurity = computed(() => !modePage.value && compatibleRadio.v
   !!current.value && !compatibleEncryptions.includes(current.value.encryption))
 const invalidCompatibilityKey = computed(() => {
   const cfg = current.value
-  if (modePage.value || incompatibleSecurity.value || !cfg?.compatibility || cfg.encryption === 'none') return false
+  if (modePage.value || incompatibleSecurity.value || !cfg || !cfg.compatibility && !cfg.encryptions || !['psk2','psk-mixed','sae','sae-mixed'].includes(cfg.encryption)) return false
   if (!cfg.password) return !cfg.has_password
   const length = new TextEncoder().encode(cfg.password).length
-  return !(/^[0-9a-f]{64}$/i.test(cfg.password) || length >= 8 && length <= 63 && !/[\x00-\x1f\x7f\ud800-\udfff]/u.test(cfg.password))
+  return !(['psk-mixed','psk2'].includes(cfg.encryption) && /^[0-9a-f]{64}$/i.test(cfg.password) || length >= 8 && length <= 63 && !/[\x00-\x1f\x7f\ud800-\udfff]/u.test(cfg.password))
 })
 const invalidNetwork = computed(() => invalidSsid.value || incompatibleSecurity.value || invalidCompatibilityKey.value)
 function toggleCompatibility(on: boolean) {
@@ -168,7 +170,6 @@ async function load(force = false) {
     if (draft) {
       details.value = draft.details; mode.value = draft.mode; members.value = draft.members || []
       selectedInterface.value = draft.selectedInterface; accessInterface.value = draft.accessInterface || 'linked'; baseline.value = draft.baseline
-      if (draft.details.index.revision !== index.value.revision) error.value = '配置已变更，请撤销草稿'
       return
     }
     selectedInterface.value = selectedInterface.value || band.value?.primary || band.value?.interfaces[0] || ''
@@ -187,7 +188,7 @@ watch(mode, value => {
 async function apply() {
   error.value = ''
   confirmAccess.value = false
-  if (!details.value || disabled.value || !dirty.value || invalidAccess.value || !onlyAccess.value && invalidNetwork.value) return
+  if (!details.value || settingsLocked.value || !dirty.value || invalidAccess.value || !onlyAccess.value && invalidNetwork.value) return
   try {
     const cfg = current.value
     const submittedMode = modePage.value && !onlyAccess.value ? mode.value : undefined
@@ -196,7 +197,7 @@ async function apply() {
     } : modePage.value ? {
       kind: 'mode', mode: mode.value, values: cfg ? { ssid: cfg.ssid, encryption: cfg.encryption, password: cfg.password || undefined } : undefined,
       txpower: cfg?.txpower, members: mode.value === 'mlo' ? members.value : undefined, source_interface: cfg?.interface,
-    } : { kind: 'band', interface: selectedInterface.value, values: cfg ? { ...values(cfg), ...radio(cfg) } : undefined }
+    } : { kind: 'band', interface: selectedInterface.value, values: cfg && index.value?.ap ? apChanges(cfg, baselineData.value.configs![0]) : cfg ? { ...values(cfg), ...radio(cfg) } : undefined }
     if (submitAccess.value) params.access = access.value
     await saveWifi(params, details.value.index.revision)
     clearWifiDraft(pageKey)
@@ -220,7 +221,7 @@ onBeforeRouteLeave(() => {
   } else clearWifiDraft(pageKey)
 })
 watch(() => index.value?.revision, () => {
-  if (active && index.value?.ap && !loading.value) void load()
+  if (active && index.value?.ap && !loading.value && !busy.value && !dirty.value) void load()
 })
 onMounted(() => { void load() })
 </script>
@@ -228,7 +229,7 @@ onMounted(() => { void load() })
   <div class="settings-page wifi-page" :aria-busy="disabled">
     <p v-if="radioStatus" class="wifi-runtime-status" role="status">{{ t(radioStatus) }}</p>
     <div class="wifi-heading"><h2>{{ band?.label || (index?.mode === 'independent' ? t('多频合一 / MLO') : 'Wi-Fi') }}</h2><AppButton variant="secondary" :disabled="disabled" @click="load(true)">{{ dirty ? t('撤销修改') : t('刷新') }}</AppButton></div>
-    <p v-if="error || indexError" class="auxiliary-error" role="alert">{{ errorText(error || indexError) }}</p>
+    <p v-if="notice" class="auxiliary-error" role="alert">{{ errorText(notice) }}</p>
     <div v-if="loading && !details" class="wifi-empty" role="status">{{ t('正在读取无线配置…') }}</div>
     <div v-else-if="!index?.available" class="wifi-empty">{{ t('未检测到 Wi-Fi 接口') }}</div>
     <template v-else-if="details">
@@ -262,5 +263,6 @@ onMounted(() => { void load() })
         </template>
       </AppModal>
     </template>
+    <ApStations v-if="index?.ap" :view="index.ap" :iface="selectedInterface" />
   </div>
 </template>

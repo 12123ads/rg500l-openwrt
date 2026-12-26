@@ -14,14 +14,15 @@ export interface WifiIndex {
 }
 export interface WifiAccessTarget { interface: string; ssid: string; access?: WifiAccess }
 export interface WifiConfig extends WifiAccessTarget {
-  observed?: boolean
+  powers?: number[]; encryptions?: string[]; observed?: boolean
   compatibility?: boolean; restore_encryption?: 'sae' | 'sae-mixed'
   band: string; enabled: boolean; ap_enabled: boolean; broadcast: boolean | null
   encryption: string; has_password: boolean; password?: string; txpower: number | null; isolation: boolean | null; channel: string; country: string
   channels: { channel: number; frequency: number; dfs?: boolean }[]
 }
 export interface WifiDetails { index: WifiIndex; configs: WifiConfig[]; additional?: WifiAccessTarget[]; countries: { id: string; label: string }[] }
-const index = ref<WifiIndex | null>(null), indexError = ref(''), busy = ref(false)
+const index = ref<WifiIndex | null>(null), indexError = ref(''), applying = ref(false), saving = ref(false)
+const busy = computed(() => applying.value || saving.value)
 const cache = new Map<string, { value: WifiDetails; time: number }>()
 const pending = new Map<string, Promise<WifiDetails>>()
 let indexRequest: Promise<void> | undefined, indexTime = 0, installed = false, serial = 0, generation = 0
@@ -48,9 +49,9 @@ export async function readWifiPassword(iface: string, revision: string): Promise
 function accept(next: WifiIndex) {
   if (index.value?.revision !== next.revision) cache.clear()
   index.value = next; indexTime = Date.now(); indexError.value = ''
-  busy.value = next.operation.status === 'applying'
+  applying.value = next.operation.status === 'applying'
   clearTimeout(busyPoll)
-  if (busy.value) busyPoll = setTimeout(() => { void refreshWifi(true) }, 1500)
+  if (applying.value) busyPoll = setTimeout(() => { void refreshWifi(true) }, 1500)
 }
 export function refreshWifi(force = false): Promise<void> {
   if (indexRequest) return indexRequest
@@ -58,7 +59,6 @@ export function refreshWifi(force = false): Promise<void> {
   const started = generation
   indexRequest = wifiRpc<WifiIndex>('wifi.index').then(next => { if (started === generation) accept(next) }).catch(error => {
     if (started !== generation) return
-    if (index.value?.ap) { index.value = null; cache.clear() }
     indexError.value = String(error.message || error)
   }).finally(() => { if (started === generation) indexRequest = undefined })
   return indexRequest
@@ -70,7 +70,7 @@ export function installWifi() {
   document.addEventListener('visibilitychange', refresh)
   window.addEventListener('focus', refresh)
   onBeforeUnmount(() => {
-    installed=false;++generation;clearTimeout(busyPoll);index.value=null;indexError.value='';busy.value=false
+    installed=false;++generation;clearTimeout(busyPoll);index.value=null;indexError.value='';applying.value=false;saving.value=false
     indexRequest=undefined;indexTime=0;cache.clear();pending.clear();clearAllWifiDrafts()
     document.removeEventListener('visibilitychange',refresh);window.removeEventListener('focus',refresh)
   })
@@ -106,9 +106,10 @@ export async function wifiDetails(scope: string, force = false): Promise<WifiDet
 }
 export async function saveWifi(params: Record<string, unknown>, revision: string): Promise<void> {
   if (busy.value) throw new Error('正在应用')
-  busy.value = true
+  saving.value = true
   try {
     const job = await wifiRpc<WifiOperation>('wifi.set', { ...params, revision })
+    if (job.status === 'applied') { cache.clear(); return }
     const deadline = Date.now() + 260000
     while (Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 1200))
@@ -118,7 +119,7 @@ export async function saveWifi(params: Record<string, unknown>, revision: string
       if (state.status === 'applied') { cache.clear(); await refreshWifi(true); return }
     }
     throw new Error('仍在应用，请刷新')
-  } finally { busy.value = false }
+  } finally { saving.value = false }
 }
 const deviceCapabilities = useDeviceCapabilities()
 export const wifiNavigation = computed(() => baseNavigation.flatMap(item => {

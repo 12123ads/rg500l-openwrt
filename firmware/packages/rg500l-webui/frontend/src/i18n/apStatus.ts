@@ -1,6 +1,4 @@
 export const apStatusMessages: Record<string, { en: string; ja: string }> = {
-  '外接 AP（只读）': { en: 'External AP (read only)', ja: '外部 AP（読み取り専用）' },
-  '外接 AP 仅支持读取': { en: 'The external AP is read-only', ja: '外部 AP は読み取り専用です' },
   'AP 收/发': { en: 'AP RX/TX', ja: 'AP 受信/送信' },
   '尚未设置 AP 上报地址': { en: 'AP reporting address is not configured', ja: 'AP の送信元アドレスが設定されていません' },
   '等待 AP 首次上报': { en: 'Waiting for the first AP report', ja: 'AP からの初回報告を待っています' },
@@ -9,4 +7,16 @@ export const apStatusMessages: Record<string, { en: string; ja: string }> = {
   'AP 未报告无线接口': { en: 'The AP reported no wireless interfaces', ja: 'AP から無線インターフェースの報告はありません' },
   '{count} 台关联设备': { en: 'Associated devices: {count}', ja: '接続端末 {count} 台' },
   '{count} 分钟': { en: '{count} min', ja: '{count} 分' },
+  '当前没有关联设备': { en: 'No devices connected', ja: '接続中の端末はありません' },
+  '连接时长': { en: 'Connected for', ja: '接続時間' },
+  '无法读取 AP 配置': { en: 'Could not read AP settings', ja: 'AP 設定を取得できません' },
+  'AP 无线配置操作失败': { en: 'AP configuration failed', ja: 'AP 設定に失敗しました' },
+  '无线设置值无效': { en: 'Invalid Wi-Fi setting', ja: 'Wi-Fi 設定値が無効です' },
+  'AP 有待提交的无线设置': { en: 'The AP has pending wireless changes', ja: 'AP に未確定の無線設定があります' },
+  '请先在 AP 上启用共享射频': { en: 'Enable the shared radio on the AP first', ja: '先に AP の共有無線を有効にしてください' },
+  'AP 配置正在使用，请重试': { en: 'AP settings are busy. Try again.', ja: 'AP 設定が使用中です。再試行してください' },
+  '此设备没有该无线接口': { en: 'Wireless interface unavailable', ja: '無線インターフェースがありません' },
+  '未设置 Wi-Fi 密码': { en: 'No Wi-Fi password set', ja: 'Wi-Fi パスワードが未設定です' },
+  'AP 已提交，但配置回读不一致': { en: 'The AP saved different settings. Refresh to check.', ja: 'AP の保存内容が一致しません。再読み込みしてください' },
+  'AP 已提交，但无线重载失败': { en: 'AP saved the changes but wireless reload failed', ja: 'AP は保存しましたが、無線の再読み込みに失敗しました' },
 }

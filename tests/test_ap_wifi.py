@@ -14,6 +14,13 @@ HOST = OPENWRT / 'staging_dir/hostpkg'
 
 
 class ApWifi(unittest.TestCase):
+    def test_key_and_config_changes_require_write_permission(self):
+        acl = json.loads((FILES / 'usr/share/rpcd/acl.d/rg500l-ap-status.json').read_text())['rg500l-ap-status']
+        self.assertEqual(acl['read']['ubus']['rgapwifi'], ['get_config'])
+        self.assertCountEqual(acl['write']['ubus']['rgapwifi'], ['get_key', 'set_config'])
+        rpc = subprocess.check_output([FILES / 'usr/libexec/rpcd/rgapwifi', 'list'], text=True)
+        self.assertEqual(set(json.loads(rpc)), {'get_config', 'set_config', 'get_key'})
+
     @unittest.skipUnless(shutil.which('node'), 'requires the WebUI Node.js runtime')
     def test_original_view_contract(self):
         subprocess.run(['node', '--experimental-strip-types', Path(__file__).with_name('wifi_ap.mjs')], check=True)

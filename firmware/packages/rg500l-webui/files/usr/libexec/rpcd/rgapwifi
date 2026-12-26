@@ -1,0 +1,23 @@
+#!/bin/sh
+# rpcd supplies the authenticated request on stdin. Forward only its AP payload.
+case "$1" in
+list)
+    echo '{"get_config":{},"get_key":{"payload":{}},"set_config":{"payload":{}}}'
+    exit 0 ;;
+call)
+    case "$2" in get_config|get_key|set_config) ;; *) exit 1 ;; esac ;;
+*) exit 1 ;;
+esac
+
+peer=$(uci -q get rg_ap_status.ap.address) || exit 1
+case "$peer" in ''|*[!0-9.]*) exit 1 ;; esac
+[ "$(uci -q get rg_ap_status.ap.control)" = 1 ] || exit 1
+key=/etc/rg500l/ap-wifi/id_dropbear
+[ -s "$key" ] || exit 1
+
+if [ "$2" = get_config ]; then
+    printf '{}\n'
+else
+    jsonfilter -e '@.payload'
+fi | env -u HOME dbclient -p 2223 -T -o DisableTrivialAuth=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o PasswordAuthentication=no \
+    -M 12 -i "$key" "root@$peer" "ap-wifi-$2"

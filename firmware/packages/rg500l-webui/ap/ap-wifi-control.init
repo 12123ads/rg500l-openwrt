@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=98
+STOP=19
+
+start_service() {
+    . /lib/functions/network.sh
+    local address
+    network_get_ipaddr address lan || return 0
+    [ -s /etc/rg-ap-wifi/authorized_keys ] || return 1
+    procd_open_instance
+    procd_set_param command /usr/sbin/dropbear -F -E -s -j -k \
+        -p "$address:2223" -P /var/run/ap-wifi-control.pid \
+        -r /etc/dropbear/dropbear_ed25519_host_key -D /etc/rg-ap-wifi \
+        -c /usr/libexec/ap-wifi-control
+    procd_set_param respawn
+    procd_close_instance
+}
+
+service_triggers() {
+    procd_add_interface_trigger 'interface.*' lan /etc/init.d/ap-wifi-control reload
+}

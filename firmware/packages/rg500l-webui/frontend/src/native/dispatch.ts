@@ -67,7 +67,7 @@ export function makeAdapter(user:string):Adapter {
         if(m==='toolbox.list')return {schema_version:1,plugins:[],rejected:0,luci:Number(location.port)||(location.protocol==='https:'?443:80)}
         return unavailable('39Wrt 工具箱插件服务')
       case 'wifi':
-        if ((await device.identity()).board_name === boardId) return apWifi(m, p.scope, signal)
+        if ((await device.identity()).board_name === boardId) return apWifi(m, p, signal)
         if(m==='wifi.index'){
           const devices=await native('iwinfo','devices')
           if(Array.isArray(devices.devices) && !devices.devices.length)throw new Error('本机没有本地无线 AP')

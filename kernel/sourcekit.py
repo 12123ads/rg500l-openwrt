@@ -58,9 +58,9 @@ SOURCE_PATTERNS = {
         "rg500l rg500l.mobile rgboard rgstats",
     "firmware/packages/luci-app-rg500l/files/usr/libexec/rpcd": "rgslots rgmodule",
     "firmware/packages/rg500l-webui": """
-        API.md LICENSE* NOTICE* home-index.uc legacy-index.sh ap/ap-status-export
+        API.md LICENSE* NOTICE* home-index.uc legacy-index.sh ap/ap-status-export ap/ap-wifi-control ap/ap-wifi-control.init files/usr/libexec/rpcd/rgapwifi
         files/www/cgi-bin/rg500l-hostname files/usr/share/rg500l-webui/uhttpd.json
-        files/etc/config/rg_ap_status files/usr/libexec/ap-status-receive files/usr/share/rpcd/ucode/luci.apstatus
+        files/etc/config/rg_ap_status files/lib/upgrade/keep.d/rg-ap-wifi files/usr/libexec/ap-status-receive files/usr/share/rpcd/ucode/luci.apstatus
         files/usr/share/ucode/luci/controller/*.uc files/usr/share/ucode/rg500l/*.uc
         frontend/LICENSE* frontend/NOTICE* frontend/*.md frontend/*.json frontend/*.ts frontend/*.html
         frontend/src/**/* frontend/public/**/* frontend/scripts/* frontend/licenses/**/* frontend/tests/*.ts

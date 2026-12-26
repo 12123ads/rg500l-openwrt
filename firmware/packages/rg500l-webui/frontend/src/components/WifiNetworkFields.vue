@@ -10,8 +10,8 @@ import { readWifiPassword, type WifiConfig } from '../composables/useWifi'
 const props = defineProps<{ config: WifiConfig; ssidState: { valid: boolean; hint: string }; revision: string; encryptions: string[]; disabled: boolean; linked?: boolean; invalidKey?: boolean }>()
 const emit = defineEmits<{ compatibility: [enabled: boolean] }>()
 const labels: Record<string, string> = { none: 'Open', owe: 'OWE', psk2: 'WPA2-PSK', 'psk-mixed': 'WPA/WPA2-PSK', sae: 'WPA3-PSK', 'sae-mixed': 'WPA2/WPA3-PSK' }
-const options = computed(() => (props.config.observed ? [props.config.encryption].filter(Boolean) : props.encryptions).map(id => ({ id, label: labels[id] || id })))
-const needsPassword = computed(() => !!props.config.encryption && !['none', 'owe'].includes(props.config.encryption))
+const options = computed(() => (props.config.observed ? [props.config.encryption].filter(Boolean) : [...new Set([...props.encryptions, props.config.encryption].filter(Boolean))]).map(id => ({ id, label: labels[id] || id })))
+const needsPassword = computed(() => !!props.config.encryption && !['none', 'owe'].includes(props.config.encryption) && (!props.config.encryptions || ['psk2', 'psk-mixed', 'sae', 'sae-mixed'].includes(props.config.encryption)))
 </script>
 <template>
   <SettingsRow :label="t('SSID 名称')">

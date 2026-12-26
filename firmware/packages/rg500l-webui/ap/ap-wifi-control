@@ -1,0 +1,215 @@
+#!/usr/bin/ucode
+'use strict';
+import { open, readfile, stdin } from 'fs';
+import { sha256 } from 'digest';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+const method = getenv('SSH_ORIGINAL_COMMAND');
+const config = 'wireless';
+const radioTypes = ['2g', '5g', '6g'];
+const secured = ['psk2', 'psk-mixed', 'sae', 'sae-mixed'];
+let reason = 'AP 无线配置操作失败';
+function reject(message) { reason = message; die(message); }
+function check(ok) { if (!ok) reject('AP 无线配置操作失败'); }
+function invalid() { reject('无线设置值无效'); }
+function flag(v) { return v == '1' || v == 'true' || v == 'on' || v == 'yes'; }
+function plain(v) { return type(v) == 'string' && index(v, chr(0)) < 0 && !match(v, /[[:cntrl:]]/); }
+function validKey(value, encryption) {
+	return plain(value) && ((length(value) >= 8 && length(value) <= 63) ||
+		(index(['psk2', 'psk-mixed'], encryption) >= 0 && match(value, /^[[:xdigit:]]{64}$/)));
+}
+function validList(list) {
+	if (type(list) != 'array' || length(list) > 64) return false;
+	const seen = {};
+	for (let row in list) {
+		if (!plain(row?.mac) || !match(row.mac, /^[0-9A-F][02468ACE](:[0-9A-F]{2}){5}$/) ||
+		    row.mac == '00:00:00:00:00:00' || seen[row.mac] || !plain(row.note) ||
+		    length(row.note) > 32) return false;
+		seen[row.mac] = true;
+	}
+	return true;
+}
+
+function readAccess(section) {
+	const policy = section.macfilter || 'disable';
+	const unsupported = { unsupported: true };
+	if (section.accept_mac_file || section.deny_mac_file ||
+	    index(['disable', 'allow', 'deny'], policy) < 0) return unsupported;
+	let saved = { mode: 'deny', allow: [], deny: [] };
+	if (section.rg_access) {
+		try { saved = json(section.rg_access); } catch (_) { return unsupported; }
+		if (index(['allow','deny'], saved?.mode) < 0 || !validList(saved.allow) || !validList(saved.deny))
+			return unsupported;
+	}
+	const enabled = policy != 'disable';
+	const mode = enabled ? policy : saved.mode;
+	let macs = section.maclist || [];
+	if (type(macs) == 'string') macs = split(trim(macs), /\s+/);
+	if (type(macs) != 'array') return unsupported;
+	const notes = {};
+	for (let row in saved[mode]) notes[row.mac] = row.note;
+	saved[mode] = map(macs, mac => ({ mac: uc(mac), note: notes[uc(mac)] || '' }));
+	if (!validList(saved[mode])) return unsupported;
+	return { enabled, mode, allow: saved.allow, deny: saved.deny };
+}
+
+let wifi, bus, salt;
+function revision() {
+	const data = readfile('/etc/config/wireless');
+	check(data && salt);
+	return sha256(salt + data);
+}
+function loadConfig() {
+	wifi = cursor();
+	check(wifi.load(config));
+	if (length(wifi.changes(config))) reject('AP 有待提交的无线设置');
+}
+function snapshot() {
+	const state = bus.call('network.wireless', 'status');
+	check(state);
+	const features = { sae: system(['/usr/sbin/hostapd', '-vsae']) == 0,
+	                   owe: system(['/usr/sbin/hostapd', '-vowe']) == 0 };
+	const configs = [], capabilities = {};
+	wifi.foreach(config, 'wifi-iface', function(s) {
+		if (s.mode != 'ap') return;
+		const id = s['.name'], radio = wifi.get_all(config, s.device);
+		if (radio?.['.type'] != 'wifi-device' || index(radioTypes, radio.band) < 0) return;
+		let runtime = null;
+		for (let iface in state[s.device]?.interfaces || [])
+			if (iface.section == id) runtime = iface.ifname;
+		if (!capabilities[s.device]) {
+			const target = { device: runtime || s.device };
+			const channels = bus.call('iwinfo', 'freqlist', target)?.results || [];
+			const powers = bus.call('iwinfo', 'txpowerlist', target)?.results || [];
+			capabilities[s.device] = {
+				channels: map(filter(channels, c => !c.restricted && c.band == int(radio.band)),
+				              c => ({ channel: c.channel, frequency: c.mhz, dfs: index(c.flags || [], 'radar') >= 0 })),
+				powers: map(powers, p => p.dbm)
+			};
+		}
+		let encryptions = radio.band == '6g' ? [] : ['none','psk2','psk-mixed'];
+		if (features.owe) push(encryptions, 'owe');
+		if (features.sae) {
+			push(encryptions, 'sae');
+			if (radio.band != '6g') push(encryptions, 'sae-mixed');
+		}
+		const encryption = split(s.encryption || 'none', '+')[0];
+		push(configs, {
+			interface: id, runtime, band: radio.band, ssid: s.ssid || '',
+			ap_enabled: !flag(s.disabled), enabled: !flag(s.disabled) && !flag(radio.disabled),
+			broadcast: !flag(s.hidden), isolation: flag(s.isolate), encryption, encryptions,
+			has_password: index(secured, encryption) >= 0 && validKey(s.key, encryption) ? true : false,
+			channel: radio.channel || 'auto', txpower: radio.txpower == null ? null : int(radio.txpower),
+			country: radio.country || '', channels: capabilities[s.device].channels,
+			powers: capabilities[s.device].powers, access: readAccess(s)
+		});
+	});
+	return configs;
+}
+
+function planChanges(id, cfg, payload) {
+	const s = wifi.get_all(config, id), device = s.device;
+	const values = payload.values || {};
+	if (type(values) != 'object' || length(keys(values)) > 8) invalid();
+	const updates = [];
+	function put(section, option, value) { push(updates, [section, option, value]); }
+	let encryption = values.encryption ?? cfg.encryption;
+	for (let field, v in values) {
+		switch (field) {
+		case 'ssid':
+			if (!plain(v) || !length(v) || length(v) > 32) invalid();
+			put(id, 'ssid', v); break;
+		case 'enabled':
+			if (type(v) != 'bool') invalid();
+			if (v && flag(wifi.get(config, device, 'disabled'))) {
+				wifi.foreach(config, 'wifi-iface', function(other) {
+					if (other.device == device && other['.name'] != id && !flag(other.disabled))
+						reject('请先在 AP 上启用共享射频');
+				});
+				put(device, 'disabled', '0');
+			}
+			put(id, 'disabled', v ? '0' : '1'); break;
+		case 'broadcast': case 'isolation':
+			if (type(v) != 'bool') invalid();
+			put(id, field == 'broadcast' ? 'hidden' : 'isolate', (field == 'broadcast' ? !v : v) ? '1' : '0'); break;
+		case 'channel':
+			if (type(v) != 'string' || (v != 'auto' && !length(filter(cfg.channels, c => '' + c.channel == v)))) invalid();
+			put(device, 'channel', v); break;
+		case 'txpower':
+			if (v != null && (type(v) != 'int' || index(cfg.powers, v) < 0)) invalid();
+			put(device, 'txpower', v == null ? null : '' + v); break;
+		case 'encryption':
+			if (index(cfg.encryptions, v) < 0) invalid();
+			put(id, 'encryption', v);
+			if (index(secured, v) < 0) put(id, 'key', null);
+			else if (!validKey(values.password ?? s.key, v)) invalid();
+			break;
+		case 'password':
+			if (index(secured, encryption) < 0 || !validKey(v, encryption)) invalid();
+			put(id, 'key', v); break;
+		default: invalid();
+		}
+	}
+	if (exists(payload, 'access')) {
+		const a = payload.access;
+		if (cfg.access.unsupported || type(a?.enabled) != 'bool' || index(['allow', 'deny'], a.mode) < 0 ||
+		    !validList(a.allow) || !validList(a.deny) || (a.enabled && a.mode == 'allow' && !length(a.allow))) invalid();
+		put(id, 'macfilter', a.enabled ? a.mode : 'disable');
+		put(id, 'maclist', length(a[a.mode]) ? map(a[a.mode], row => row.mac) : null);
+		put(id, 'rg_access', sprintf('%J', { mode: a.mode, allow: a.allow, deny: a.deny }));
+	}
+	if (!length(updates)) invalid();
+	return updates;
+}
+
+function execute() {
+	if (index(['ap-wifi-get_config', 'ap-wifi-get_key', 'ap-wifi-set_config'], method) < 0) invalid();
+	const data = stdin.read(32769);
+	if (!data || length(data) > 32768) invalid();
+	const payload = json(data);
+	if (type(payload) != 'object') invalid();
+	// The lock also holds a boot-local salt so the public revision cannot be used to guess a PSK.
+	const guard = open('/var/run/rg-ap-wifi.lock', 'a+e', 0600);
+	check(guard);
+	// A station refresh in another tab may already be reading the configuration.
+	for (let attempt = 0; !guard.lock('xn'); attempt++) {
+		if (attempt == 20) reject('AP 配置正在使用，请重试');
+		sleep(50);
+	}
+	guard.seek(0);
+	salt = guard.read('all');
+	if (!salt) {
+		salt = readfile('/proc/sys/kernel/random/uuid');
+		check(salt && guard.write(salt) == length(salt) && guard.flush());
+	}
+	const rev = revision();
+	loadConfig();
+	bus = connect();
+	const configs = snapshot();
+	if (method == 'ap-wifi-get_config') return { revision: rev, configs };
+	if (payload.revision !== rev) reject('配置已变更，请刷新');
+	const id = payload.interface;
+	const cfg = filter(configs, c => c.interface === id)[0];
+	if (!cfg) reject('此设备没有该无线接口');
+	if (method == 'ap-wifi-get_key') {
+		if (!cfg.has_password) reject('未设置 Wi-Fi 密码');
+		return { interface: id, password: wifi.get(config, id, 'key') };
+	}
+	const updates = planChanges(id, cfg, payload);
+	if (revision() !== rev) reject('配置已变更，请刷新');
+	for (let u in updates) {
+		if (u[2] != null) check(wifi.set(config, u[0], u[1], u[2]));
+		else if (wifi.get(config, u[0], u[1]) != null) check(wifi.delete(config, u[0], u[1]));
+	}
+	check(wifi.commit(config));
+	loadConfig();
+	for (let u in updates)
+		if (sprintf('%J', wifi.get(config, u[0], u[1])) != sprintf('%J', u[2]))
+			reject('AP 已提交，但配置回读不一致');
+	if (bus.call('network', 'reload') == null) reject('AP 已提交，但无线重载失败');
+	return { status: 'applied', revision: revision() };
+}
+
+try { printf('%J\n', execute()); }
+catch (_) { printf('%J\n', { error: reason }); }

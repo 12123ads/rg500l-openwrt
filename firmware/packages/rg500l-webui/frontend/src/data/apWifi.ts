@@ -1,4 +1,3 @@
-// Data contracts for the external AP's read-only snapshot and the stock Wi-Fi view.
 import type { WifiConfig, WifiDetails, WifiIndex } from '../composables/useWifi'
 import type { WifiAccess } from '../composables/wifiAccess'
 
@@ -22,12 +21,15 @@ interface Radio {
   stations: Station[]; settings?: Settings | null
 }
 export interface ApReport {
-  address: string; available: boolean; stale: boolean; updated_at?: number; radios?: Radio[]
+  address: string; control?: boolean; available: boolean; stale: boolean; updated_at?: number; radios?: Radio[]
 }
 export interface HostHint { name?: string; ipaddrs?: string[]; ip6addrs?: string[] }
 export interface ApView {
-  address: string; reported: boolean; stale: boolean; updated?: number
+  address: string; reported: boolean; stale: boolean; updated?: number; error?: string
   stations: Record<string, (Station & { name?: string; addresses: string[] })[]>
+}
+export interface ApConfig {
+  revision: string; configs: (WifiConfig & { runtime?: string })[]
 }
 
 const bands = [
@@ -45,39 +47,42 @@ function access(filter: Settings['filter']): WifiAccess | undefined {
   }
 }
 
-export function apWifiSnapshot(report: ApReport, hints: Record<string, HostHint>, stamp: (value: unknown) => number) {
-  const configs: WifiConfig[] = []
-  const visible: WifiIndex['bands'] = []
+function observedConfig(r: Radio): WifiConfig[] {
+  const band = bands.find(b => b.low <= r.frequency && r.frequency < b.high)
+  if (!band) return []
+  const s = r.settings
+  return [{
+    observed: true, interface: r.device, band: band.id, ssid: r.ssid,
+    enabled: true, ap_enabled: true, broadcast: s?.broadcast ?? null, isolation: s?.isolation ?? null,
+    encryption: s?.encryption?.split('+')[0] ?? '', has_password: false, txpower: s?.power_dbm ?? null,
+    channel: String(r.channel), channels: [{ channel: r.channel, frequency: r.frequency }],
+    country: s?.country ?? '', access: access(s?.filter),
+  }]
+}
+
+export function apWifiSnapshot(report: ApReport, hints: Record<string, HostHint>, stamp: (v: unknown) => number,
+  control?: ApConfig, writable = false, error?: string) {
+  const radios = report.available ? report.radios || [] : []
+  const configs = control?.configs ?? radios.flatMap(observedConfig)
   const stations: ApView['stations'] = Object.create(null)
-  const countries = new Set<string>()
   const names = new Map(Object.entries(hints).map(([mac, hint]) => [mac.toUpperCase(), hint]))
-  for (const band of bands) {
-    const interfaces: string[] = []
-    for (const r of (report.available && report.radios) || []) {
-      if (r.frequency < band.low || r.frequency >= band.high) continue
-      const settings = r.settings
-      if (settings?.country) countries.add(settings.country)
-      configs.push({
-        observed: true, interface: r.device, band: band.id, ssid: r.ssid,
-        enabled: true, ap_enabled: true, broadcast: settings?.broadcast ?? null,
-        isolation: settings?.isolation ?? null, encryption: settings?.encryption?.split('+')[0] ?? '',
-        has_password: false, txpower: settings?.power_dbm ?? null, channel: String(r.channel),
-        channels: [{ channel: r.channel, frequency: r.frequency }], country: settings?.country ?? '',
-        access: access(settings?.filter),
-      })
-      interfaces.push(r.device)
-      stations[r.device] = r.stations.map(s => {
-        const hint = names.get(s.mac.toUpperCase())
-        return { ...s, name: hint?.name, addresses: [...hint?.ipaddrs || [], ...hint?.ip6addrs || []] }
-      })
-    }
-    if (interfaces.length) visible.push({ id: band.id, label: band.label, interfaces, primary: interfaces[0], configurable: false })
+  for (const cfg of configs) {
+    const device = control ? ('runtime' in cfg ? cfg.runtime : null) : cfg.interface
+    stations[cfg.interface] = (radios.find(r => r.device === device)?.stations || []).map(s => {
+      const hint = names.get(s.mac.toUpperCase())
+      return { ...s, name: hint?.name, addresses: [...hint?.ipaddrs || [], ...hint?.ip6addrs || []] }
+    })
   }
+  const visible = bands.flatMap(b => {
+    const interfaces = configs.filter(c => c.band === b.id).map(c => c.interface)
+    return interfaces.length ? [{ id: b.id, label: b.label, interfaces, primary: interfaces[0], configurable: !!control && writable }] : []
+  })
+  const countries = new Set(configs.map(c => c.country).filter(Boolean))
   const index: WifiIndex = {
     available: visible.length > 0, bands: visible, mode: 'independent', unified_supported: false, mlo_supported: false,
     conflict: false, country: countries.size === 1 ? [...countries][0] : '', country_consistent: countries.size === 1,
-    revision: 'ap-' + stamp([report.address, configs]), operation: { status: 'idle' },
-    ap: { address: report.address, reported: report.available, stale: report.stale, updated: report.updated_at, stations },
+    revision: control?.revision ?? 'report-' + stamp([report.address, configs]), operation: { status: 'idle' },
+    ap: { address: report.address, reported: report.available, stale: report.stale, updated: report.updated_at, stations, error },
   }
   return { index, configs }
 }
@@ -89,26 +94,11 @@ export function apWifiDetails(snapshot: ReturnType<typeof apWifiSnapshot>, scope
     countries: [...new Set(configs.map(c => c.country).filter(Boolean))].map(code => ({ id: code, label: code })) }
 }
 
-type Translate = (key: string, values?: Record<string, string | number>) => string
-
-// The original runtime-status paragraph is also the readout for associated stations.
-export function apStatusText(view: ApView, iface: string | undefined, t: Translate, time: (ms: number) => string) {
-  if (!view.address) return t('尚未设置 AP 上报地址')
-  if (!view.reported) return t('等待 AP 首次上报')
-  const lines = [t(view.stale ? 'AP 数据已过期，以下为上次记录' : '外接 AP（只读）')]
-  if (view.updated) lines.push(t('上次上报') + ' ' + time(view.updated * 1000))
-  if (!Object.keys(view.stations).length) return [...lines, t('AP 未报告无线接口')].join(' · ')
-  const clients = iface ? view.stations[iface] || [] : Object.values(view.stations).flat()
-  lines.push(t('{count} 台关联设备', { count: clients.length }))
-  for (const s of clients) {
-    const fields = [s.name, s.mac, ...s.addresses]
-    if (s.signal != null) fields.push(s.signal + ' dBm')
-    if (s.rx_kbps != null || s.tx_kbps != null) {
-      const rate = (v: number | null) => v == null ? '—' : (v / 1000).toFixed(1)
-      fields.push(t('AP 收/发') + ' ' + rate(s.rx_kbps) + ' / ' + rate(s.tx_kbps) + ' Mbps')
-    }
-    if (s.connected_seconds != null) fields.push(t('{count} 分钟', { count: Math.floor(s.connected_seconds / 60) }))
-    lines.push(fields.filter(Boolean).join(' / '))
+// Preserve native cipher suffixes and UCI defaults on unrelated edits.
+export function apChanges(current: WifiConfig, original: WifiConfig) {
+  const fields = ['ssid', 'broadcast', 'isolation', 'encryption', 'channel', 'enabled', 'txpower'] as const
+  return {
+    ...Object.fromEntries(fields.filter(k => current[k] !== original[k]).map(k => [k, current[k]])),
+    ...(!['none', 'owe'].includes(current.encryption) && current.password ? { password: current.password } : {}),
   }
-  return lines.join(' · ')
 }

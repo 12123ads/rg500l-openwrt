@@ -6,8 +6,13 @@ import AppSwitch from './AppSwitch.vue'
 import SettingsRow from './SettingsRow.vue'
 import type { WifiConfig } from '../composables/useWifi'
 const props = defineProps<{ config: WifiConfig; disabled: boolean; powerOnly?: boolean }>()
-const power = computed({ get: () => String(props.config.txpower), set: value => { props.config.txpower = Number(value) } })
+const power = computed({ get: () => props.config.txpower == null ? 'auto' : String(props.config.txpower), set: value => { props.config.txpower = value === 'auto' ? null : Number(value) } })
 const powers = computed(() => {
+  if (props.config.powers) {
+    const selected = props.config.txpower
+    const values = new Set([...props.config.powers, ...(selected == null ? [] : [selected])])
+    return [{ id: 'auto', label: '自动' }, ...[...values].sort((a,b) => a-b).map(v => ({ id: String(v), label: v + ' dBm' }))]
+  }
   if (props.config.observed) {
     const dbm = props.config.txpower
     return dbm == null ? [] : [{ id: String(dbm), label: dbm + ' dBm' }]
@@ -16,7 +21,11 @@ const powers = computed(() => {
   if (!options.some(v => v.id === power.value)) options.unshift({ id: power.value, label: t('当前（{value}%）', { value: power.value }) })
   return options
 })
-const channels = computed(() => [{ id: 'auto', label: '自动' }, ...props.config.channels.map(c => ({ id: String(c.channel), label: `${c.channel}${c.dfs ? ' · DFS' : ''}` }))])
+const channels = computed(() => {
+  const options = [{ id: 'auto', label: '自动' }, ...props.config.channels.map(c => ({ id: String(c.channel), label: String(c.channel) + (c.dfs ? ' · DFS' : '') }))]
+  if (!options.some(o => o.id === props.config.channel)) options.push({ id: props.config.channel, label: props.config.channel })
+  return options
+})
 </script>
 <template>
   <SettingsRow v-if="!powerOnly" label="Wi-Fi"><template #default="{ labelId }"><AppSwitch v-model="config.enabled" label="Wi-Fi" :labelledby="labelId" :disabled="disabled" /></template></SettingsRow>

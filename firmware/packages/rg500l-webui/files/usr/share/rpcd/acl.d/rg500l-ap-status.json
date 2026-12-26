@@ -1,6 +1,23 @@
 {
   "rg500l-ap-status": {
-    "description": "Read wireless stations reported by the external access point",
-    "read": { "ubus": { "luci.apstatus": ["get_status"] } }
+    "description": "Read external AP settings and stations, and manage its wireless configuration",
+    "read": {
+      "ubus": {
+        "luci.apstatus": [
+          "get_status"
+        ],
+        "rgapwifi": [
+          "get_config"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "rgapwifi": [
+          "set_config",
+          "get_key"
+        ]
+      }
+    }
   }
 }

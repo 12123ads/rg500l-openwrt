@@ -9,6 +9,10 @@ export function address() {
 	return cursor().get('rg_ap_status', 'ap', 'address') || '';
 }
 
+export function control() {
+	return cursor().get('rg_ap_status', 'ap', 'control') == '1';
+}
+
 export function uptime() {
 	return int(split(readfile('/proc/uptime'), ' ')[0]);
 }
