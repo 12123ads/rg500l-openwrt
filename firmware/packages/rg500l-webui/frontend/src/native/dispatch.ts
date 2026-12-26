@@ -12,10 +12,11 @@ export interface Adapter {request(url:URL,request:Request):Promise<Response>;clo
 export function makeAdapter(user:string):Adapter {
   const device=deviceApi(),traffic=quotaApi(),services=serviceApi(user),cell=cellularApi(),sms=smsApi()
   const lifetime=new AbortController()
-  let moduleInfo:Fields|undefined,imeiInfo:Fields|undefined
+  let moduleInfo:Fields|undefined,imeiInfo:Fields|undefined,snInfo:Fields|undefined
   async function about(signal:AbortSignal){
     const b=await device.identity()
-    if(!moduleInfo && await canCall('rgmodule','info'))moduleInfo=await radio(()=>native('rgmodule','info'),signal)
+    if(!moduleInfo?.manufacturer && await canCall('rgmodule','info'))moduleInfo=await radio(()=>native('rgmodule','info'),signal)
+    if(!snInfo?.sn && await canCall('rgmodule','sn'))snInfo=await radio(()=>call<Fields>('rgmodule','sn'),signal)
     if(!imeiInfo && await canCall('rgmodule','imei'))imeiInfo=await radio(()=>native('rgmodule','imei'),signal)
     const [mounts,lan]=await Promise.all([native('luci','getMountPoints').catch(()=>({} as Fields)),native('network.device','status',{name:'br-lan'}).catch(()=>({} as Fields))])
     const storage:Fields={}
@@ -24,7 +25,7 @@ export function makeAdapter(user:string):Adapter {
       if(m?.size>0 && m?.free>=0)storage[path.slice(1)]={path,state:'ok',mounted:true,total_bytes:m!.size,free_bytes:m!.free,used_bytes:m!.size-m!.free}
       else if(Array.isArray(mounts.result))storage[path.slice(1)]={path,state:'not_mounted',mounted:false}
     }
-    return {model:b.model,module_model:moduleInfo?.model,version:b.release?.description,baseband:moduleInfo?.revision,
+    return {manufacturer:moduleInfo?.manufacturer,sn:snInfo?.sn,model:b.model,module_model:moduleInfo?.model,version:b.release?.description,baseband:moduleInfo?.revision,
       firmware_build_time:b.release?.builddate?new Date(Number(b.release.builddate)*1000).toISOString():null,imei:imeiInfo?.imei,mac:lan.macaddr,storage}
   }
   async function system(method:string,p:Fields){

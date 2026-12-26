@@ -4,10 +4,11 @@ import * as fs from 'fs';
 
 const dir = '/tmp/rg500l/';
 const cli = 'timeout -s KILL 4 chroot /modemroot /usr/bin/mipc_wan_cli ';
-const methods = { info:{}, imei:{} };
+const methods = { info:{}, imei:{}, sn:{} };
 
 function answer(kind) {
-	const args = { model:"--at_cmd 'AT+CGMM'", revision:"--at_cmd 'AT+CGMR'", imei:'--get_imei' };
+	const args = { model:"--at_cmd 'AT+CGMM'", revision:"--at_cmd 'AT+CGMR'", manufacturer:"--at_cmd 'AT+CGMI'",
+	               sn:"--at_cmd 'AT+EGMR=0,5'", imei:'--get_imei' };
 	const pipe = fs.popen(cli + args[kind] + ' 2>/dev/null', 'r');
 	if (!pipe) return null;
 	const raw = pipe.read(4097), rc = pipe.close();
@@ -17,6 +18,10 @@ function answer(kind) {
 		return length(lines) == 1 && match(lines[0], /^[0-9]{15}$/) ? lines[0] : null;
 	if (length(lines) != 3 || lines[0] != 'AT response:' || lines[2] != 'OK') return null;
 	let value = lines[1];
+	if (kind == 'sn') {
+		const m = match(value, /^\+EGMR: *"([A-Za-z0-9-]{1,64})"$/);
+		return m ? m[1] : null;
+	}
 	if (kind == 'revision') {
 		if (index(value, '+CGMR:') !== 0) return null;
 		value = trim(substr(value, 6));
@@ -29,7 +34,8 @@ function cached_info() {
 	if (!raw || length(raw) > 1024) return null;
 	try {
 		let v = json(raw);
-		if (type(v) == 'object' && type(v.model) == 'string' && type(v.revision) == 'string' &&
+		if (type(v) == 'object' && type(v.manufacturer) == 'string' && match(v.manufacturer, /^[ -~]{1,160}$/) &&
+		    type(v.model) == 'string' && type(v.revision) == 'string' &&
 		    match(v.model, /^[ -~]{1,160}$/) && match(v.revision, /^[ -~]{1,160}$/)) return v;
 	} catch {}
 	return null;
@@ -37,19 +43,20 @@ function cached_info() {
 
 function read_module(method) {
 	let cached = method == 'info' ? cached_info() : null;
-	if (cached) return { ok:true, model:cached.model, revision:cached.revision };
+	if (cached) return { ok:true, model:cached.model, revision:cached.revision, manufacturer:cached.manufacturer };
 	if (trim(fs.readfile(dir + 'modem') ?? '') != 'ready') return { ok:false, error:'unavailable' };
 	const lock = fs.open(dir + 'at.lock', 'a', 0600);
 	if (!lock || !lock.lock('xn')) return { ok:false, error:'busy' };
 	let result;
-	if (method == 'imei') {
-		const imei = answer('imei');
-		result = imei ? { ok:true, imei } : { ok:false, error:'not_reported' };
+	if (method == 'imei' || method == 'sn') {
+		const id = answer(method);
+		result = id ? { ok:true, [method]:id } : { ok:false, error:'not_reported' };
 	} else {
 		cached = cached_info();
 		const model = cached?.model ?? answer('model'), revision = cached?.revision ?? answer('revision');
-		if (!cached && model && revision) {
-			const raw = sprintf('%J\n', { model, revision });
+		const manufacturer = cached?.manufacturer ?? answer('manufacturer');
+		if (!cached && model && revision && manufacturer) {
+			const raw = sprintf('%J\n', { model, revision, manufacturer });
 			const file = fs.open(dir + 'module-info.new', 'w', 0600);
 			if (file) {
 				const count = file.write(raw), closed = file.close();
@@ -59,7 +66,7 @@ function read_module(method) {
 				}
 			}
 		}
-		result = { ok:!!(model || revision), model, revision };
+		result = { ok:!!(model || revision || manufacturer), model, revision, manufacturer };
 	}
 	lock.close();
 	return result;

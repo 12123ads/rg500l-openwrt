@@ -132,7 +132,7 @@ class Slots(unittest.TestCase):
         self.assertEqual(acl["read"], {"ubus":{"rgslots":["status"], "rgmodule":["info"]}})
         private = json.loads((PKG/"usr/share/rpcd/acl.d/rgmodule-id.json").read_text())["rgmodule-id"]
         self.assertNotIn("write", private)
-        self.assertEqual(private["read"], {"ubus":{"rgmodule":["imei"]}})
+        self.assertEqual(private["read"], {"ubus":{"rgmodule":["imei", "sn"]}})
         self.assertEqual(json.loads(subprocess.check_output([RPC,"list"])),{"status":{}})
         self.assertEqual(subprocess.run([RPC,"call","upgrade"]).returncode,2)
         script=VIEW.read_text()

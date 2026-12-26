@@ -17,6 +17,8 @@
 
 **联网与管理验收。** B41 蜂窝就绪，WAN 和双栈出口均为拨号返回的 `ccmni1`。设备经 IPv4 和 IPv6 各取得 17,143 字节 HTTPS 正文，有线电脑双栈 HTTPS 均返回 200，TLS 校验通过。有线 SSH 和 LuCI 登录成功，首页入口 JS/CSS 摘要与 ROM 一致，系统和无线实时接口返回本次启动的有效样本。看门狗 active，七个相关 MTD 的 ECC 失败、纠正位与坏块计数均为零，所采 dmesg 未见严重内核错误。见 `direct41-arrival-clients.json`、`direct41-final-runtime.json`。本轮覆盖两次升级启动、配置接续和短时联网，断电、异常回退、持续吞吐与长稳仍待独立验收。
 
+B41 后续通过已验签 APK 升级了活动槽的管理组件：`luci-app-rg500l` 为 1.0-r16，`rg500l-webui` 为 1.0-r18，启动 ID 保持不变。登录后在真实浏览器打开“系统 → 关于本机”，设备厂商与 SN 两行均与模组只读应答一致。页面回执位于 `log/module-identity-JUBpnQU9/page.json`。
+
 ## 历史现场记录
 
 | 历史主题 | 原始记录 |
