@@ -132,6 +132,28 @@ function sync_today() {
 		daily_sort(); daily_trim()
 	}
 }
+# The last RAM row carries measured boot increments. Persistent totals and
+# the on-flash format still span boots. On upgrade the original gap=0 row
+# and an untrimmed ring are required to reconstruct the boot's increments.
+function boot_meter(   i,f,pair) {
+	bootrx=boottx=""
+	if (!NR) { bootrx=boottx="0"; return }
+	pair=match(rows[NR],/,"boot_rx":"[0-9]+","boot_tx":"[0-9]+"\}$/)
+	if (pair) {
+		split(substr(rows[NR],pair,RLENGTH),f,"\"")
+		if (decimal(f[4]) && decimal(f[8])) { bootrx=f[4]; boottx=f[8] }
+		return
+	}
+	if (action!="sample" || NR<2 || NR>=1441 || rows[2] !~ /,"gap":0[,}]/) return
+	bootrx=boottx="0"
+	for (i=2;i<=NR;i++) {
+		pair=match(rows[i],/,"rx":"[0-9]+","tx":"[0-9]+","valid":/)
+		if (!pair) { bootrx=boottx=""; return }
+		split(substr(rows[i],pair,RLENGTH),f,"\"")
+		if (!decimal(f[4]) || !decimal(f[8])) { bootrx=boottx=""; return }
+		bootrx=calc(bootrx,f[4],1); boottx=calc(boottx,f[8],1)
+	}
+}
 function print_saved(   i) {
 	printf "%s %s %s %s %s %s %s %s", totalrx, totaltx, day0, dayrx, daytx, period0, periodrx, periodtx
 	for (i=1;i<=ndaily;i++) printf " %s:%s:%s", dailyd[i], dailyrx[i], dailytx[i]
@@ -239,8 +261,8 @@ END {
 		if (bad) exit 1
 		sync_today()
 	}
-	if (action=="status") {
-		if (NR<2 || now-prev>90 || now<prev) {
+	if (action=="status" || action=="summary") {
+		if (NR<2 || rows[NR] !~ /\}$/ || now-prev>90 || now<prev) {
 			print "{\"ready\":false,\"persistent\":false,\"samples\":[]}"
 			exit
 		}
@@ -253,10 +275,16 @@ END {
 			pstart=period_start(p,b)
 			pfrom=period_from(p,b)
 		} else { prx="0"; ptx="0"; pstart="-"; pfrom="" }
-		printf "{\"ready\":true,\"persistent\":%s,\"rx\":\"%s\",\"tx\":\"%s\",\"billing\":%d,\"day\":\"%s\",\"day_rx\":\"%s\",\"day_tx\":\"%s\",\"period\":\"%s\",\"period_start\":\"%s\",\"period_from\":\"%s\",\"period_rx\":\"%s\",\"period_tx\":\"%s\",\"daily\":[", disk?"true":"false", totalrx, totaltx, b, dayout, dayrx, daytx, (p=="-"?"":p), (pstart=="-"?"":pstart), pfrom, prx, ptx
-		for (i=1;i<=ndaily;i++) printf "%s{\"day\":\"%s\",\"rx\":\"%s\",\"tx\":\"%s\"}", i==1?"":",", dailyd[i], dailyrx[i], dailytx[i]
-		printf "],\"samples\":["
-		for (i=2;i<=NR;i++) printf "%s%s", i==2?"":",", rows[i]
+		printf "{\"ready\":true,\"persistent\":%s,\"billing\":%d,\"period\":\"%s\",\"period_rx\":\"%s\",\"period_tx\":\"%s\"", disk?"true":"false", b, (p=="-"?"":p), prx, ptx
+		if (action=="status") {
+			printf ",\"rx\":\"%s\",\"tx\":\"%s\",\"day\":\"%s\",\"day_rx\":\"%s\",\"day_tx\":\"%s\",\"period_start\":\"%s\",\"period_from\":\"%s\",\"daily\":[",totalrx,totaltx,dayout,dayrx,daytx,(pstart=="-"?"":pstart),pfrom
+			for (i=1;i<=ndaily;i++) printf "%s{\"day\":\"%s\",\"rx\":\"%s\",\"tx\":\"%s\"}", i==1?"":",", dailyd[i], dailyrx[i], dailytx[i]
+			printf "]"
+		}
+		boot_meter()
+		if (bootrx!="") printf ",\"boot_rx\":\"%s\",\"boot_tx\":\"%s\"",bootrx,boottx
+		printf ",\"samples\":["
+		if (action=="status") for (i=2;i<=NR;i++) printf "%s%s", i==2?"":",", rows[i]
 		print "]}"
 		exit
 	}
@@ -301,11 +329,16 @@ END {
 	printf "%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s", totalrx, totaltx, now, device, idx, up, rx, tx, persistent, day0, dayrx, daytx, period0, periodrx, periodtx
 	for (i=1;i<=ndaily;i++) printf " %s:%s:%s", dailyd[i], dailyrx[i], dailytx[i]
 	print ""
+	boot_meter()
+	if (NR>=2) sub(/,"boot_rx":"[0-9]+","boot_tx":"[0-9]+"\}$/,"}",rows[NR])
 	for (i=NR>1440?3:2;i<=NR;i++) print rows[i]
 	rowtime=decimal(wall) ? wall : 0
 	rowgap=(NR && dt>0) ? dt : 0
 	printf "{\"time\":%s,\"csq\":%s,\"rat\":\"%s\",\"rx\":\"%s\",\"tx\":\"%s\",\"valid\":%s,\"gap\":%s,\"cpu\":%s,\"soc_mc\":%s,\"md_5g_mc\":%s", rowtime, csq, rat, dr, dw, valid?"true":"false", rowgap, bounded(cpu,0,100)?cpu+0:"null", bounded(soc,-40000,150000)?soc+0:"null", bounded(md,-40000,150000)?md+0:"null"
+	if ("RG_HISTORY_CELLS" in ENVIRON) cells=ENVIRON["RG_HISTORY_CELLS"]
+	if ("RG_HISTORY_CARRIERS" in ENVIRON) carriers=ENVIRON["RG_HISTORY_CARRIERS"]
 	if (cells!="" && cells ~ /^\[.*\]$/) printf ",\"cells\":%s", cells
 	if (carriers!="" && carriers ~ /^\[.*\]$/) printf ",\"carriers\":%s", carriers
+	if (bootrx!="") printf ",\"boot_rx\":\"%s\",\"boot_tx\":\"%s\"",calc(bootrx,dr,1),calc(boottx,dw,1)
 	print "}"
 }

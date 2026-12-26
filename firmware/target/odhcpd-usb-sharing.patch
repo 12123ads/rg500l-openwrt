@@ -1,0 +1,92 @@
+--- a/etc/init.d/odhcpd
++++ b/etc/init.d/odhcpd
+@@ -148,16 +148,20 @@
+ # options it parses from the others (config.c: globals dhcp_default_duid,
+ # system timezone and zonename), in a directory only root writes to.
+ odhcpd_write_config() {
+-	local dir="$ODHCPD_CFGDIR" parent="${ODHCPD_CFGDIR%/*}" file
++	local dir="$ODHCPD_CFGDIR" parent="${ODHCPD_CFGDIR%/*}" file group="$1" usb_management="$2"
+ 
+ 	[ -e "$parent" ] || mkdir -m 0755 "$parent"
+ 	odhcpd_root_dir "$parent" || return 1
+ 	[ -e "$dir" ] || mkdir -m 0750 "$dir"
+ 	odhcpd_root_dir "$dir" || return 1
+-	chgrp odhcpd "$dir" && chmod 0750 "$dir" || return 1
++	chgrp "$group" "$dir" && chmod 0750 "$dir" || return 1
+ 
+ 	if [ -e /etc/config/dhcp ]; then
+ 		uci -q export dhcp >"$dir/.dhcp" || return 1
++		if [ "$usb_management" = 1 ]; then
++			# UCI merges a repeated named section. Override only the runtime USB pool.
++			printf "\nconfig dhcp 'usb'\n\toption ra 'disabled'\n\toption dhcpv6 'disabled'\n" >>"$dir/.dhcp" || return 1
++		fi
+ 	else
+ 		: >"$dir/.dhcp" || return 1
+ 	fi
+@@ -167,43 +171,49 @@
+ 		>"$dir/.system" || return 1
+ 
+ 	for file in dhcp network system; do
+-		chgrp odhcpd "$dir/.$file" && chmod 0640 "$dir/.$file" &&
++		chgrp "$group" "$dir/.$file" && chmod 0640 "$dir/.$file" &&
+ 			mv -f "$dir/.$file" "$dir/$file" || return 1
+ 	done
+ }
+ 
+ start_service() {
+-	local leasedir hostsdir piodir jail=0
++	local leasedir hostsdir piodir group=root usb_management=0
+ 
+ 	mkdir -p /tmp/odhcpd
+ 
++	if [ -x /lib/rg500l/usb-management-only ] && /lib/rg500l/usb-management-only; then
++		usb_management=1
++	fi
+ 	if odhcpd_jailed; then
+-		jail=1
++		group=odhcpd
+ 		config_load dhcp
+ 		config_foreach odhcpd_get_options odhcpd
+ 		odhcpd_take_dir "$leasedir"
+ 		odhcpd_take_dir "$hostsdir"
+ 		odhcpd_take_dir "$piodir"
+ 		config_foreach odhcpd_take_hostsdir dhcp
+-		odhcpd_write_config || {
++	else
++		find /tmp/odhcpd -type d -exec chmod 0755 {} \;
++	fi
++
++	set --
++	if [ "$group" = odhcpd ] || [ "$usb_management" = 1 ]; then
++		odhcpd_write_config "$group" "$usb_management" || {
+ 			logger -t odhcpd -p daemon.err \
+ 				"cannot write $ODHCPD_CFGDIR, not starting"
+ 			return 1
+ 		}
+-	else
+-		find /tmp/odhcpd -type d -exec chmod 0755 {} \;
++		set -- -c "$ODHCPD_CFGDIR"
+ 	fi
+ 
+ 	procd_open_instance
+-	if [ "$jail" = 1 ]; then
+-		procd_set_param command /usr/sbin/odhcpd -c "$ODHCPD_CFGDIR"
++	procd_set_param command /usr/sbin/odhcpd "$@"
++	if [ "$group" = odhcpd ]; then
+ 		procd_add_jail odhcpd
+ 		procd_set_param capabilities "$ODHCPD_CAPS"
+ 		procd_set_param no_new_privs 1
+ 		procd_set_param user odhcpd
+ 		procd_set_param group odhcpd
+-	else
+-		procd_set_param command /usr/sbin/odhcpd
+ 	fi
+ 	procd_set_param respawn
+ 	procd_close_instance
+@@ -220,5 +230,6 @@
+ service_triggers()
+ {
+ 	procd_add_reload_trigger "dhcp" "network" "system"
++	[ ! -x /lib/rg500l/usb-management-only ] || procd_add_reload_trigger "firewall"
+ 	procd_add_reload_data_trigger "dhcp"
+ }

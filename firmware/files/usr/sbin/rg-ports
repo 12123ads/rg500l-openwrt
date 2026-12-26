@@ -84,8 +84,9 @@ for entry in /sys/class/usb_role/*; do
 	esac
 done
 otg=unverified
+xhci=$usb/xhci0@11200000
 if [ "$mode" = peripheral ] && [ ! -e "$usb/usb-role-switch" ] &&
-   [ ! -d "$usb/xhci0@11200000" ]; then
+   { [ ! -d "$xhci" ] || [ "$(property "$xhci/status")" = disabled ]; }; then
 	case "$role" in
 		unseen|device|none) otg=disabled;;
 		*) otg=conflict;;

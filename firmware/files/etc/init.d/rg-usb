@@ -8,7 +8,7 @@ start_service() {
 	[ -d /sys/class/udc/"$udc" ] || [ -d /sys/firmware/devicetree/base/usb@11201000 ] || return 0
 	mode=$(uci -q get rg_ports.usb.mode) || mode=ecm
 	case "$mode" in ecm|ncm|rndis) ;; *) logger -t rg-usb "Invalid USB network mode"; return 1;; esac
-	at=$(uci -q get rg_ports.usb.at) || at=0
+	at=$(uci -q get rg_ports.usb.at) || at=1
 	case "$at" in 0|1) ;; *) return 1;; esac
 	adb=$(uci -q get rg_ports.usb.adb) || adb=1
 	case "$adb" in 0|1) ;; *) return 1;; esac

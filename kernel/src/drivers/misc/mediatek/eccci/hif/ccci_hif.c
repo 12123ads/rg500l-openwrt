@@ -284,7 +284,9 @@ static int ccci_hif_start(void)
 	int ret = 0;
 
 	if (ccci_hif[DPMAIF_HIF_ID] && ccci_hif_op[DPMAIF_HIF_ID]->start)
-		ret |= ccci_hif_op[DPMAIF_HIF_ID]->start(DPMAIF_HIF_ID);
+		ret = ccci_hif_op[DPMAIF_HIF_ID]->start(DPMAIF_HIF_ID);
+	else if (IS_ENABLED(CONFIG_RG500L_MED))
+		ret = -ENODEV;
 	return ret;
 }
 
@@ -294,7 +296,7 @@ int ccci_hif_state_notification(int md_id, unsigned char state)
 
 	switch (state) {
 	case BOOT_WAITING_FOR_HS1:
-		ccci_hif_start();
+		ret = ccci_hif_start();
 		break;
 	case READY:
 		break;
@@ -306,7 +308,7 @@ int ccci_hif_state_notification(int md_id, unsigned char state)
 			ccci_hif_op[DPMAIF_HIF_ID]->pre_stop) {
 			ccci_hif_dump_status(1 << DPMAIF_HIF_ID,
 				DUMP_FLAG_REG, NULL, -1);
-			 ccci_hif_op[DPMAIF_HIF_ID]->pre_stop(DPMAIF_HIF_ID);
+			ret = ccci_hif_op[DPMAIF_HIF_ID]->pre_stop(DPMAIF_HIF_ID);
 		}
 		break;
 	case GATED:

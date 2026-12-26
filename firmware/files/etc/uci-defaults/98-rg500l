@@ -7,7 +7,9 @@ set system.@system[0].hostname='RG500L'
 set system.@system[0].zonename='Asia/Shanghai'
 set system.@system[0].timezone='CST-8'
 set luci.main.lang='zh_cn'
-set network.lan.ipaddr='192.168.78.1'
+set luci.themes.Argon='/luci-static/argon'
+set luci.main.mediaurlbase='/luci-static/argon'
+set network.lan.ipaddr='10.0.0.1'
 set network.lan.netmask='255.255.255.0'
 set network.lan.ip6assign='64'
 set network.usb=interface
@@ -61,6 +63,8 @@ set firewall.usb_wan=forwarding
 set firewall.usb_wan.src='usb'
 set firewall.usb_wan.dest='wan'
 UCI
+	# fw4 enables a forwarding when its enabled option is absent.
+	uci -q get firewall.usb_wan.enabled >/dev/null || uci set firewall.usb_wan.enabled='0'
 else
 	# A management-only image must not take over the host's default route.
 	uci -q get network.wan >/dev/null && uci set network.wan.auto='0'

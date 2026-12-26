@@ -415,17 +415,244 @@ class Policy(unittest.TestCase):
         return int(self.run_tool("layout", str(self.put("layout", bytes(data)))))
 
 
-def release_defines(slot):
+# Run the real patched PID 1 over disposable files. Only privileged kernel
+# operations are emulated. The hash check, bind inode check, descriptor handoff
+# and exec of the observer in the new root run as ordinary host operations.
+MED_SYS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/watchdog.h>
+#include <mtd/ubi-user.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+static int attached, data_ro, root_ro, hook_ro;
+static int scenario(const char *name) { return !strcmp(getenv("SCENARIO"), name); }
+pid_t __wrap_getpid(void) { return scenario("non-init") ? 2 : 1; }
+void __wrap_sync(void) {}
+int __wrap_reboot(int cmd) { (void)cmd; return -1; }
+
+int __wrap_mount(const char *source, const char *dest, const char *type,
+                 unsigned long flags, const void *data)
+{
+    (void)data;
+    if (type && !strcmp(type, "ubifs"))
+        data_ro = !strcmp(source, "ubi0:rootfs_data") && !strcmp(dest, "./data") && flags == MS_RDONLY;
+    else if (type && !strcmp(type, "squashfs"))
+        root_ro = !strcmp(source, "./dev/ubiblock0_0") && !strcmp(dest, "./new") &&
+                  flags == (MS_RDONLY | MS_NODEV);
+    else if (flags == MS_BIND) {
+        assert(!strcmp(dest, "./new/lib/preinit/02_default_set_state"));
+        if (scenario("bind-error"))
+            return -1;
+        assert(!unlink(dest) && !link(source, dest));
+    } else if (flags == (MS_BIND | MS_REMOUNT | MS_RDONLY)) {
+        hook_ro = 1;
+        if (scenario("late-ecc")) {
+            int fd = open("./sys/class/mtd/mtd3/ecc_failures", O_WRONLY);
+            assert(fd >= 0 && write(fd, "1", 1) == 1 && !close(fd));
+        }
+    } else
+        assert(type && (!strcmp(type, "devtmpfs") || !strcmp(type, "proc") || !strcmp(type, "sysfs")));
+    return 0;
+}
+int __wrap_statvfs(const char *path, struct statvfs *fs)
+{
+    memset(fs, 0, sizeof(*fs));
+    if (!strcmp(path, "./new")) fs->f_flag = root_ro ? ST_RDONLY : 0;
+    else if (!strcmp(path, "./data")) fs->f_flag = data_ro ? ST_RDONLY : 0;
+    else {
+        assert(!strcmp(path, "./new/lib/preinit/02_default_set_state"));
+        fs->f_flag = hook_ro ? ST_RDONLY : 0;
+    }
+    return 0;
+}
+int __wrap_umount(const char *path)
+{
+    if (!strcmp(path, "./data")) data_ro = 0;
+    else assert(!strcmp(path, "./proc") || !strcmp(path, "./sys"));
+    return 0;
+}
+int __wrap_umount2(const char *path, int flags)
+{
+    assert(!strcmp(path, "./dev") && flags == MNT_DETACH);
+    return 0;
+}
+int __real_access(const char *, int);
+int __wrap_access(const char *path, int mode)
+{
+    if (!attached && !strcmp(path, "./sys/class/ubi/ubi0")) {
+        errno = ENOENT;
+        return -1;
+    }
+    return __real_access(path, mode);
+}
+int __wrap_ioctl(int fd, unsigned long req, ...)
+{
+    (void)fd;
+    va_list args;
+    va_start(args, req);
+    if (req == WDIOC_GETTIMEOUT) *va_arg(args, int *) = 31;
+    else if (req == UBI_IOCATT) {
+        struct ubi_attach_req *attach = va_arg(args, struct ubi_attach_req *);
+        assert(!attached && attach->mtd_num == 29 && attach->max_beb_per1024 == 20);
+        attached = 1;
+    } else assert(req == UBI_IOCVOLCRBLK && attached);
+    va_end(args);
+    return 0;
+}
+ssize_t __real_write(int, const void *, size_t);
+ssize_t __wrap_write(int fd, const void *buf, size_t size)
+{
+    struct stat attr, current;
+    if (!stat("./sys/kernel/rg500l_med_start", &attr) && !fstat(fd, &current) &&
+        attr.st_dev == current.st_dev && attr.st_ino == current.st_ino) {
+        int record = open("requests", O_WRONLY | O_CREAT | O_APPEND, 0600);
+        assert(record >= 0 && __real_write(record, buf, size) == (ssize_t)size && !close(record));
+        if (scenario("short-write"))
+            return 0;
+    }
+    return __real_write(fd, buf, size);
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("cc"), "needs a host C compiler")
+class ResidentAdmission(unittest.TestCase):
+    def test_authenticated_root_and_watchdog_handoff(self):
+        from firmware import abbuild, abrelease, mtdpolicy, ubi
+
+        tmp = tempfile.TemporaryDirectory(dir=WORK)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+
+        def put(path, value=b""):
+            dest = root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(value if isinstance(value, bytes) else str(value).encode())
+            return dest
+
+        source = root / "persistboot.c"
+        shutil.copyfile(SRC, source)
+        subprocess.run(["patch", "--silent", "--batch", "--fuzz=0", "-p1", "-i",
+                        abbuild.NAND / "persistboot-med.patch"], cwd=root, check=True)
+        # Relocate absolute paths into the fixture, including sha256sum's input.
+        source.write_text(source.read_text().replace('"/', '"./').replace('"  /dev/', '"  ./dev/'))
+        shim = put("kernel.c", MED_SYS)
+        calls = ("getpid", "mount", "umount", "umount2", "statvfs", "ioctl", "access", "write", "sync", "reboot")
+        subprocess.run(["cc", "-std=gnu11", "-Os", "-Wall", "-Wextra", "-Werror", "-DRG_AB_PID1",
+                        *release_defines("a", serial=39), f'-DROOT_DIGEST="{DIGEST}"',
+                        f"-DROOT_BYTES={ROOT_BYTES}", source, shim,
+                        *(f"-Wl,--wrap={call}" for call in calls), "-o", root / "pid1"], check=True)
+        for i, (name, start, size, writable) in enumerate(mtdpolicy.release_policy("a", serial=39)):
+            for key, value in dict(name=name, offset=start, size=size, flags=1024 if writable else 0).items():
+                put(f"sys/class/mtd/mtd{i}/{key}", value)
+        for key, value in dict(erasesize=ubi.PEB, writesize=4096, oobsize=256,
+                               ecc_step_size=512, ecc_strength=12).items():
+            put("sys/class/mtd/mtd29/" + key, value)
+        for dev in (3, 29):
+            for key in ("ecc_failures", "corrected_bits", "bad_blocks"):
+                put(f"sys/class/mtd/mtd{dev}/{key}", 0)
+        for key, value in dict(mtd_num=29, ro_mode=0, eraseblock_size=ubi.LEB, min_io_size=4096,
+                               reserved_for_bad=80, bad_peb_count=0, volumes_count=2,
+                               avail_eraseblocks=0, total_eraseblocks=1024).items():
+            put("sys/class/ubi/ubi0/" + key, value)
+        for i, (name, blocks) in enumerate((("rootfs", 24), ("rootfs_data", 916))):
+            for key, value in dict(name=name, reserved_ebs=blocks, type="dynamic", alignment=1,
+                                   usable_eb_size=ubi.LEB, corrupted=0, upd_marker=0,
+                                   data_bytes=blocks * ubi.LEB).items():
+                put(f"sys/class/ubi/ubi0_{i}/{key}", value)
+        for path in ("dev/kmsg", "dev/watchdog0", "dev/ubi_ctrl", "dev/ubi0_1", "dev/ubiblock0_0",
+                     "proc/mounts", "new/lib/preinit/02_default_set_state", "resident-preinit",
+                     "proc/device-tree/nfi@11005000/nand@0/rg500l,ab-a"):
+            put(path, "\n")
+        (root / "data").mkdir()
+        for key, value in {"timeout": 31, "state": "active",
+                           "device/of_node/compatible": "mediatek,mt6880-wdt"}.items():
+            put("sys/class/watchdog/watchdog0/" + key, value)
+        chosen = "proc/device-tree/chosen/rg500l,"
+        for key, value in {"action": b"ab-a\0", "med-resident": b"", "root-sha256": DIGEST,
+                           "root-lebs": 24, "data-lebs": 916}.items():
+            put(chosen + key, value)
+        put("proc/device-tree/model", "MediaTek evb6890v1_64_cpe")
+        put("proc/device-tree/compatible", "cyber,rg500l-eu-aa")
+        put("proc/cmdline", "bootslot=a")
+        put("new/etc/rg500l/model", abrelease.MODEL)
+        release = abrelease.marker(39, "0" * 32, "a")
+        put("new/etc/rg500l/release", release)
+        put("new/sbin/mount_root").chmod(0o755)
+        put("bin/busybox", """#!/bin/sh
+case "$1" in
+    sha256sum) shift; exec sha256sum "$@" ;;
+    switch_root) [ "$2 $3" = "./new ./sbin/init" ] && exec ./new/sbin/init ;;
+esac
+exit 61
+""").chmod(0o755)
+        put("new/sbin/init", """#!/bin/sh
+[ -n "$WDTFD" ] && [ "/proc/$$/fd/$WDTFD" -ef ./dev/watchdog0 ] &&
+    [ ./resident-preinit -ef ./new/lib/preinit/02_default_set_state ] &&
+    [ "$(cat ./sys/kernel/rg500l_med_start)" = 1 ] && echo ready > booted
+""").chmod(0o755)
+        with put("dev/mtd3ro").open("wb") as f:
+            for i in range(4):
+                f.seek(ubi.PEB * i + 2048)
+                f.write(bytes.fromhex("00414230ffffffff0f0001000e000100") + bytes(16))
+        with put("dev/ubi0_0").open("wb") as f:
+            f.truncate(ROOT_BYTES)
+        endpoint = "sys/kernel/rg500l_med_start"
+        for scenario in ("non-init", "no-marker", "valued-marker", "trial", "wrong-action",
+                         "pending-overlay", "bad-root", "wrong-release", "bind-error", "late-ecc",
+                         "missing-endpoint", "short-write", "success"):
+            with self.subTest(scenario=scenario):
+                for artifact in ("booted", "requests", "data/root.sha256", "data/.rg500l-ubi-probe",
+                                 chosen + "med-trial"):
+                    (root / artifact).unlink(missing_ok=True)
+                put("sys/class/mtd/mtd3/ecc_failures", 0)
+                put(chosen + "action", b"ab-a\0med-peer\0" if scenario == "wrong-action" else b"ab-a\0")
+                put(chosen + "med-resident", b"x" if scenario == "valued-marker" else b"")
+                if scenario == "no-marker":
+                    (root / (chosen + "med-resident")).unlink()
+                if scenario == "trial":
+                    put(chosen + "med-trial")
+                if scenario == "pending-overlay":
+                    put("data/.rg500l-ubi-probe")
+                with (root / "dev/ubi0_0").open("r+b") as f:
+                    f.write(b"!" if scenario == "bad-root" else b"\0")
+                put("new/etc/rg500l/release", b"wrong" if scenario == "wrong-release" else release)
+                watchdog = put("dev/watchdog0")
+                attr = put(endpoint)
+                if scenario == "missing-endpoint":
+                    attr.unlink()
+                run = subprocess.run(["./pid1"], cwd=root, env={**os.environ, "SCENARIO": scenario},
+                                     capture_output=True, timeout=3)
+                admitted = scenario in ("short-write", "success")
+                requests = root / "requests"
+                self.assertEqual(requests.read_bytes() if requests.exists() else b"", b"1" if admitted else b"")
+                self.assertEqual(run.returncode, 0 if scenario == "success" else 1, run.stderr)
+                self.assertEqual((root / "booted").exists(), scenario == "success")
+                if scenario == "success":
+                    self.assertEqual(attr.read_bytes(), b"1")
+                    self.assertTrue(watchdog.read_bytes() and not any(watchdog.read_bytes()))
+
+
+def release_defines(slot, *, serial=12):
     """The per-slot build inputs the release initramfs supplies."""
     from firmware import mtdpolicy
 
-    parts = mtdpolicy.release_policy(slot, serial=12)
+    parts = mtdpolicy.release_policy(slot, serial=serial)
     table = ",".join(f'{{"{name}",{start},{size}}}' for name, start, size, _ in parts)
     return [f'-DRG_SLOT="{slot}"', f"-DRG_SLOT_B={int(slot == 'b')}",
             f'-DRG_ACTION="ab-{slot}"',
             f"-DRG_EXPECTED_MASK={mtdpolicy.mask(parts)}",
             f"-DRESIDENT_WRITABLE_MASK={mtdpolicy.mask(parts)}", f"-DRG_PARTS={{{table}}}",
-            '-DRG_RELEASE="12\\n' + "0" * 32 + '\\n' + slot + '\\n"']
+            f'-DRG_RELEASE="{serial}\\n' + "0" * 32 + '\\n' + slot + '\\n"']
 
 
 def ubi_crc(data):

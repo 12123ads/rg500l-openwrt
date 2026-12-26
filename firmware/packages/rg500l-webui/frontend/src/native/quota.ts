@@ -3,10 +3,16 @@ import { call } from '../rpc'
 import { native, section, number, revision, requireRevision, editUci, diff, type Fields } from './core'
 
 function bytes(v:unknown) {const n=number(v);return n!==null && Number.isSafeInteger(n) && n>=0?n:undefined}
-function monthly(s:Fields) {
-  const rx=bytes(s.period_rx), tx=bytes(s.period_tx)
-  return s.ready && rx!==undefined && tx!==undefined && Number.isSafeInteger(rx+tx)?rx+tx:undefined
+function pair(s:Fields|null,rxKey:string,txKey:string) {
+  const rx=bytes(s?.[rxKey]), tx=bytes(s?.[txKey])
+  return s?.ready===true && rx!==undefined && tx!==undefined && Number.isSafeInteger(rx+tx)?rx+tx:undefined
 }
+// period_rx/period_tx describe a named billing period. An unknown period is
+// not a measured zero and must stay blank.
+const monthly=(s:Fields|null)=>typeof s?.period==='string' && s.period ? pair(s,'period_rx','period_tx') : undefined
+// boot_rx/boot_tx are the only boot-scoped counters. They stay absent when the
+// backend cannot prove the interval; rx/tx or interface counters never stand in.
+const bootUsed=(s:Fields|null)=>pair(s,'boot_rx','boot_tx')
 // The read method reports meter readiness and the native gate in its payload.
 export async function readQuota(signal?: AbortSignal) {
   const q=await call<Fields>('rgstats','quota',{},signal)
@@ -15,19 +21,24 @@ export async function readQuota(signal?: AbortSignal) {
     throw new Error(q?.error || '流量服务暂不可用')
   return q
 }
-export function quotaData(q:Fields, s:Fields):QuotaSummary|null {
-  if(typeof q.enabled!=='boolean')return null
-  const month=monthly(s)
-  return {enabled:q.enabled, plan_type:q.mode==='once'?'one_time':'monthly',month_used_bytes:month,
-    used_bytes:bytes(q.used) ?? (q.enabled ? NaN : month ?? NaN),limit_bytes:bytes(q.bytes) ?? NaN,
-    remaining_bytes:bytes(q.remaining) ?? NaN,warn_bytes:bytes(q.warn_bytes)??NaN,
-    cutoff_active:q.quota_gate==='hold' || (q.gate==='hold' && q.quota_gate!=='open'),
-    stage:q.over===true?'limit':q.warning===true?'warning':q.enabled && q.over!==false?'unknown':'normal'}
+// Plan and status are settled independently: a quota RPC failure must not hide
+// usage already obtained from rgstats.status, and vice versa.
+export function quotaData(q:Fields|null, s:Fields|null):QuotaSummary|null {
+  const plan=q && typeof q.enabled==='boolean'?q:null
+  const month=monthly(s), boot=bootUsed(s)
+  if(!plan && month===undefined && boot===undefined)return null
+  const enabled=plan?.enabled===true
+  return {enabled, plan_type:plan?.mode==='once'?'one_time':'monthly', month_used_bytes:month,
+    ...(boot!==undefined?{boot_used_bytes:boot}:{}),
+    used_bytes:bytes(plan?.used) ?? (enabled ? NaN : month ?? NaN),limit_bytes:bytes(plan?.bytes) ?? NaN,
+    remaining_bytes:bytes(plan?.remaining) ?? NaN,warn_bytes:bytes(plan?.warn_bytes)??NaN,
+    cutoff_active:plan?(plan.quota_gate==='hold' || (plan.gate==='hold' && plan.quota_gate!=='open')):false,
+    stage:plan?(plan.over===true?'limit':plan.warning===true?'warning':plan.enabled && plan.over!==false?'unknown':'normal'):'unknown'}
 }
 export function quotaApi() {
   const version=revision()
   async function read() {
-    const [q,s,c]=await Promise.all([readQuota(),native('rgstats','status'),section('rg500l','quota')])
+    const [q,s,c]=await Promise.all([readQuota(),native('rgstats','status',{summary:true}),section('rg500l','quota')])
     const config:QuotaConfig={enabled:c.enabled==='1',plan_type:c.mode==='once'?'one_time':'monthly',limit_bytes:bytes(c.bytes)??0,
       warn_bytes:bytes(c.warn_bytes)??0,alert_phone:c.alert==='1'?c.alert_number??'':'',sms_lang:c.alert_lang==='en'?'en':'zh-CN'}
     const summary=quotaData(q,s)

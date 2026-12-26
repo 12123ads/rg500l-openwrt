@@ -2,8 +2,9 @@
 import { t } from '../i18n'
 import { nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { useTrafficChart } from '../composables/useTrafficChart'
-const props = defineProps<{ down: number | null; up: number | null; network: string; boot: string }>()
+const props = defineProps<{ down: number | null; up: number | null; network: string; boot: string; uptime: number | null }>()
 const history = ref<SVGGElement | null>(null)
+const downGradient = ref<SVGLinearGradientElement | null>(null), upGradient = ref<SVGLinearGradientElement | null>(null)
 const upDot = ref<SVGCircleElement | null>(null), downDot = ref<SVGCircleElement | null>(null)
 const state = useTrafficChart(), motion = window.matchMedia('(prefers-reduced-motion: reduce)')
 const id = useId(), clip = `traffic-clip-${id}`, fillDown = `traffic-fill-down-${id}`, fillUp = `traffic-fill-up-${id}`
@@ -11,8 +12,8 @@ const ns = 'http://www.w3.org/2000/svg'
 type ChunkNodes = { group: SVGGElement; down: SVGPathElement; up: SVGPathElement; downArea: SVGPathElement; upArea: SVGPathElement }
 const nodes = new Map<string, ChunkNodes>()
 let frame = 0, timer: ReturnType<typeof setTimeout> | undefined, mounted = false, previousFrame = 0, generation = 0, stationary = false
-function accept() { state.accept(props.network, props.boot, props.down, props.up, performance.now(), motion.matches) }
-watch(() => [props.down, props.up, props.network, props.boot], () => {
+function accept() { state.accept(props.network, props.boot, props.down, props.up, performance.now(), motion.matches, props.uptime) }
+watch(() => [props.down, props.up, props.network, props.boot, props.uptime], () => {
   if (document.hidden) return
   accept()
   if (mounted) { stop(); animate(performance.now(), true) }
@@ -37,7 +38,10 @@ function draw(now: number) {
   if (!history.value) return
   const result = state.timeline.frame(now), live = new Set<string>()
   stationary = result.stationary
-  attribute(history.value, 'transform', `translate(${result.translate} 0)`)
+  attribute(history.value, 'transform', `translate(${result.translate} 196) scale(1 ${result.scaleY}) translate(0 -196)`)
+  const keepFill = `translate(0 196) scale(1 ${1 / result.scaleY}) translate(0 -196)`
+  attribute(downGradient.value, 'gradientTransform', keepFill)
+  attribute(upGradient.value, 'gradientTransform', keepFill)
   for (const chunk of result.chunks) {
     live.add(chunk.id)
     let node = nodes.get(chunk.id)
@@ -80,8 +84,8 @@ onBeforeUnmount(() => {
   <svg class="traffic-plot" viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" :aria-label="t('下行和上行速率曲线')">
     <defs>
       <clipPath :id="clip"><rect x="0" y="0" width="1000" height="200" /></clipPath>
-      <linearGradient :id="fillDown" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="200"><stop offset="0%" class="traffic-down-stop" stop-opacity=".12" /><stop offset="100%" class="traffic-down-stop" stop-opacity="0" /></linearGradient>
-      <linearGradient :id="fillUp" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="200"><stop offset="0%" class="traffic-up-stop" stop-opacity=".09" /><stop offset="100%" class="traffic-up-stop" stop-opacity="0" /></linearGradient>
+      <linearGradient ref="downGradient" :id="fillDown" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="200"><stop offset="0%" class="traffic-down-stop" stop-opacity=".12" /><stop offset="100%" class="traffic-down-stop" stop-opacity="0" /></linearGradient>
+      <linearGradient ref="upGradient" :id="fillUp" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="200"><stop offset="0%" class="traffic-up-stop" stop-opacity=".09" /><stop offset="100%" class="traffic-up-stop" stop-opacity="0" /></linearGradient>
     </defs>
     <g :clip-path="`url(#${clip})`"><g ref="history" class="traffic-history" /></g>
     <circle ref="upDot" class="traffic-up-dot" cx="996" cy="196" r="2.8" />

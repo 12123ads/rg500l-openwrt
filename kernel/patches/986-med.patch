@@ -1,0 +1,141 @@
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -99,4 +99,36 @@
+ 	  Read calibrated MT6330 temperatures and four board thermistors.
+ 	  The SoC temperature limits the maximum requested CPU frequency.
+ 
++config MTK_TINYSYS_MEDMCU_SUPPORT
++	bool
++
++menuconfig RG500L_MED
++	bool "RG500L MT6890 MED transport"
++	depends on ARM64 && ARCH_MEDIATEK && MTK_ECCCI_DRIVER=y && NET_MEDIATEK_SOC=y
++	depends on !KEXEC && !KEXEC_FILE && !HIBERNATION
++	select MTK_TINYSYS_MEDMCU_SUPPORT
++	help
++	  Use the MED MCU and translated DPMAIF receive queue. Published DMA
++	  mappings and the frame-engine lease are retained for the whole boot.
++
++if RG500L_MED
++
++choice
++	prompt "MED boot policy"
++
++config RG500L_MED_RESIDENT
++	bool "Verified resident A/B boot"
++	depends on SYSFS && MEDIATEK_WATCHDOG=y
++	help
++	  Admit MED after embedded PID 1 has verified the selected slot.
++
++config RG500L_MED_TRIAL
++	bool "Independent temporary MED kernel"
++	help
++	  Require the matching lab action and test marker in the device tree.
++
++endchoice
++
++endif # RG500L_MED
++
+ endmenu
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -10,4 +10,5 @@
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
+ obj-$(CONFIG_COMMON_CLK_MT6890) += mtk-dvfsrc-mt6890.o
++obj-$(CONFIG_RG500L_MED) += rg500l-med.o
+ obj-$(CONFIG_RG500L_THERMAL) += rg500l-thermal/
+--- a/drivers/net/ethernet/mediatek/Makefile
++++ b/drivers/net/ethernet/mediatek/Makefile
+@@ -6,6 +6,7 @@
+ obj-$(CONFIG_NET_MEDIATEK_SOC) += mtk_eth.o
+ mtk_eth-y := mtk_eth_soc.o mtk_sgmii_mt6890.o mtk_eth_path.o mtk_ppe.o mtk_ppe_debugfs.o mtk_ppe_offload.o
+ mtk_eth-y += mt6890_ppe.o
++mtk_eth-$(CONFIG_RG500L_MED) += mt6890_med.o
+ CFLAGS_mt6890_ppe.o += -DRG500L_PPE_RESIDENT=1
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed.o mtk_wed_mcu.o mtk_wed_wo.o
+ ifdef CONFIG_DEBUG_FS
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -21,6 +21,7 @@
+ #include <net/page_pool/types.h>
+ #include <linux/bpf_trace.h>
+ #include "mtk_ppe.h"
++#include <linux/rg500l_med_fe.h>
+ 
+ #define MTK_MAX_DSA_PORTS	7
+ #define MTK_DSA_PORT_MASK	GENMASK(2, 0)
+@@ -1368,6 +1369,9 @@
+ 		u8 qdma_hang_count;
+ 		u8 adma_hang_count;
+ 	} reset;
++#ifdef CONFIG_RG500L_MED
++	struct mt6890_med_fe		*med_fe;
++#endif
+ };
+ 
+ /* struct mtk_mac -	the structure that holds the info about the MACs of the
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3767,9 +3767,12 @@
+ 			}
+ 			mtk_gdm_config(eth, target_mac->id, gdm_config);
+ 		}
+-		if (soc->qdma_v2) {	/* MT6890: "Reset and enable PSE", as the vendor (apply.py 15) */
++		if (soc->qdma_v2 &&
++		    (!IS_ENABLED(CONFIG_RG500L_MED) || !mt6890_med_busy(eth))) {
+ 			mtk_w32(eth, RST_GL_PSE, MTK_RST_GL);
+ 			mtk_w32(eth, 0, MTK_RST_GL);
++			if (IS_ENABLED(CONFIG_RG500L_MED))
++				mt6890_med_pse_initialized(eth);
+ 		}
+ 
+ 		mt6890_ppe_start(eth);
+@@ -4551,6 +4554,10 @@
+ 	int i;
+ 
+ 	rtnl_lock();
++	if (IS_ENABLED(CONFIG_RG500L_MED) && mt6890_med_busy(eth)) {
++		rtnl_unlock();
++		return;
++	}
+ 	set_bit(MTK_RESETTING, &eth->state);
+ 
+ 	mtk_prepare_for_reset(eth);
+@@ -4575,6 +4582,8 @@
+ 		pinctrl_select_state(eth->dev->pins->p,
+ 				     eth->dev->pins->default_state);
+ 	mtk_hw_init(eth, true);
++	if (IS_ENABLED(CONFIG_RG500L_MED))
++		mt6890_med_fe_reset(eth);
+ 
+ 	/* restart DMA and enable IRQs */
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+@@ -5179,6 +5188,10 @@
+ 	int i;
+ 
+ 	rtnl_lock();
++	if (IS_ENABLED(CONFIG_RG500L_MED) && mt6890_med_busy(eth)) {
++		rtnl_unlock();
++		return;
++	}
+ 
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+ 		dev = eth->netdev[i];
+@@ -5524,6 +5537,8 @@
+ 	if (!eth->soc->qdma_v2)
+ 		schedule_delayed_work(&eth->reset.monitor_work,
+ 				      MTK_DMA_MONITOR_TIMEOUT);
++	if (IS_ENABLED(CONFIG_RG500L_MED))
++		mt6890_med_register(eth);
+ 
+ 	return 0;
+ 
+@@ -5886,6 +5901,7 @@
+ 	.driver = {
+ 		.name = "mtk_soc_eth",
+ 		.of_match_table = of_mtk_match,
++		.suppress_bind_attrs = IS_ENABLED(CONFIG_RG500L_MED),
+ 	},
+ };
+ 

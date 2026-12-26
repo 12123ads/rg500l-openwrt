@@ -5,7 +5,8 @@
 'require poll';
 
 const getLEDs = rpc.declare({ object: 'luci', method: 'getLEDs', expect: { '': {} } });
-const lamps = { sim:'SIM', voice:'语音', wifi_mesh:'Wi-Fi Mesh', net_mode:'网络模式' };
+const lamps = { sim:'SIM', voice:'语音', wifi_mesh:'Wi-Fi Mesh', net_mode:'网络模式',
+	air_plane:'飞行模式', net_status:'网络状态', system:'系统' };
 const validTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 return view.extend({
@@ -29,11 +30,15 @@ return view.extend({
 			const span = readings[id] = E('span');
 			actual.renderWidget = () => span;
 			const mode = s.option(form.ListValue, 'mode', _('控制方式'),
-				_('已绑定系统触发器时由该触发器控制。恢复系统管理会还原接管前的二值亮度。'));
+				id === 'net_status'
+					? _('已绑定系统触发器时由该触发器控制。恢复系统管理时按当前联网状态更新。')
+					: _('已绑定系统触发器时由该触发器控制。恢复系统管理会还原接管前状态。'));
 			mode.value('native', _('由系统管理')); mode.value('on', _('常亮'));
 			mode.value('off', _('熄灭')); mode.value('schedule', _('每日定时'));
-			mode.default = 'native'; mode.rmempty = false;
-			mode.readonly = leds['5g_evb_' + id]?.max_brightness !== 1;
+			if (id === 'air_plane') mode.value('flight', _('飞行模式'));
+			mode.default = id === 'air_plane' ? 'flight' : id === 'system' ? 'on' : 'native';
+			mode.rmempty = false;
+			mode.readonly = !(leds['5g_evb_' + id]?.max_brightness > 0);
 			const a = s.option(form.Value, 'start', _('亮灯时间'));
 			const b = s.option(form.Value, 'end', _('熄灯时间'), _('使用本机时间，可跨午夜。'));
 			for (const field of [a, b]) {
@@ -47,9 +52,12 @@ return view.extend({
 		const update = state => {
 			for (const [id, node] of Object.entries(readings)) {
 				const led = state['5g_evb_' + id];
+				const max = led?.max_brightness;
 				node.textContent = !led ? _('未注册') : led.active_trigger !== 'none'
 					? _('系统触发器') + ' · ' + led.active_trigger
-					: led.brightness === 1 ? _('亮') : led.brightness === 0 ? _('灭') : _('未知');
+					: led.brightness === 0 ? _('灭')
+					: max > 0 && led.brightness >= max ? _('亮')
+					: max > 0 ? Math.round(led.brightness * 100 / max) + '%' : _('未知');
 			}
 		};
 		update(leds);

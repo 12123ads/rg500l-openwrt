@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Optional board speed; keep the USB2 management path and peripheral role.
+&{/usb@11201000} {
+    compatible = "quectel,rg500l-mtu3", "mediatek,mtu3";
+    maximum-speed = "super-speed";
+    phys = <&{/usb-phy@11e30000/usb2-phy0@11e30000} 3>,
+           <&{/usb-phy@11e30000/usb3-phy0@11e30700} 4>;
+    /delete-property/ mediatek,u3p-dis-msk;
+};
+
+&{/usb-phy@11e30000} {
+    compatible = "quectel,rg500l-tphy", "mediatek,generic-tphy-v2";
+};
+
+&{/usb-phy@11e30000/usb3-phy0@11e30700} {
+    // The RG500L T-PHY reads this unit's packed LK devinfo word.
+    /delete-property/ nvmem-cells;
+    /delete-property/ nvmem-cell-names;
+    /delete-property/ nvmem-cell-masks;
+    status = "okay";
+};

@@ -24,7 +24,6 @@
 #ifdef VCORE_READY
 #include <linux/soc/mediatek/mtk-pm-qos.h>
 #endif
-#include <linux/regulator/consumer.h> /* for MD PMIC */
 
 #include "ccci_core.h"
 #include "ccci_platform.h"
@@ -74,7 +73,12 @@ int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 	}
 
 	switch (dev_cfg->index) {
-	case 0:		/* MD_SYS1 */
+	case 0:
+		/* MD_SYS1 */
+		retval = vmd1_pmic_init(&dev_ptr->dev);
+		if (retval)
+			return retval;
+
 		dev_cfg->major = 0;
 		dev_cfg->minor_base = 0;
 		of_property_read_u32(dev_ptr->dev.of_node,
@@ -423,18 +427,10 @@ void md_cd_dump_debug_register(struct ccci_modem *md)
 void md_cd_check_emi_state(struct ccci_modem *md, int polling)
 {
 }
-/*
-void __weak vmd1_pmic_setting_on(void){
-   CCCI_NORMAL_LOG(-1, TAG, "%s is not defined\n",__func__);
-}
-void __weak vmd1_pmic_setting_off(void){
-   CCCI_NORMAL_LOG(-1, TAG, "%s is not defined\n",__func__);
-}*/
 
 /* callback for system power off*/
 void ccci_power_off(void)
 {
-	//vmd1_pmic_setting_on();
 }
 
 /*
@@ -554,12 +550,13 @@ static int mtk_ccci_cfg_srclken_o1_on(struct ccci_modem *md)
 
 int md_cd_power_on(struct ccci_modem *md)
 {
-	int ret = 0;
+	int ret;
 	unsigned int reg_value;
 
 	/* step 1: PMIC setting */
-	CCCI_NOTICE_LOG(md->index, TAG, "vmd1_pmic_setting_on");
-	vmd1_pmic_setting_on();
+	ret = vmd1_pmic_setting_on();
+	if (ret)
+		return ret;
 
 	/* step 2: MD srcclkena setting */
 	reg_value = ccci_read32(infra_ao_base, INFRA_AO_MD_SRCCLKENA);

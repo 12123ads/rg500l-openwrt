@@ -1,0 +1,277 @@
+--- a/persistboot.c
++++ b/persistboot.c
+@@ -7,7 +7,6 @@
+ #ifndef PERSIST_HOST_POLICY
+ #include <errno.h>
+ #include <fcntl.h>
+-#include <linux/watchdog.h>
+ #ifndef RG_AB_PID1
+ #include <mbedtls/sha256.h>
+ #endif
+@@ -18,9 +17,9 @@
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <sys/mount.h>
+-#include <sys/reboot.h>
+ #include <sys/stat.h>
+ #include <sys/statvfs.h>
++#include <sys/wait.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -53,7 +52,9 @@
+ _Static_assert(TABLE_USED <= TABLE_IO && TABLE_IO - TABLE_USED < 4096 &&
+                TABLE_IO % 4096 == 0, "volume table I/O size");
+ 
+-_Static_assert(RESIDENT_WRITABLE_MASK == RG_EXPECTED_MASK, "wrong release permissions");
++_Static_assert(RG_SLOT_B == 1 && SLOT_MTD == 42 &&
++               RESIDENT_WRITABLE_MASK == (1ULL << 42) &&
++               RG_EXPECTED_MASK == RESIDENT_WRITABLE_MASK, "only B root may be writable");
+ 
+ _Static_assert(ROOT_BYTES == ROOT_LEBS * LEB && ROOT_LEBS >= 24 && ROOT_LEBS <= 32,
+                "invalid release volume");
+@@ -342,16 +343,14 @@
+ static void root_mismatch(void) __attribute__((noreturn));
+ static void uninitialized(void) __attribute__((noreturn));
+ #endif
+-static void probe_pending(void) __attribute__((noreturn));
+ static void handoff(void) __attribute__((noreturn));
+ 
+ static void fail(void)
+ {
+     emit("RG-OVERLAY FAIL\n");
+-    sync();
+-    usleep(250000);
+-    reboot(RB_AUTOBOOT);
+-    _exit(1);
++    emit("RG-PEER waiting for complete power removal\n");
++    for (;;)
++        pause();
+ }
+ 
+ static void overlay_check(int ok, int line)
+@@ -379,11 +378,6 @@
+ 
+ #endif
+ 
+-static void probe_pending(void)
+-{
+-    emit("RG-OVERLAY probe pending\n");
+-    fail();
+-}
+ 
+ enum { PAGE = 4096, PEB = 262144 };
+ 
+@@ -691,32 +685,6 @@
+     CHECK(!strstr(mounts, " ubifs ") && !strstr(mounts, "ubi0:"));
+ }
+ 
+-static void check_no_ubifs(void)
+-{
+-    static char mounts[8192];
+-
+-    read_mounts(mounts, sizeof(mounts));
+-    CHECK(!strstr(mounts, " ubifs ") && !strstr(mounts, "ubi0:"));
+-}
+-
+-/* One read-only UBIFS mount proves the seed/verify marker is gone and that
+- * fstools, not this init, owns the writable overlay mount. */
+-static void check_data_probe(void)
+-{
+-    struct statvfs filesystem;
+-    int present;
+-
+-    CHECK(!mount("ubi0:rootfs_data", "/data", "ubifs", MS_RDONLY, NULL));
+-    CHECK(!statvfs("/data", &filesystem));
+-    CHECK(filesystem.f_flag & ST_RDONLY);
+-    present = !access("/data/.rg500l-ubi-probe", F_OK);
+-    if (present)
+-        probe_pending();
+-    CHECK(errno == ENOENT);
+-    CHECK(!umount("/data"));
+-    check_no_ubifs();
+-}
+-
+ static void check_model_marker(void)
+ {
+     char buffer[20];
+@@ -773,10 +741,8 @@
+ 
+ /* The bind pins the signed
+  * initramfs inode while switch_root removes the old root's directory entries. */
+-static void bind_resident_preinit(void)
++static void bind_peer_file(const char *source, const char *target)
+ {
+-    const char *source = "/resident-preinit";
+-    const char *target = "/new/lib/preinit/02_default_set_state";
+     struct stat src, dst;
+     struct statvfs fs;
+ 
+@@ -787,72 +753,77 @@
+     CHECK(!lstat(target, &dst) && dst.st_dev == src.st_dev && dst.st_ino == src.st_ino);
+     CHECK(!statvfs(target, &fs) && (fs.f_flag & ST_RDONLY));
+ }
+-static int wd_fd = -1;
+ 
+-/* Boot leaves state=inactive even while WDOG_HW_RUNNING, so activation has to
+- * be explicit. Keep one descriptor until handoff and kick only between the
+- * stages below; never close it or write 'V'. */
+-static void keepalive(void)
++static void verify_peer_root(void)
+ {
+-    const char byte = 0;
+-
+-    CHECK(wd_fd >= 0 && write(wd_fd, &byte, 1) == 1);
++    static const char digest[] = ROOT_DIGEST "  /dev/ubi0_0\n";
++    int fd, status;
++    fd = open("/data/root.sha256", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0400);
++    CHECK(fd >= 0 && write(fd, digest, sizeof(digest)-1) == sizeof(digest)-1 && !close(fd));
++    pid_t child = fork();
++    CHECK(child >= 0);
++    if (!child) {
++        execl("/bin/busybox", "busybox", "sha256sum", "-c", "/data/root.sha256", (char *)NULL);
++        _exit(127);
++    }
++    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
++    CHECK(!unlink("/data/root.sha256"));
+ }
+ 
+-static void watchdog_start(void)
++/* Keep the signed B38 root and its persistent upper separate. Construct the
++ * peer namespace before MED registration or execution of any ROM process. */
++static void prepare_peer_view(void)
+ {
+-    char value[256], buffer[32], *end;
+-    unsigned long timeout;
+-    int ioctl_timeout = 0;
++    static const char *const hidden[] = {
++        "/trial/etc/rc.d/S99rg-ab", "/trial/etc/init.d/rg-ab",
++        "/trial/lib/rg500l/download-check", "/trial/usr/sbin/rg-ab",
++        "/trial/etc/rc.d/S95done", "/trial/sbin/mount_root",
++    };
++    static const char deny[] = "exit 1\n";
++    int fd;
+ 
+-    text("/sys/class/watchdog/watchdog0/device/of_node/compatible",
+-         value, sizeof(value));
+-    CHECK(!strcmp(value, "mediatek,mt6880-wdt"));
+-    text("/sys/class/watchdog/watchdog0/timeout", buffer, sizeof(buffer));
+-    errno = 0;
+-    timeout = strtoul(buffer, &end, 10);
+-    CHECK(!errno && end != buffer && !*end && timeout == 31);
++    CHECK(!mount("tmpfs", "/data", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755"));
++    CHECK(!mkdir("/data/upper", 0755) && !mkdir("/data/work", 0700) && !mkdir("/trial", 0755));
++    CHECK(!mount("overlay", "/trial", "overlay", 0,
++                 "lowerdir=/new,upperdir=/data/upper,workdir=/data/work"));
++    CHECK(!mkdir("/trial/rom", 0755) || errno == EEXIST);
++    CHECK(!mkdir("/trial/overlay", 0755) || errno == EEXIST);
++    CHECK(!mount("/new", "/trial/rom", NULL, MS_MOVE, NULL));
++    CHECK(!mount("/data", "/trial/overlay", NULL, MS_MOVE, NULL));
+ 
+-    wait_path("/dev/watchdog0");
+-    wd_fd = open("/dev/watchdog0", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+-    CHECK(wd_fd >= 0);
+-    expect("/sys/class/watchdog/watchdog0/state", "active");
+-    CHECK(!ioctl(wd_fd, WDIOC_GETTIMEOUT, &ioctl_timeout) && ioctl_timeout == 31);
++    for (size_t i = 0; i < sizeof(hidden) / sizeof(hidden[0]); i++)
++        CHECK(!unlink(hidden[i]));
++    fd = open("/trial/overlay/deny", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
++    CHECK(fd >= 0 && write(fd, deny, sizeof(deny)-1) == sizeof(deny)-1 && !close(fd));
++    bind_peer_file("/trial/overlay/deny", "/trial/rom/lib/rg500l/download-check");
++    bind_peer_file("/trial/overlay/deny", "/trial/rom/usr/sbin/rg-ab");
++    bind_peer_file("/trial/overlay/deny", "/trial/rom/etc/init.d/rg-ab");
++    bind_peer_file("/resident-preinit", "/trial/lib/preinit/80_mount_root");
+ }
+ 
+-/* procd takes over WDTFD. The descriptor stays open in this process and is
+- * never fed after the handoff, so a stalled boot still resets the board. */
+-static void watchdog_handoff(void)
++/* Registration, including the hardware WDT stop/readback gate, is available
++ * only to PID1 and only after the final attempt and root checks. */
++static void admit_med_peer(void)
+ {
+-    char buffer[16];
++    int fd = open("/sys/kernel/rg500l_med_peer_start", O_WRONLY | O_CLOEXEC);
+ 
+-    CHECK(wd_fd >= 0);
+-    if (wd_fd < 3) {
+-        int duplicate = fcntl(wd_fd, F_DUPFD, 3);
+-
+-        CHECK(duplicate >= 3);
+-        wd_fd = duplicate;
+-    }
+-    CHECK(!fcntl(wd_fd, F_SETFD, 0));
+-    snprintf(buffer, sizeof(buffer), "%d", wd_fd);
+-    CHECK(!setenv("WDTFD", buffer, 1));
++    CHECK(fd >= 0 && write(fd, "1", 1) == 1);
++    CHECK(!close(fd));
+ }
+ 
+ static void handoff(void)
+ {
+     CHECK(!unsetenv("INITRAMFS"));
+     CHECK(!setenv("PATH", "/sbin:/bin:/usr/sbin:/usr/bin", 1));
+-    watchdog_handoff();
+     emit("RG-OVERLAY verified resident\n");
+     sync();
+-    /* The watchdog descriptor pins devtmpfs; detach it before switch_root. */
+     if (log_fd > 2) {
+         CHECK(!close(log_fd));
+         log_fd = -1;
+     }
+     CHECK(!umount("/proc") && !umount("/sys"));
+     CHECK(!umount2("/dev", MNT_DETACH));
+-    execl("/bin/busybox", "busybox", "switch_root", "/new", "/sbin/init",
++    execl("/bin/busybox", "busybox", "switch_root", "/trial", "/sbin/init",
+           (char *)NULL);
+     emit("RG-OVERLAY rejected line %d errno %d\n", __LINE__, errno);
+     fail();
+@@ -960,17 +931,9 @@
+         CHECK(!memcmp(copies[i], header, 8) && !memcmp(copies[0], copies[i], 32));
+     }
+     CHECK(!close(fd));
+-    const unsigned char *self = copies[0] + (RG_SLOT_B ? 12 : 8);
+-    const unsigned char *peer = copies[0] + (RG_SLOT_B ? 8 : 12);
+-    CHECK(self[0] == 15 && peer[0] == 14);
+-    CHECK(self[1] <= 6 && peer[1] <= 6);
+-    CHECK(!peer[3] && peer[2] <= 1 && self[2] <= 1);
+-    if (!self[2])
+-        CHECK(!self[3] && peer[2]);
+-    else if (peer[2])
+-        CHECK(!self[3]);
+-    else
+-        CHECK(!self[3] || self[3] == 2);
++    /* LK has consumed the sixth (final) B attempt; A is still confirmed. */
++    static const unsigned char final[] = {14, 0, 1, 0, 15, 6, 0, 0};
++    CHECK(!memcmp(copies[0] + sizeof(header), final, sizeof(final)));
+     check_ecc();
+ }
+ 
+@@ -998,24 +961,19 @@
+     check_cmdline();
+     check_no_attach();
+     check_layout();
+-    watchdog_start();
+-
+     check_control();
+ 
+-    keepalive();
+     control = attach_ubi(SLOT_MTD, 20);
+-    keepalive();
+     CHECK(!close(control));
+     wait_path("/dev/ubi0_1");
+     check_ubi(SLOT_MTD);
+-    check_data_probe();
+-    keepalive();
+ 
+     mount_root_volume();
+     check_root_files();
+-    bind_resident_preinit();
++    verify_peer_root();
++    prepare_peer_view();
+     check_ecc();
+-    keepalive();
++    admit_med_peer();
+     handoff();
+ }
+ 

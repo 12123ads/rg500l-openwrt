@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -82,7 +83,7 @@ def login(https_port, *, secret=None, expect_rejection=False, timeout=7):
     print("PASS: HTTPS LuCI login and authenticated overview")
 
 
-def service_checks(run, *, lan_ip="192.168.78.1"):
+def service_checks(run, *, lan_ip="10.0.0.1"):
     result = run("ubus call system board")
     board = json.loads(result)
     require(board["kernel"].startswith("6.18.67") and
@@ -113,7 +114,7 @@ def service_checks(run, *, lan_ip="192.168.78.1"):
     print("PASS: procd, ubus, LuCI zh_cn, SSH, dnsmasq, LAN, USB profile, firewall4 and APK")
 
 
-def qemu_command(image, *, lan_ip="192.168.78.1", append=""):
+def qemu_command(image, *, lan_ip="10.0.0.1", append=""):
     """Only expose SSH and HTTPS on host loopback, with external routing disabled."""
     local = TOP/"work/qemu/usr"
     cmd = ["qemu-system-aarch64"]
@@ -124,7 +125,8 @@ def qemu_command(image, *, lan_ip="192.168.78.1", append=""):
     sshport, https_port = port(), port()
     while sshport == https_port:
         https_port = port()
-    network = (f"user,id=lan,net=192.168.78.0/24,host=192.168.78.2,restrict=on,"
+    lan = ipaddress.ip_interface(f"{lan_ip}/24")
+    network = (f"user,id=lan,net={lan.network},host={lan.ip + 1},restrict=on,"
                f"hostfwd=tcp:127.0.0.1:{sshport}-{lan_ip}:22,"
                f"hostfwd=tcp:127.0.0.1:{https_port}-{lan_ip}:443")
     cmd += ["-machine","virt,gic-version=3","-cpu","cortex-a55","-smp","4","-m","768",
@@ -180,9 +182,9 @@ def qemu(image, seconds=135):
     with guest(cmd, env, sshport, log, seconds) as run:
         service_checks(run)
         login(https_port)
-        run("set -e; uci set network.lan.ipaddr=192.168.78.9; "
-            "test $(uci get network.lan.ipaddr) = 192.168.78.9; "
-            "uci revert network.lan.ipaddr; test $(uci get network.lan.ipaddr) = 192.168.78.1; "
+        run("set -e; uci set network.lan.ipaddr=10.0.0.9; "
+            "test $(uci get network.lan.ipaddr) = 10.0.0.9; "
+            "uci revert network.lan.ipaddr; test $(uci get network.lan.ipaddr) = 10.0.0.1; "
             "! sysupgrade -T /etc/banner >/dev/null 2>&1")
         print("PASS: UCI edit/revert and invalid upgrade rejection")
         print("PASS: QEMU smoke tests",hashlib.sha256(Path(image).read_bytes()).hexdigest())

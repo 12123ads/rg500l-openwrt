@@ -4,7 +4,9 @@
 
 ## 在电脑上准备升级包
 
-当前序号 **36**，批次 `4cde73a2a4a8e82c48d5855fa79e9aa0`。标准容器 SHA-256 为 `89b335322fd6342eff161c8baa57e0cfc30df3c9f7373fcca4be2814eb8edee5`，内层清单 SHA-256 为 `c2a71fe818f5f54bedc59d1f1de84414d83edae63651872c596acbb57c681947`；两槽各占 31/32 个根卷 LEB，沿用 ROM 维护公钥 `669e40fae849403c`。复验本批需按 `RG_PCIE_PORT=1` 准备匹配的原生构建，并在下方 `abrelease verify` 命令末尾加 `--clone-from "$SOURCE_OTA" 975de44d9f6ea5cc67004d24f509a14340a6f598f06ef1c436531562e72c1a10`，`SOURCE_OTA` 为原序号 35 内层包。`log/pcie-controlled-L4H9bRCA/release/` · `log/pcie-controlled-L4H9bRCA/check/signed.json`
+当前序号 **39**，已部署批次 `053da744384527379eb2f9b9bd8f265b`，启用常驻 MED。交付容器为 [`dist/rg500l-eu-med39-sysupgrade.bin`](../dist/rg500l-eu-med39-sysupgrade.bin)，大小 29,724,413 字节，SHA-256 为 `ab564b325b5ce328759c2a35d5decc4d71dbe48cf7b8b010eb2cfb6bfd49037a`；内层清单 SHA-256 为 `facc42c74509b69417d7ca32abbea6709e1994d52fe982bd7a167f21ae51ff11`。两槽各占 32/32 个根卷 LEB，数据卷各 908 LEB，沿用 ROM 维护公钥 `669e40fae849403c`。板型参数为 `RG_PCIE_PORT=1 RG_SERIAL=39`。发行构建和复验使用 `--clone-from "$SOURCE_OTA" f211df9cced88ef25fb913623329be3c8183024fcf7f8899bbe63467769ffbd5`，其中 `SOURCE_OTA` 是已部署的序号 38 内层包。内层包和验收回执位于 `log/med-daily39-mmfuez_z/`，旧 38 归档和配套软件说明保留在[序号 38](history/releases.md#序号-38)。
+
+**首次从 38 迁移到 39：** 旧 ROM 校验器不识别新版 MED 板型标记，不能直接用旧入口强制升级。本机已使用与签名 39 两槽只读根内逐字节一致的新版校验器，经固定摘要的临时平台入口完成一次标准 sysupgrade；设备身份、签名、16 分区清单、几何与控制检查全部保留。该迁移入口只适用于当次核对的源系统，不重放旧安装任务。新 39 已恢复原生 ROM 升级入口，实机 `sysupgrade -T` 通过，后续按下文正常预检、提交与验收。迁移校验记录为 `log/med-daily39-mmfuez_z/updater-in-release.json`，原生预检为 `log/med-daily39-mmfuez_z/resident-upgrade-check.json`。
 
 从仓库根目录构建，先备齐[构建说明](../README.md#在电脑上构建)所列缓存、同机固件材料和签名输入；保留序号、批次、`PUBLIC_KEY` 和独立留存的 `MANIFEST_SHA256`，新产物用尚不存在的路径，私钥只在本机使用。
 
@@ -15,12 +17,14 @@
 | `IMAGE`（`sysupgrade.bin`） | 供标准 LuCI 和 `/sbin/sysupgrade` 使用的外层容器，含板型元数据及原样内层发行包。传输时核对整包 SHA-256。 |
 | boot、根签名、根卷三件套 | 分别与指定槽位绑定；标准升级页使用完整容器。原厂整包、RAM 镜像、源码压缩包均不能代用。 |
 
-新发行在电脑设置配套维护私钥路径 `SECRET`、序号 `SERIAL`（至少 10）和空闲输出路径。下列命令从当前原生内核和 `root-mediatek` 签发，输出 `RELEASE_PIN` 及旁边的 `.pin`。
+新发行在电脑设置配套维护私钥路径 `SECRET`、与构建匹配的序号 `SERIAL`（常驻 MED 从 39 起）和空闲输出路径。下列命令从当前原生内核和 `root-mediatek` 签发，输出 `RELEASE_PIN` 及旁边的 `.pin`。
 
 ```sh
-make firmware-build FW_JOBS=8
+RG_PCIE_PORT=1 RG_SERIAL="$SERIAL" make firmware-build FW_JOBS=8
 python3 -B -m firmware.abrelease build "$BACKUP" "$PUBLIC_KEY" "$SECRET" "$OTA" --serial "$SERIAL"
 ```
+
+构建可选 `RG_USB_MAXIMUM_SPEED=high-speed|super-speed`，未指定时默认 `high-speed`。`super-speed` 追加 `mt6890-usb3.dtsi`，启用两条 USB PHY 并把 LK 本机 trim 接到 Linux T-PHY；缺 trim 时回落 HS。该选项只改变设备侧协商上限，需用 USB3 线缆和端口实测，不表示 USB host、OTG 或 VBUS 供电可用。
 
 电脑核对签名、同机备份、分区映射、两槽启动与根卷后，封装或复核交付物：
 
@@ -36,7 +40,7 @@ sha256sum "$IMAGE"
 
 ## 只读维护
 
-下面所有 `adb` 命令均在**电脑**执行，`adb … shell` 后的命令在**设备**运行。逐步确认返回值，失败即停。使用核对过的本机 USB 或 LAN 管理连接；需要写入设备的步骤只在明确安排部署时执行。
+下面所有 `adb` 命令均在**电脑**执行，`adb … shell` 后的命令在**设备**运行。`adb shell` 会新建设备 shell，宿主的 `umask` 不会传入；写备份或提交升级的设备命令在命令内显式 `umask 077`。逐步确认返回值，失败即停。使用核对过的本机 USB 或 LAN 管理连接；需要写入设备的步骤只在明确安排部署时执行。
 
 ```sh
 adb devices -l
@@ -64,13 +68,13 @@ adb -s "$ADB_SERIAL" shell /rom/usr/sbin/rg-ab status > "$RUN/status-before.json
 ```sh
 sha256sum "$IMAGE" > "$RUN/image.sha256"
 adb -s "$ADB_SERIAL" shell /sbin/sysupgrade -l > "$RUN/config-files.txt"
-adb -s "$ADB_SERIAL" shell /sbin/sysupgrade -b /tmp/rg-config-backup.tar.gz
+adb -s "$ADB_SERIAL" shell 'umask 077; /sbin/sysupgrade -b /tmp/rg-config-backup.tar.gz'
 adb -s "$ADB_SERIAL" shell sha256sum /tmp/rg-config-backup.tar.gz > "$RUN/config-device.sha256"
 adb -s "$ADB_SERIAL" pull /tmp/rg-config-backup.tar.gz "$RUN/config-backup.tar.gz"
 sha256sum "$RUN/config-backup.tar.gz"
 ```
 
-确认最后的摘要与 `config-device.sha256` 第一列相同，清单包含需要保留的配置。归档含私有设置，只留在本机。LuCI 也可在「系统 → 备份/升级」下载配置归档；配置备份只能恢复列出的文件，整机恢复另需同机材料。
+本版 `sysupgrade` 在创建备份（`-b` 及正式提交时的自动备份）时自行使用私有 umask；设备命令仍显式设置，兼容未含此修复的旧系统。确认最后的摘要与 `config-device.sha256` 第一列相同，清单包含需要保留的配置。归档含私有设置，只留在本机。LuCI 也可在「系统 → 备份/升级」下载配置归档；配置备份只能恢复列出的文件，整机恢复另需同机材料。
 
 ## 网页或命令行提交
 
@@ -88,10 +92,10 @@ adb -s "$ADB_SERIAL" shell /sbin/sysupgrade -T /tmp/rg-sysupgrade.bin
 设备摘要须与 `image.sha256` 第一列一致。`-T` 校验板型及内层内容，不刷 NAND。预检成功并选择保留标准配置后，在电脑执行一次：
 
 ```sh
-adb -s "$ADB_SERIAL" shell /sbin/sysupgrade /tmp/rg-sysupgrade.bin
+adb -s "$ADB_SERIAL" shell 'umask 077; /sbin/sysupgrade /tmp/rg-sysupgrade.bin'
 ```
 
-本轮**明确丢弃配置**时改用 `/sbin/sysupgrade -n /tmp/rg-sysupgrade.bin`。网页和命令行二选一，共用[平台钩子](files/lib/upgrade/platform.sh)。校验失败不使用强制选项。
+本轮**明确丢弃配置**时改用设备 shell 内 `umask 077; /sbin/sysupgrade -n /tmp/rg-sysupgrade.bin`。网页和命令行二选一，共用[平台钩子](files/lib/upgrade/platform.sh)。校验失败不使用强制选项。
 
 ### 写入范围
 
@@ -117,25 +121,15 @@ adb -s "$ADB_SERIAL" shell dmesg > "$RUN/dmesg-after.txt"
 
 ## 手动 P1 试口
 
-序号 36 只开放 P1 的平台设备，复建原生输入用 `RG_PCIE_PORT=1 RG_SERIAL=36 make firmware-build`；未指定 `RG_PCIE_PORT` 时板树保留四口禁用。日常启动只有可选域的 SPM 状态检查会运行，MAC 和专用 PHY 模块存放在签名 ROM 的 `/usr/lib/rg500l-pcie/`，不随启动或热插拔装载。
+序号 36 至 39 均只开放 P1 的平台设备。当前板型使用 `RG_PCIE_PORT=1 RG_SERIAL=39 make firmware-build`。未指定 `RG_PCIE_PORT` 时板树保留四口禁用。日常启动只有可选域的 SPM 状态检查会运行，MAC 和专用 PHY 模块存放在签名 ROM 的 `/usr/lib/rg500l-pcie/`，不随启动或热插拔装载。
 
 管理在线、升级已确认后，需要主动测试时在**设备**执行一次 `/rom/usr/sbin/rg-pcie-trial 1`。入口要求 `rg-ab status` 为 `confirmed / complete`、PHY18 与 MAC2 空闲且无 override、两个 PCIe 驱动与平台驱动均不存在、两个域为 `off-0`、PCI 总线为空且 `drivers_autoprobe=1`，每次启动只允许一次尝试。随后临时关闭自动绑定，按 PHY → RC 绑定并采集已枚举设备身份，退出时卸载模块、清除 override、恢复自动绑定并把域等回 `off-0`；后台 25 秒清理期限到达会请求一次正常重启。
 
-看到 `cleanup incomplete`、内核异常、域未回 `off-0` 或管理连接中断即停止，不再绑定；硬件总线或固件硬挂可能需要现场物理复位。正常启动不会自动装载试验模块，返回后另验新启动 ID、配置、WAN 和两个域。A36 的一次实测、门时钟读回及共享 TL 门边界见[实机状态](EL2_FAILURE.md)；同源脚本在本机 `firmware/target/pcie-trial.sh`。
+看到 `cleanup incomplete`、内核异常、域未回 `off-0` 或管理连接中断即停止，不再绑定；硬件总线或固件硬挂可能需要现场物理复位。正常启动不会自动装载试验模块，返回后另验新启动 ID、配置、WAN 和两个域。A36 的一次实测、门时钟读回及共享 TL 门边界见[A36 实机记录](history/field-releases.md#历史-a36-与-p1-实测)；同源脚本在本机 `firmware/target/pcie-trial.sh`。
 
 ## 安装分层发行的配套软件
 
-### 序号 36
-
-ROM 120 包，内核包 `6.18.67~cef5937bccda40b65a2aeb730649f96f-r1`。本批附加仓收录序号 35 的同一套已签 23 个用户态 APK，归档 SHA-256 为 `234529fc02942ecc9ccbc3171c2f7f934b98fb31add669ed6453e26a99fbb6c0`。在设备进入解包的 `sysupgrade36.bin.packages/`，按[设备端安装](#设备端安装)复验、预演并装齐 143 包。`log/pcie-controlled-L4H9bRCA/release/`
-
-### 历史发行
-
-序号 35 的 ROM 为 120 包，含 `rg500l-modem` 1.0-r9、`luci-app-rg500l` 1.0-r14、`rg500l-ratelimit` 1.0-r4、独立首页 1.0-r9 和 Bootstrap 0-r1，内核包 ABI 为 `6.18.67~df5f0dc51b5865a7cf82a47213910b9b-r1`；附加仓 SHA-256 为 `e8a89e896e62cc3550218eb61721b1dd55be96c8bd8b7d187438325e8e03f93a`，B35 实机恢复 23 个附加包、合计 143 包并保留原主题。
-
-序号 34 的 ROM 为基带 r7、限速 r3、fw4 r3、libuci r2、LuCI 板型页 r13，批次 `722a6e8aaccd64e522019ce173afc13f`。按顺序恢复同版附加仓（补 11 个直接项和 12 个依赖）、现场修正仓（`rg500l-modem` 1.0-r8、`rg500l-ratelimit` 1.0-r4）、后台导航仓（Bootstrap 0-r1、Argon 3.2.3-r20261224，SHA-256 `5cb4cecbbb860e9b1bba0fb395eef93d90c546d9c377d2f4c2d1b1a033ed4872`）和独立首页 1.0-r9 仓（SHA-256 `b0f94418605af6fb91a9256491523ef88cc5009899dfb0d84ce8f663e59b9899`）。
-
-两份旧发行都按同一签名与设备端流程安装；各自归档自带 `files.sha256`、`packages.adb` 和 `install.world`，以归档内清单为准。容器与归档只在本机 `log/q5-fix-7p8UymjG/release/`、`log/full-release-PJMHVnVK/`、`log/luci-navigation-TflCxdiP/`、`log/webui-live-r9/`（不随仓库发布）。
+序号 38、37、36 及更早版本的归档、SHA-256 和批次专用步骤见[历史发行包与配套软件](history/releases.md)。
 
 ### 设备端安装
 

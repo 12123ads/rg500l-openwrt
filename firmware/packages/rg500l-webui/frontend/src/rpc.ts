@@ -43,8 +43,14 @@ async function readJson(response: Response) {
   }
 }
 
-export async function liveFrame<T>(source: 'host' | 'radio', signal: AbortSignal): Promise<T> {
-  const response = await request(base + '/live/' + source, { signal, headers: { Accept: 'application/json' } })
+export interface LiveQuery { view?: 'overview'; sections?: string }
+
+export async function liveFrame<T>(source: 'host' | 'radio', signal: AbortSignal, query: LiveQuery = {}): Promise<T> {
+  const params = new URLSearchParams()
+  if (query.view) params.set('view', query.view)
+  if (query.sections !== undefined) params.set('sections', query.sections)
+  const suffix = params.toString()
+  const response = await request(base + '/live/' + source + (suffix ? '?' + suffix : ''), { signal, headers: { Accept: 'application/json' } })
   signal.throwIfAborted()
   if (response.status === 403 && response.headers.get('X-LuCI-Login-Required') === 'yes') {
     active = null

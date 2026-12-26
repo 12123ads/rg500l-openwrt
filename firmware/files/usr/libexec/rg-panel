@@ -52,21 +52,42 @@ sync_cron() { /usr/libexec/rg-schedule cron panel "$1"; }
 
 lamp() {
 	local name="$1" mode="$2" node="$leds/5g_evb_$1" saved="$state/led-$1"
-	local trigger level start end target
-	[ -r "$node/max_brightness" ] && [ "$(cat "$node/max_brightness")" = 1 ] || return 0
+	local trigger level max flight up start end target
+	[ -r "$node/max_brightness" ] || return 0
+	read -r max <"$node/max_brightness" || return 1
+	case "$max" in ''|*[!0-9]*|0) return 0;; esac
 	read -r trigger <"$node/trigger" || return 1
 	read -r level <"$node/brightness" || return 1
-	case "$level" in 0|1) ;; *) return 1;; esac
+	case "$level" in ''|*[!0-9]*) return 1;; esac
+	[ "$level" -le "$max" ] || return 1
 	# Leave kernel or user-selected triggers in charge, including their settings.
 	case "$trigger" in *'[none]'*) ;; *) rm -f "$saved"; return 0;; esac
 	case "$mode" in
 		native)
-			[ -f "$saved" ] || return 0
-			read -r target <"$saved" || return 1
-			case "$target" in 0|1) ;; *) return 1;; esac
+			if [ "$name" = net_status ] && [ "$stopping" = 0 ]; then
+				up=$(ubus -t 5 call network.interface.wan status 2>/dev/null | jsonfilter -e '@.up') || return 0
+				case "$up" in
+					true) target="$max" ;;
+					false) target=0 ;;
+					*) return 0 ;;
+				esac
+			else
+				[ -f "$saved" ] || return 0
+				read -r target <"$saved" || return 1
+				case "$target" in ''|*[!0-9]*) return 1;; esac
+				[ "$target" -le "$max" ] || return 1
+			fi
 			;;
-		on) target=1 ;;
+		on) target="$max" ;;
 		off) target=0 ;;
+		flight)
+			flight=$(uci -q get rg500l.radio.flight_mode 2>/dev/null) || flight=0
+			case "$flight" in
+				0) target=0 ;;
+				1) target="$max" ;;
+				*) return 1 ;;
+			esac
+			;;
 		schedule)
 			[ -n "$clock" ] || return 0
 			config_get start "$name" start '08:00'
@@ -74,8 +95,8 @@ lamp() {
 			start=$(hhmm "$start") && end=$(hhmm "$end") && [ "$start" != "$end" ] || return 1
 			target=0
 			if [ "$start" -lt "$end" ]; then
-				if [ "$clock" -ge "$start" ] && [ "$clock" -lt "$end" ]; then target=1; fi
-			elif [ "$clock" -ge "$start" ] || [ "$clock" -lt "$end" ]; then target=1
+				if [ "$clock" -ge "$start" ] && [ "$clock" -lt "$end" ]; then target="$max"; fi
+			elif [ "$clock" -ge "$start" ] || [ "$clock" -lt "$end" ]; then target="$max"
 			fi
 			;;
 		*) return 1 ;;
@@ -98,9 +119,17 @@ if [ "$1" != stop ]; then config_load rg_panel; fi
 scheduled=0
 clock=
 failed=0
-for name in sim voice wifi_mesh net_mode; do
+stopping=0
+[ "$1" = stop ] && stopping=1
+for name in sim voice wifi_mesh net_mode air_plane net_status system; do
 	mode=native
-	if [ "$1" != stop ]; then config_get mode "$name" mode native; fi
+	if [ "$1" != stop ]; then
+		case "$name" in
+			air_plane) mode=flight ;;
+			system) mode=on ;;
+		esac
+		config_get mode "$name" mode "$mode"
+	fi
 	if [ "$mode" = schedule ]; then
 		# A clock older than the installed system cannot establish today's window.
 		if [ "$scheduled" = 0 ]; then

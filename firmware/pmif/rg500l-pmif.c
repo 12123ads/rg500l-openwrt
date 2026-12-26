@@ -36,6 +36,12 @@
 #define RG_RTC_DRIVER "rg500l-rtc-ro"
 #endif
 
+#if defined(RG_NATIVE_RTC) && IS_ENABLED(CONFIG_LEDS_CLASS) && defined(RG_ADC_SAMPLER)
+#define RG_NATIVE_LED
+#include <linux/leds.h>
+#include "leds.h"
+#endif
+
 /* MT6880 SWINF channel 2, stride 0x40, shared by PMIF-M and PMIF-P. */
 #define RG_ACCESS  0x880
 #define RG_RDATA   0x894
@@ -52,6 +58,10 @@ struct rg_bus {
 #ifdef RG_NATIVE_RTC
 	struct mutex rtc_lock;
 	bool rtc_failed;
+#endif
+#ifdef RG_NATIVE_LED
+	struct mutex led_lock;
+	struct rg_led_ops led_ops;
 #endif
 #ifdef RG_ADC_SAMPLER
 	struct mutex sample_lock;
@@ -126,18 +136,13 @@ static int rg_calendar_report(char *buf, int n, const struct rg_calendar *c)
 				 rg_epoch(c) < RG_RELEASE_EPOCH ? "before_release" : "plausible");
 }
 
-static int rg_bus_read(struct rg_bus *bus, u8 opcode, u8 sid, u16 addr,
-		       u8 *data, size_t len)
+/* Callers pass a request already accepted by rg_read_request() or by the
+ * LED-only register check; the bus lock and completion sequence are shared. */
+static int rg_bus_read_request(struct rg_bus *bus, u32 request, u8 *data,
+			       size_t len)
 {
-	u32 request, status, value;
+	u32 status, value;
 	int err;
-
-	if (!data || !len || len > 2 ||
-	    opcode != (addr < 0x100 ? SPMI_CMD_EXT_READ : SPMI_CMD_EXT_READL))
-		return -EINVAL;
-	err = rg_read_request(sid, addr, len, &request);
-	if (err)
-		return err;
 
 	mutex_lock(&bus->lock);
 	err = rg_ready(bus);
@@ -168,6 +173,21 @@ failed:
 out:
 	mutex_unlock(&bus->lock);
 	return err;
+}
+
+static int rg_bus_read(struct rg_bus *bus, u8 opcode, u8 sid, u16 addr,
+		       u8 *data, size_t len)
+{
+	u32 request;
+	int err;
+
+	if (!data || !len || len > 2 ||
+	    opcode != (addr < 0x100 ? SPMI_CMD_EXT_READ : SPMI_CMD_EXT_READL))
+		return -EINVAL;
+	err = rg_read_request(sid, addr, len, &request);
+	if (err)
+		return err;
+	return rg_bus_read_request(bus, request, data, len);
 }
 
 #if IS_ENABLED(CONFIG_SPMI)
@@ -279,8 +299,8 @@ static struct rg_bus *rg_sample_bus(void *ctx)
 #endif
 }
 
-/* Private to the bounded ADC and RTC operations; the SPMI controller does
- * not expose a write callback to other clients. */
+/* Private to the bounded ADC, RTC and LED operations; the SPMI controller
+ * does not expose a write callback to other clients. */
 static int rg_bus_store(struct rg_bus *bus, unsigned reg, unsigned len, unsigned value)
 {
 	u32 status;
@@ -305,6 +325,118 @@ out:
 	mutex_unlock(&bus->lock);
 	return err;
 }
+
+#ifdef RG_NATIVE_LED
+struct rg_led {
+	struct led_classdev cdev;
+	struct rg_bus *bus;
+	unsigned id;
+	unsigned confirmed;
+};
+
+static int rg_led_bus_read(void *ctx, unsigned reg, unsigned *value)
+{
+	struct rg_bus *bus = ctx;
+	u32 request;
+	u8 data;
+	int err;
+
+	if (!rg_led_reg(reg))
+		return -EACCES;
+	request = (3U << 30) | (RG_MT6330 << 24) | reg;
+	err = rg_bus_read_request(bus, request, &data, 1);
+	if (!err)
+		*value = data;
+	return err;
+}
+
+static int rg_led_bus_write(void *ctx, unsigned reg, unsigned value)
+{
+	if (!rg_led_reg(reg) || value > 0xff)
+		return -EACCES;
+	return rg_bus_store(ctx, reg, 1, value);
+}
+
+static int rg_led_brightness(struct led_classdev *cdev, enum led_brightness value)
+{
+	struct rg_led *led = container_of(cdev, struct rg_led, cdev);
+	int err;
+
+	mutex_lock(&led->bus->led_lock);
+	err = rg_led_set(&led->bus->led_ops, led->id, value);
+	if (!err)
+		led->confirmed = value;
+	mutex_unlock(&led->bus->led_lock);
+	return err;
+}
+
+static enum led_brightness rg_led_brightness_get(struct led_classdev *cdev)
+{
+	struct rg_led *led = container_of(cdev, struct rg_led, cdev);
+	int level;
+
+	mutex_lock(&led->bus->led_lock);
+	level = rg_led_get(&led->bus->led_ops, led->id);
+	if (level >= 0)
+		led->confirmed = level;
+	else
+		/* brightness_show() ignores a read error and prints the cache,
+		 * which led_set_brightness_nosleep() set before the I/O ran. */
+		cdev->brightness = led->confirmed;
+	mutex_unlock(&led->bus->led_lock);
+	return level;
+}
+
+static int rg_led_register(struct device *dev, struct rg_bus *bus,
+			   struct device_node *node)
+{
+	struct led_init_data init = {};
+	struct rg_led *led;
+	u32 id;
+	int err;
+
+	if (of_property_read_u32(node, "reg", &id) || id < 1 || id > 3)
+		return -EINVAL;
+	led = devm_kzalloc(dev, sizeof(*led), GFP_KERNEL);
+	if (!led)
+		return -ENOMEM;
+	led->bus = bus;
+	led->id = id;
+	led->cdev.max_brightness = RG_LED_MAX_BRIGHTNESS;
+	led->cdev.brightness_set_blocking = rg_led_brightness;
+	led->cdev.brightness_get = rg_led_brightness_get;
+	mutex_lock(&bus->led_lock);
+	err = rg_led_init(&bus->led_ops, id);
+	mutex_unlock(&bus->led_lock);
+	if (err)
+		return err;
+	/* With no devicename the DT label is the class device name, as for
+	 * the GPIO lamps. Default state and trigger stay owned by the core. */
+	init.fwnode = of_fwnode_handle(node);
+	return devm_led_classdev_register_ext(dev, &led->cdev, &init);
+}
+
+static int rg_leds_register(struct device *dev, struct rg_bus *bus)
+{
+	struct device_node *node, *child;
+
+	node = of_get_compatible_child(dev->of_node, "mediatek,mt6330_leds");
+	if (!node)
+		return 0;
+	if (!of_device_is_available(node)) {
+		of_node_put(node);
+		return 0;
+	}
+	for_each_available_child_of_node(node, child) {
+		int err = rg_led_register(dev, bus, child);
+
+		if (err)
+			dev_warn(dev, "LED %pOF unavailable: %d\n", child, err);
+	}
+	of_node_put(node);
+	return 0;
+}
+#endif
 
 static int rg_start_conversion(void *ctx, unsigned index)
 {
@@ -574,6 +706,9 @@ static int rg_attach_pmic(struct device *dev, void *ctx)
 	if (err)
 		dev_warn(dev, "RTC child unavailable: %d\n", err);
 #endif
+#ifdef RG_NATIVE_LED
+	rg_leds_register(dev, rg_sample_bus(ctx));
+#endif
 	return 0;
 }
 
@@ -582,11 +717,25 @@ static const struct of_device_id rg_chip_ids[] = {
 };
 
 #if IS_ENABLED(CONFIG_SPMI)
+#if defined(RG_NATIVE_RTC) && IS_ENABLED(CONFIG_REGULATOR)
+#include "usb-rail.h"
+#endif
+
 static int rg_pmic_probe(struct spmi_device *sdev)
 {
+	int err;
+
 	if (sdev->usid != RG_MT6330 || sdev->ctrl->read_cmd != rg_read)
 		return -ENODEV;
-	return rg_attach_pmic(&sdev->dev, sdev);
+	err = rg_attach_pmic(&sdev->dev, sdev);
+	if (err)
+		return err;
+#if defined(RG_NATIVE_RTC) && IS_ENABLED(CONFIG_REGULATOR)
+	err = rg_vusb_register(sdev);
+	if (err)
+		return dev_err_probe(&sdev->dev, err, "cannot register MT6330 VUSB\n");
+#endif
+	return 0;
 }
 
 static struct spmi_driver rg_pmic = {
@@ -953,8 +1102,8 @@ static int rg_register_bus(struct device *dev, struct spmi_controller *ctrl, boo
 	    reg[0] != RG_MT6330 || reg[1] != 0)
 		goto out;
 
-	/* P has its own USID 4 regulator node. Enumerate only. The core
-	 * rejects missing callbacks before attempting any transaction. */
+	/* Only M exports diagnostic reads. P's regulator client owns its
+	 * private VSEL transactions. Neither controller exports writes. */
 	if (main)
 		ctrl->read_cmd = rg_read;
 	ret = devm_spmi_controller_add(dev, ctrl);
@@ -1011,6 +1160,12 @@ static int rg_probe(struct platform_device *pdev)
 #ifdef RG_NATIVE_RTC
 	mutex_init(&bus->rtc_lock);
 #endif
+#ifdef RG_NATIVE_LED
+	mutex_init(&bus->led_lock);
+	bus->led_ops.read = rg_led_bus_read;
+	bus->led_ops.write = rg_led_bus_write;
+	bus->led_ops.ctx = bus;
+#endif
 #ifdef RG_ADC_SAMPLER
 	mutex_init(&bus->sample_lock);
 #endif
@@ -1066,6 +1221,10 @@ static struct platform_driver rg_pmif = {
 	.remove = rg_remove,
 	.driver = { .name = "rg500l-pmif-ro", .of_match_table = rg_ids },
 };
+
+#if defined(RG_NATIVE_RTC) && IS_ENABLED(CONFIG_REGULATOR)
+#include "md-rails.h"
+#endif
 
 static int __init rg_init(void)
 {

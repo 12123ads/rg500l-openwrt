@@ -7,7 +7,22 @@ case "$ACTION" in
 esac
 led=/sys/class/leds/5g_evb_net_status
 [ -r "$led/trigger" ] && [ -w "$led/brightness" ] || return 0
-case "$(cat "$led/trigger")" in
-	*'[none]'*) printf '%s\n' "$level" > "$led/brightness" ;;
+# Share the panel's sleepable policy lock so a reload cannot race this write.
+state=/tmp/rg500l/panel
+[ ! -L "$state" ] || return 0
+umask 077
+mkdir -p "$state" || return 0
+exec 8>>"$state/leds.lock" || return 0
+flock -x 8 || return 0
+# A panel mode other than native owns this lamp, including on/off/schedule.
+mode=$(uci -q get rg_panel.net_status.mode 2>/dev/null) || mode=native
+[ "$mode" = native ] || return 0
+case "$(cat "$led/trigger")" in *'[none]'*) ;; *) return 0;; esac
+max=$(cat "$led/max_brightness" 2>/dev/null) || return 0
+case "$max" in ''|*[!0-9]*|0) return 0;; esac
+case "$ACTION" in
+	ifup) level=$max ;;
+	ifdown) level=0 ;;
 esac
+printf '%s\n' "$level" > "$led/brightness"
 return 0

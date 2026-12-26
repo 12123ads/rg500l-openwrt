@@ -80,8 +80,13 @@ int main(void)
     first_error=-7;
     assert(md_cd_start(&md)==-7&&stage==0&&syncs==2);
     assert(md.per_md_data.config.setting&MD_SETTING_FIRST_BOOT);
-    first_error=0; power_error=-9;
+    first_error=0; power_error=-9; md.reset_on_going=1;
     assert(md_cd_start(&md)==-9&&stage==3&&syncs==3);
+    assert(md.reset_on_going==1);
+    assert(md_cd_start(&md)==-9&&stage==3&&syncs==4);
+    assert(md.reset_on_going==1);
+    power_error=0;
+    assert(md_cd_start(&md)==0&&stage==6&&syncs==5);
 }
 """
         code = code.replace("@SELECTORS@", selectors).replace("@START@", definition(source, "md_cd_start"))

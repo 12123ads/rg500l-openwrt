@@ -21,8 +21,18 @@ class Form {
 const view = Function('view','form','rpc','poll','_','E',source)(
 	{extend: v => v}, {Map:Form}, {declare: () => async () => ({})}, {add(){}}, s=>s, ()=>({})
 );
-await view.render({ '5g_evb_sim': {max_brightness:1, brightness:0, active_trigger:'none'} });
+await view.render({
+	'5g_evb_sim': {max_brightness:1, brightness:0, active_trigger:'none'},
+	'5g_evb_air_plane': {max_brightness:255, brightness:0, active_trigger:'none'},
+	'5g_evb_net_status': {max_brightness:255, brightness:255, active_trigger:'none'},
+	'5g_evb_system': {max_brightness:255, brightness:255, active_trigger:'none'}
+});
 const sim = sections.get('sim'), a = sim.get('start'), b = sim.get('end');
+assert.equal(sections.get('air_plane').get('mode').default, 'flight');
+assert.ok(sections.get('air_plane').get('mode').values.includes('flight'));
+assert.equal(sections.get('system').get('mode').default, 'on');
+assert.equal(sections.get('system').get('mode').readonly, false);
+assert.equal(sections.get('net_status').get('mode').readonly, false);
 assert.equal(sim.get('mode').readonly, false);
 assert.equal(sections.get('voice').get('mode').readonly, true);
 a.entered='22:00';

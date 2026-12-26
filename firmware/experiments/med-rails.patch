@@ -1,0 +1,36 @@
+--- a/drivers/soc/mediatek/rg500l-thermal/rg500l-pmif.c
++++ b/drivers/soc/mediatek/rg500l-thermal/rg500l-pmif.c
+@@ -706,7 +706,21 @@
+ #if IS_ENABLED(CONFIG_SPMI)
++#if defined(RG_NATIVE_RTC) && IS_ENABLED(CONFIG_REGULATOR)
++#include "usb-rail.h"
++#endif
++
+ static int rg_pmic_probe(struct spmi_device *sdev)
+ {
++	int err;
++
+ 	if (sdev->usid != RG_MT6330 || sdev->ctrl->read_cmd != rg_read)
+ 		return -ENODEV;
+-	return rg_attach_pmic(&sdev->dev, sdev);
++	err = rg_attach_pmic(&sdev->dev, sdev);
++	if (err)
++		return err;
++#if defined(RG_NATIVE_RTC) && IS_ENABLED(CONFIG_REGULATOR)
++	err = rg_vusb_register(sdev);
++	if (err)
++		return dev_err_probe(&sdev->dev, err, "cannot register MT6330 VUSB\n");
++#endif
++	return 0;
+ }
+@@ -1205,6 +1219,10 @@
+ 	.driver = { .name = "rg500l-pmif-ro", .of_match_table = rg_ids },
+ };
+ 
++#if defined(RG_NATIVE_RTC) && IS_ENABLED(CONFIG_REGULATOR)
++#include "md-rails.h"
++#endif
++
+ static int __init rg_init(void)
+ {
+ 	int err = rg_check_board();

@@ -57,6 +57,24 @@ SIM_LAB = b"rg500l,sim-eint-lab"
 SIM_PROPERTY = b"mediatek,md-eint"
 
 
+MED_RESIDENT_SERIAL = 39
+MED_RESIDENT_DT = b"rg500l,med-resident"
+MED_RESIDENT_MARKER = b"RG-MED resident transport"
+MED_START = b"rg500l_med_start"
+MED_TRIAL_MARKER = b"RG-MED physical first-start trial"
+MED_TRIAL_CONFIG = {"CONFIG_RG500L_MED_TRIAL=y", "CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT=y"}
+MED_RESIDENT_CONFIG = {"CONFIG_RG500L_MED=y", "CONFIG_RG500L_MED_RESIDENT=y",
+                       "CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT=y", "CONFIG_REGULATOR=y"}
+MED_LAB_DT = (b"rg500l,med-trial", b"rg500l,med-peer", b"rg500l,med-ram",
+              b"med-trial\0", b"med-peer\0", b"med-ram\0")
+MED_LAB_KERNEL = (MED_TRIAL_MARKER, b"rg500l_med_peer_start\0",
+                  b"RG-AB policy med-peer\n", b"RG-AB policy med-ram\n")
+
+
+def med_resident(serial):
+    return serial >= MED_RESIDENT_SERIAL
+
+
 USB_FFS = {"CONFIG_USB_CONFIGFS_F_FS=y", "CONFIG_USB_F_FS=y", "CONFIG_DMA_SHARED_BUFFER=y"}
 
 
@@ -65,10 +83,43 @@ def check_adb(kernel, tree):
             "expected built-in FunctionFS without the old diagnostic profile")
 
 
-def nand_tree(tree):
-    require(not any(tag in tree for tag in (USB3_LAB, ADB_LAB, SIM_LAB, RESTART_LAB, FORWARD_LAB, b"rg500l,ppe-learn-lab",
-                                             b"rg500l,radio-thermal-lab")),
-            "RAM trial device tree not allowed on NAND")
+def nand_tree(tree, *, serial=None, slot=None):
+    from . import abrelease, mtdpolicy, upgrade
+
+    require(not any(tag in tree for tag in (USB3_LAB, ADB_LAB, SIM_LAB, RESTART_LAB, FORWARD_LAB,
+                                             b"rg500l,ppe-learn-lab", b"rg500l,radio-thermal-lab",
+                                             *MED_LAB_DT)), "RAM trial device tree not allowed on NAND")
+    if serial is None and slot is None and not any(tag in tree for tag in
+            (b"rg500l,release", MED_RESIDENT_DT, b"rg500l,ab-a", b"rg500l,ab-b")):
+        return tree  # Native board, before adding signed per-slot bindings.
+    with upgrade.memory(tree) as fd:
+        def get(*args):
+            result = subprocess.run(["fdtget", upgrade.proc(fd), *args], pass_fds=(fd,), capture_output=True)
+            require(result.returncode == 0, "invalid release device tree property")
+            return result.stdout.split()
+
+        def prop(node, name):
+            return bytes(int(byte, 16) for byte in get("-t", "bx", node, name))
+
+        identity = prop("/chosen", "rg500l,release")
+        fields = identity.removesuffix(b"\0").decode("ascii").splitlines()
+        require(len(fields) == 3 and fields[0].isdigit(), "invalid chosen release identity")
+        number, batch, active = int(fields[0]), fields[1], fields[2]
+        require(identity == abrelease.marker(number, batch, active) + b"\0" and
+                (serial is None or serial == number) and (slot is None or slot == active),
+                "wrong chosen release identity")
+        action = mtdpolicy.release_action(active).encode()
+        require(prop("/chosen", "rg500l,action") == action + b"\0", "wrong chosen release action")
+        selectors = [p for p in get("-p", NAND_PATH) if p.startswith(b"rg500l,")]
+        require(selectors == [b"rg500l," + action] and not prop(NAND_PATH, selectors[0]),
+                "wrong NAND release selector")
+        resident = med_resident(number)
+        require((MED_RESIDENT_DT in tree) == resident and
+                get("-p", "/chosen").count(MED_RESIDENT_DT) == int(resident) and
+                (not resident or not prop("/chosen", MED_RESIDENT_DT)), "invalid chosen MED resident marker")
+        if resident:
+            panic = [arg for arg in get("-t", "s", "/chosen", "bootargs") if arg.startswith(b"panic=")]
+            require(panic == [b"panic=8"], "wrong resident panic timeout")
     return tree
 
 
@@ -83,15 +134,24 @@ def image_config(data):
     return gzip.decompress(rest.partition(b"IKCFG_ED")[0]).decode().splitlines()
 
 
-MED_TRIAL_MARKER = b"RG-MED physical first-start trial"
-MED_TRIAL_CONFIG = {"CONFIG_RG500L_MED_TRIAL=y", "CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT=y"}
-
-
-def check_kernel(data):
-    require(b"rg_med_register_owner" not in data and b"MED stop unconfirmed" not in data
-            and MED_TRIAL_MARKER not in data, "unqualified MED-MCU transport")
-    lines = image_config(data)
-    require(not MED_TRIAL_CONFIG.intersection(lines), "unqualified MED-MCU configuration")
+def check_kernel(data, *, serial=None):
+    resident = serial is not None and med_resident(serial)
+    require(not any(tag in data for tag in MED_LAB_KERNEL), "unqualified MED-MCU trial kernel")
+    if resident:
+        require(MED_RESIDENT_MARKER in data and MED_START + b"\0" in data,
+                "missing MED resident transport or PID 1 endpoint")
+    else:
+        require(not any(tag in data for tag in (b"rg_med_register_owner", b"MED stop unconfirmed",
+                                                MED_RESIDENT_MARKER, MED_START + b"\0")),
+                "unqualified MED-MCU transport")
+    lines = set(image_config(data))
+    forbidden = ["RG500L_MED_TRIAL", "RG500L_MED_PEER"]
+    if resident:
+        require(MED_RESIDENT_CONFIG <= lines, "incomplete MED resident kernel configuration")
+    else:
+        forbidden += ["RG500L_MED", "RG500L_MED_RESIDENT", "MTK_TINYSYS_MEDMCU_SUPPORT"]
+    require(not any(f"CONFIG_{key}={mode}" in lines for key in forbidden for mode in ("y", "m")),
+            "unqualified MED-MCU configuration")
     features = """ARM64 RELOCATABLE ARCH_MEDIATEK COMMON_CLK_MT6890 MEDIATEK_WATCHDOG PSTORE_CONSOLE
         MTD_RAW_NAND MTD_NAND_MTK MTD_UBI MTD_UBI_BLOCK YAFFS_FS JFFS2_LZMA
         PINCTRL_MT6880 NET_MEDIATEK_SOC REALTEK_PHY MTK_ECCCI_DRIVER MTK_NET_CCMNI
@@ -99,6 +159,7 @@ def check_kernel(data):
         BLK_DEV_INITRD VIRTIO_NET VIRTIO_MMIO SERIAL_AMBA_PL011_CONSOLE""".split()
     missing = [key for key in features if f"CONFIG_{key}=y" not in lines]
     require(not missing, "missing built-in options: " + ", ".join(missing))
+    return lines
 
 
 def sign(image, dtb):
@@ -123,8 +184,7 @@ def validated(boot, dtb):
 INITRD = "usr/rg-ubi.cpio.gz"
 RAM_MARKERS = (b"rg500l,ppe-learn-lab", b"rg500l,radio-thermal-lab",
                ADB_LAB, FORWARD_LAB, RESTART_LAB, SIM_LAB,
-               b"RG-PEER read-only A and misc", b"MED stop unconfirmed",
-               b"rg_med_register_owner", MED_TRIAL_MARKER)
+               b"RG-PEER read-only A and misc", *MED_LAB_KERNEL)
 
 NAND_PATH = "/nfi@11005000/nand@0"
 PARTITIONS_PATH = NAND_PATH + "/partitions"
@@ -143,16 +203,18 @@ def release_tree(key, volume, slot, *, serial, batch, preinit):
               "root-sha256": hashlib.sha256(volume).hexdigest(),
               "root-lebs": str(count), "data-lebs": str(940 - count),
               "release": identity.replace("\n", "\\n"), "preinit-sha256": preinit}
-    return _board_tree(chosen, mtdpolicy.release_policy(slot, serial=serial))
+    if med_resident(serial):
+        chosen["med-resident"] = None
+    return _board_tree(chosen, mtdpolicy.release_policy(slot, serial=serial), serial, slot)
 
 
-def _board_tree(chosen, parts):
+def _board_tree(chosen, parts, serial, slot):
     """Append only release bindings to OpenWrt's prepared board source."""
     require(re.fullmatch("[0-9a-f]{64}", chosen["kernel-sha256"]), "invalid kernel digest")
     action = chosen["action"]
     lines = [f'/include/ "{BOARD.name}"', "&{/chosen} {"]
     for key, value in chosen.items():
-        lines.append(f'    rg500l,{key} = "{value}";')
+        lines.append(f'    rg500l,{key};' if value is None else f'    rg500l,{key} = "{value}";')
     lines += ["};", "&{" + NAND_PATH + "} { rg500l," + action + "; };"]
     for _, start, _, writable in parts:
         if writable:
@@ -175,7 +237,7 @@ def _board_tree(chosen, parts):
                                ("reg", [str(n) for _, start, size, _ in parts for n in (start, size)])):
             require(get(*(arg for node in nodes for arg in (PARTITIONS_PATH + "/" + node, prop))) == expected,
                     "changed native AB256 partition " + prop)
-        return nand_tree(dt.read_bytes())
+        return nand_tree(dt.read_bytes(), serial=serial, slot=slot)
 
 
 def _initramfs_config(linux):
@@ -207,6 +269,10 @@ def kernel(folder, ramdisk, slot, serial, *, ppe):
         subprocess.run(["cp", "-a", "--reflink=auto", source, linux], check=True)
         shutil.copyfile(linux / ".config.set", linux / ".config")
         _initramfs_config(linux)
+    mode = "-e" if med_resident(serial) else "-d"
+    subprocess.run(["scripts/config", "-d", "RG500L_MED_TRIAL", "-d", "RG500L_MED_PEER",
+                    mode, "RG500L_MED", mode, "RG500L_MED_RESIDENT", mode, "REGULATOR",
+                    mode, "MTK_TINYSYS_MEDMCU_SUPPORT"], cwd=linux, check=True)
     (linux / "drivers/mtd/nand/raw/rg500l-parts.h").write_text(mtdpolicy.parts_header(slot, serial))
     (linux / INITRD).write_bytes(ramdisk)
     # Reuse OpenWrt's exact compiler flags so Kbuild can reuse unchanged objects.
@@ -221,20 +287,34 @@ def kernel(folder, ramdisk, slot, serial, *, ppe):
 
 
 def check_release_kernel(kernel, ramdisk, slot, *, serial, ppe):
-    from . import mtdpolicy
+    from . import adb, mtdpolicy
 
     action = mtdpolicy.release_action(slot)
     require(kernel.count(ramdisk) == 1 and b"RG-AB policy " + action.encode() + b"\n" in kernel,
             "wrong release kernel, NAND policy or initramfs")
     require(not any(tag in kernel for tag in RAM_MARKERS), "RAM-only marker in a release kernel")
-    check_kernel(kernel)
-    config = set(image_config(kernel))
+    config = check_kernel(kernel, serial=serial)
+    files = adb.members(gzip.decompress(ramdisk), ("init", "resident-preinit"))
+    require(files.keys() == {"init", "resident-preinit"}, "incomplete release initramfs")
+    init, hook = files["init"], files["resident-preinit"]
+    selector = ("/proc/device-tree" + NAND_PATH + "/rg500l," + action).encode() + b"\0"
+    require(b"RG-OVERLAY verified resident\n" in init and b"WDTFD\0" in init and selector in init and
+            b"/tmp/rg500l-resident-state" in hook and f'"bootslot={slot}"'.encode() in hook,
+            "wrong persistent release initramfs")
+    require(not any(tag in member for member in (init, hook) for tag in
+                    (b"RG-PEER", b"/sys/kernel/rg500l_med_peer_start", MED_TRIAL_MARKER)),
+            "MED trial initramfs in release")
+    resident = med_resident(serial)
+    for tag in (b"/sys/kernel/" + MED_START + b"\0", b"/proc/device-tree/chosen/" + MED_RESIDENT_DT + b"\0"):
+        require((tag in init) == resident, "MED PID 1 differs from release kernel")
     required = {"CONFIG_INITRAMFS_FORCE=y", "CONFIG_WATCHDOG_SYSFS=y", "CONFIG_UBIFS_FS=y",
                 "CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y", "CONFIG_WATCHDOG_OPEN_TIMEOUT=60",
                 "CONFIG_MTD_UBI_BEB_LIMIT=20", "CONFIG_MTD_UBI_BLOCK=y",
                 f'CONFIG_INITRAMFS_SOURCE="{INITRD}"'}
     forbidden = {"CONFIG_MTD_CMDLINE_PARTS=y", "CONFIG_MTD_PARTITIONED_MASTER=y",
                  "CONFIG_MTD_UBI_FASTMAP=y", "CONFIG_MTD_NAND_NANDSIM=y", "CONFIG_CMDLINE_FORCE=y"}
+    if resident:
+        required.add("CONFIG_PANIC_TIMEOUT=1")
     require(required <= config and not forbidden & config, "wrong release kernel configuration")
     require(USB_FFS <= config, "release kernel needs built-in FunctionFS")
     if ppe:

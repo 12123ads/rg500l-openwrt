@@ -55,7 +55,7 @@ typedef unsigned long long dma_addr_t;
 #define CCCI_DUMP_MEM_DUMP 0
 #define READ_ONCE(n) (n)
 #define wq_has_sleeper(q) (false)
-#define wake_up_interruptible_all(q) ((void)(q))
+#define wake_up_interruptible_all(q) (++(q)->wakes)
 #define CCCI_DEBUG_LOG(...) do { } while (0)
 #define dpmaif_dump_register(...) do { } while (0)
 #define dpmaif_dump_txq_history(...) do { } while (0)
@@ -77,7 +77,12 @@ typedef unsigned long long dma_addr_t;
 #define DES_DTYP_MSG 0x01
 #define smp_mb() do { } while (0)
 #define wmb() do { } while (0)
+#ifdef _DPMAIF_MED_SUPPORT_
+#define wait_event_interruptible_exclusive(wq, cond) \
+    ((cond) ? 0 : (fault_while_waiting(&(wq)), assert(cond), 0))
+#else
 #define wait_event_interruptible_exclusive(wq, cond) (0)
+#endif
 #define CCCI_NOTICE_LOG(...) do { } while (0)
 #define CCCI_ERROR_LOG(md, tag, ...) test_log(&err_logs, __VA_ARGS__)
 #define ERESTARTSYS 512
@@ -92,7 +97,7 @@ typedef struct { int value; } atomic_t;
 #define atomic_inc_return(a) (++(a)->value)
 
 typedef struct { int locked; } spinlock_t;
-typedef struct { int dummy; } wait_queue_head_t;
+typedef struct { unsigned int wakes; } wait_queue_head_t;
 struct workqueue_struct { int dummy; };
 struct delayed_work { int dummy; };
 struct device { int dummy; };
@@ -128,6 +133,14 @@ struct ccci_header {
 
 @STRUCTS@
 
+struct rg_med_link;
+#ifdef _DPMAIF_MED_SUPPORT_
+#include <linux/rg500l_med.h>
+@LINK_TYPES@
+static struct rg_med_owner owner;
+static struct rg_med_link med_link = {.owner = &owner, .state = RG_MED_UP};
+#endif
+
 enum hifdpmaif_state {
     HIFDPMAIF_STATE_PWROFF,
     HIFDPMAIF_STATE_PWRON,
@@ -137,7 +150,9 @@ struct ccci_hif_traffic {
     unsigned long logic_ch_pkt_pre_cnt[32];
 };
 
+struct test_ops { void (*dump_status)(int, int, void *, int); };
 struct hif_dpmaif_ctrl {
+    const struct test_ops *ops;
     enum hifdpmaif_state dpmaif_state;
     atomic_t wakeup_src;
     struct dpmaif_tx_queue txq[DPMAIF_TXQ_NUM];
@@ -314,18 +329,84 @@ static void ccci_md_force_assert(int md_id, int type, const char *str, int value
     (void)value;
 }
 
-static int drv_dpmaif_ul_add_wcnt(unsigned char qno, unsigned int words)
+#ifdef _DPMAIF_MED_SUPPORT_
+#define ccci_hif_get_by_id(id) dpmaif_ctrl
+#define smp_load_acquire(p) (*(p))
+#define dma_rmb() ((void)0)
+@MED_DRIVER@
+
+enum tx_event { NO_EVENT, FAULT_MAPPING, FAULT_BUSY, FREEZE_READY, FAULT_POSTED, FAULT_WAITING };
+static enum tx_event event;
+static bool post_stuck;
+
+static void fault_irq(void)
 {
-    assert(dpmaif_ctrl->txq[2].tx_lock.locked);
-    if (expected_wcnt_wr >= 0)
-        assert(dpmaif_ctrl->txq[2].drb_wr_idx == expected_wcnt_wr);
-    (void)qno;
-    if (doorbell_error)
-        return doorbell_error;
-    wcnt_calls++;
-    wcnt_words = words;
-    return 0;
+    const u32 request[] = {5, 5};
+
+    event = NO_EVENT;
+    assert(rg_med_irq(&owner, RG_MED_MBOX, rg_med_reply_pin.bit, request, 2) == -EIO);
+    assert(med_link.state == RG_MED_FAULT);
 }
+
+static void fault_while_waiting(wait_queue_head_t *wq)
+{
+    assert(event == FAULT_WAITING && !ctrl.txq[2].tx_lock.locked && !wq->wakes);
+    fault_irq();
+    assert(wq->wakes);
+}
+#endif
+
+#define DPMAIF_UL_ADD_UPDATE (1u << 31)
+#define DPMAIF_UL_ADD_NOT_READY (1u << 31)
+#define DPMAIF_ULQ_ADD_DESC_CH_n(qno) (0xb0 + 4 * (qno))
+#define DPMAIF_PD_UL_DBG_STA2 0x88
+#define DUMP_FLAG_REG 4
+static void dump_status(int id, int flag, void *data, int len)
+{
+    assert(id == DPMAIF_HIF_ID && flag == DUMP_FLAG_REG && !data && len == -1);
+}
+static const struct test_ops ops = { dump_status };
+
+static unsigned int read_ul(unsigned int reg)
+{
+    if (reg == DPMAIF_PD_UL_DBG_STA2)
+        return 0;
+    assert(reg == DPMAIF_ULQ_ADD_DESC_CH_n(2) && ctrl.txq[2].tx_lock.locked);
+#ifdef _DPMAIF_MED_SUPPORT_
+    assert(!med_link.lock.locked);
+    if (event == FAULT_BUSY) {
+        fault_irq();
+        return DPMAIF_UL_ADD_NOT_READY;
+    }
+    if (event == FREEZE_READY) {
+        event = NO_EVENT;
+        assert(!rg_med_freeze(&med_link));
+    }
+    if (event == FAULT_POSTED && wcnt_calls) {
+        fault_irq();
+        post_stuck = true;
+    }
+    if (post_stuck)
+        return DPMAIF_UL_ADD_NOT_READY;
+#endif
+    return doorbell_error ? DPMAIF_UL_ADD_NOT_READY : 0;
+}
+
+static void write_ul(unsigned int reg, unsigned int cmd)
+{
+    assert(reg == DPMAIF_ULQ_ADD_DESC_CH_n(2) && (cmd & DPMAIF_UL_ADD_UPDATE));
+    assert(ctrl.txq[2].tx_lock.locked);
+#ifdef _DPMAIF_MED_SUPPORT_
+    assert(med_link.lock.locked && med_link.state == RG_MED_UP);
+#endif
+    if (expected_wcnt_wr >= 0)
+        assert(ctrl.txq[2].drb_wr_idx == expected_wcnt_wr);
+    wcnt_calls++;
+    wcnt_words = cmd & 0xffff;
+}
+#define DPMA_READ_PD_UL(reg) read_ul(reg)
+#define DPMA_WRITE_PD_UL(reg, value) write_ul(reg, value)
+@DOORBELL@
 
 static dma_addr_t dma_map_single(struct device *dev, void *addr, size_t len,
     int dir)
@@ -341,6 +422,10 @@ static dma_addr_t dma_map_single(struct device *dev, void *addr, size_t len,
     map_addr[index] = 0x10000000 + (dma_addr_t)index * 0x1000;
     map_len[index] = len;
     map_count++;
+#ifdef _DPMAIF_MED_SUPPORT_
+    if (event == FAULT_MAPPING && index == 1)
+        fault_irq();
+#endif
     if (index == map_fail)
         return (dma_addr_t)-1;
     return map_addr[index];
@@ -404,6 +489,7 @@ static void reset_state(int ring, int wr, int rel, int nr_frags)
     memset(&skb, 0, sizeof(skb));
     memset(packet, 0, sizeof(packet));
     dpmaif_ctrl = &ctrl;
+    ctrl.ops = &ops;
     ctrl.dpmaif_state = HIFDPMAIF_STATE_PWRON;
     ctrl.md_id = 0;
 
@@ -671,6 +757,49 @@ static void doorbell_refused(void)
     }
 }
 
+#ifdef _DPMAIF_MED_SUPPORT_
+static void med_stop_race(const char *name)
+{
+    if (!strcmp(name, "med_wait")) {
+        fill_ring();
+        event = FAULT_WAITING;
+        assert(dpmaif_tx_send_skb(0, 2, &skb, 0, 1) == -CCCI_ERR_HIF_NOT_POWER_ON);
+        assert(!map_count && !wcnt_calls && ctrl.txq[2].tx_budget.value == 1);
+        assert(skb.data == orig_data && skb.len == orig_len);
+        return;
+    }
+
+    reset_state(16, 14, 12, 2);
+    if (!strcmp(name, "med_posted")) {
+        event = FAULT_POSTED;
+        assert(!dpmaif_tx_send_skb(0, 2, &skb, 0, 0));
+        assert(post_stuck && med_link.state == RG_MED_FAULT && wcnt_calls == 1);
+        assert(map_count == 3 && !unmap_count && ctrl.txq[2].tx_budget.value == 9);
+        assert(ctrl.txq[2].drb_wr_idx == 2 && skb_records[1].skb == &skb);
+        assert(dpmaif_tx_send_skb(0, 2, &skb, 0, 0) == -CCCI_ERR_HIF_NOT_POWER_ON);
+        assert(wcnt_calls == 1 && !unmap_count);
+        return;
+    }
+
+    if (!strcmp(name, "med_mapping"))
+        event = FAULT_MAPPING;
+    else if (!strcmp(name, "med_busy"))
+        event = FAULT_BUSY;
+    else {
+        assert(!strcmp(name, "med_freeze"));
+        event = FREEZE_READY;
+    }
+    assert(dpmaif_tx_send_skb(0, 2, &skb, 0, 0) == -ENODEV);
+    assert(event == NO_EVENT && !wcnt_calls && map_count == 3 && unmap_count == 3);
+    assert(skb.data == orig_data && skb.len == orig_len && !memcmp(skb.data, header_copy, 16));
+    assert(ctrl.txq[2].drb_wr_idx == 14 && ctrl.txq[2].tx_budget.value == 13);
+    for (int i = 0; i < map_count; i++)
+        assert(map_addr[i] == unmap_addr[i] && map_len[i] == unmap_len[i]);
+    for (int i = 0; i < 4; i++)
+        assert(drb_is_zero((14 + i) % 16) && skb_record_is_zero((14 + i) % 16));
+}
+#endif
+
 int main(int argc, char **argv)
 {
     assert(sizeof(struct ccci_header) == 16);
@@ -694,6 +823,10 @@ int main(int argc, char **argv)
         reclaim_threshold();
     else if (!strcmp(argv[1], "doorbell_refused"))
         doorbell_refused();
+#ifdef _DPMAIF_MED_SUPPORT_
+    else if (!strncmp(argv[1], "med_", 4))
+        med_stop_race(argv[1]);
+#endif
     else
         return 2;
     return 0;
@@ -717,12 +850,23 @@ class DpmaifTX(unittest.TestCase):
                     definition(source, name) for name in (
                         "set_drb_msg", "set_drb_payload", "record_drb_skb",
                         "ringbuf_get_next_idx", "ringbuf_writeable",
-                        "dpmaif_relase_tx_buffer", "dpmaif_tx_send_skb")))
-        subprocess.run(
-            ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-             "-Wno-unused-parameter", "-O2", "-x", "c", "-", "-o", "dpmaif_tx"],
-            input=code.replace("@PORT_SEND@", definition(PORT.read_text(), "ccmni_send_pkt")),
-            text=True, cwd=cls.directory, check=True, timeout=60)
+                        "dpmaif_relase_tx_buffer", "dpmaif_txq_running", "dpmaif_tx_send_skb")))
+        includes = TOP / "kernel/src/include"
+        link = (includes / "linux/rg500l_med_link.h").read_text()
+        code = (code.replace("@PORT_SEND@", definition(PORT.read_text(), "ccmni_send_pkt"))
+                .replace("@LINK_TYPES@", "\n".join(structure(link, name) for name in (
+                    "rg_med_owner", "rg_med_link")))
+                .replace("@MED_DRIVER@", "\n".join([
+                    *(definition(link, name) for name in (
+                        "rg_med_poison", "rg_med_freeze", "rg_med_reset_request", "rg_med_receive")),
+                    definition(source, "med_wake_tx_waiters"), definition(source, "rg_med_irq")]))
+                .replace("@DOORBELL@", definition(SOURCE.with_name("dpmaif_drv.c").read_text(),
+                                                  "drv_dpmaif_ul_add_wcnt")))
+        for exe, flags in (("dpmaif_tx", []), ("med_tx", ["-D_DPMAIF_MED_SUPPORT_"])):
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                 "-O2", "-I", str(includes), *flags, "-x", "c", "-", "-o", exe],
+                input=code, text=True, cwd=cls.directory, check=True, timeout=20)
 
     def run_case(self, name):
         subprocess.run([str(self.directory / "dpmaif_tx"), name],
@@ -751,3 +895,8 @@ class DpmaifTX(unittest.TestCase):
 
     def test_refused_doorbell_returns_all_mappings(self):
         self.run_case("doorbell_refused")
+
+    def test_med_fault_and_freeze_order_tx_publication(self):
+        for case in ("success", "med_mapping", "med_busy", "med_freeze", "med_posted", "med_wait"):
+            with self.subTest(case=case):
+                subprocess.run([self.directory / "med_tx", case], check=True, timeout=3)

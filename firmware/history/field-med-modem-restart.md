@@ -1,0 +1,29 @@
+# MED 基带停启与 PMIF-P 供电
+
+本文为历史现场记录。设备当前状态见[实机状态](../EL2_FAILURE.md)。文中 `log/…` 均指仓库根目录下的 `work/firmware/log/…`。
+
+## PMIF-P 供电与 VUSB
+
+**PMIF-P 修正试验已完整冷返回，A38/B38 还原及日常联网验收完成。** 用户确认断开全部供电和 USB 后，A38 以 boot `6533d3f6-05a0-432a-bd65-60abfb7942e9` 返回，根 MTD29、控制 `0f0001000e060000`。本轮绑定工具依次恢复 B42/B40、同步四份原控制并恢复原 A S99，均取得完成回执，未自动回读目标固件分区。因同次启动仍标记为 `recovery`，确认未运行 MED 后正常软件重启一次；最终 boot `01f87d02-1553-44ce-a38b-8f2cfb7c6b70` 为 `confirmed / standby / verified`，控制 `0f0001000e000100`。48 项稳定配置与本轮入场备份一致，计量运行、累计量未回退，相关七个 MTD 的 ECC、纠正位及坏块计数均为零。设备双栈 HTTPS、有线电脑首页及 IPv4/IPv6 HTTPS 均通过，HTTP 200、TLS 校验成功；此次没有修改电脑网络配置。临时 VUSB 模块、测试客户端及设备端还原目录均已消失，无厂商下载进程。
+
+本轮 MED 两次正常基带重启、一次监督进程退出及其自动联网恢复的通过范围保持有效；当前日常 A38 未启用 MED。包含内建 VUSB 修正的完整候选尚未启动验收，整机 MED 暖重启和最终 DMA 回收仍未验证，不能据本次还原宣称已默认启用或全部发布验收通过。`log/med-rail-start-y3b1fv7u/restoration-complete.json` · `log/med-rail-start-y3b1fv7u/daily-device-verification.json` · `log/med-rail-start-y3b1fv7u/field/restore.complete.json` · `log/med-rail-start-y3b1fv7u/field/finish.complete.json` · `log/med-rail-start-y3b1fv7u/field/resume.complete.json`
+
+**当前运行隔离 B 的 PMIF-P 供电修正候选，两次正常基带重启与自动拨号恢复已实测通过；日常 A38 尚未返回。** boot `2c15a0b4-3074-4fd8-8607-44ff110da735`、根 MTD42、四份最终尝试控制 `0e0001000f060000`，通过有线 SSH 核对同机身份及 kernel/root/preinit 绑定。开机与随后两次正常 CCCI 重启均读回 825000/825000/700000 µV 启动选择值，MED 无 fault；两次均在同一系统 boot 内回到 MD READY，RIL/netd 和 WAN 自动恢复，未手动重启客户端。每轮双栈正文下载及有线 IPv4 256 KiB 回显上传通过；第二轮后 IPv6 256 KiB 上传通过固定 IPv6 目标的有线 SSH 测量通道核验完整回显，TLS 校验保持开启。
+
+本轮启用 regulator 后暴露 USB `vusb33` 缺供应者的问题。已补齐原厂固定 3.0 V VUSB 实际 enable/status 驱动，并在同一运行内核上通过严格绑定的临时模块实测：真实供应者解析成功、状态 enabled、MTU3 与 ADB 自动返回，同机及候选绑定重验通过，未重启系统或中断 MED/WAN。模块与原 PMIF 对象逐字节复现、共享总线布局及导入符号已离线核验；模块保持加载，上传副本和重启测试工具已清理。另一次受监督 `ccci_mdinit` 退出也自动恢复 MD/MED、RIL/netd、WAN 及双栈收发。包含内建 VUSB 修正的完整候选 `42727f81c5a3274a541321d8d06116c26a42cf6c6d89260ab2d2ce8371e57091` 已构建、签名并独立验签，尚未部署；不能用临时模块验收替代新镜像冷启动验收。`log/med-rail-start-y3b1fv7u/usb-live-complete.json` · `log/med-rail-start-y3b1fv7u/monitor-exit-complete.json` · `log/med-rail-start-y3b1fv7u/built-usb.json`
+
+电脑保留了旧 A 与新 B 的两个 RA 默认网关，直接有线 IPv6 测试遇到超时；没有把转发测量通道当作电脑默认路由通过，也未修改电脑路由。`uclient-fetch --post-file` 的大正文验证未通过，保留失败记录，以独立 HTTPS 完整回显作为已通过范围。整机 MED 暖重启与最终 DMA 回收仍未验收，不能据两次基带重启默认启用 MED；退出当前试验仍保留完整断电边界。`log/med-rail-start-y3b1fv7u/two-cycle-result.json` · `log/med-rail-start-y3b1fv7u/ipv6-upload-verified.json` · `log/med-rail-start-y3b1fv7u/arrival-dmesg.txt`
+
+**正在验收补齐 PMIF-P 启动供电的新 MED 候选；尚未取得本轮实机通过回执。** 原厂 6.18.55 每次 MD 上电前，对 PMIF-P 的 `vmd11/vsram_md/vrfdig` 依次执行设置、同步与读回，目标为 825000/825000/700000 µV；原生 `vmd1_pmic_setting_on` 原为弱空实现，P 控制器只枚举、没有对应 regulator provider。本轮增加仅绑定 P 控制器 SID4 的三路标准 regulator，VSEL 控制为 `0x1ad/0x1af/0x1b0`、掩码 `0x7f`，保留其他位，无通用寄存器写接口、无电源开关操作；CCCI 在获取或读写失败时拒绝 MD 上电。M 侧 `rail_status` 不是这三路 P 供电的证据，未据其较低读值认定 HS1 根因。44 项定向检查与 ARM64 编译、独立验签已通过，候选摘要 `d7f41d8d3d2a291558789a2b4e498194bc7a6937a2c2020b42293d9c266c4ba9`。候选同时将客户端恢复修正嵌入隔离 RAM upper。当前已停止源 A38 的 WAN/计量/odhcpd并保存一致检查点，正在保存新的 B 返回快照；实际重复停启及收发仍待验证。`log/med-rail-start-y3b1fv7u/rail-mapping.json` · `log/med-rail-start-y3b1fv7u/offline-checks.json` · `log/med-rail-start-y3b1fv7u/built.json`
+
+## HS1 失败对照
+
+**当前已恢复日常 A38 联网；新增未启用 MED 的对照也出现第二次基带重启 HS1 失败。** 完成 B38 及启动控制还原后，在普通 A38（boot `d140efa1-541e-4257-9664-fbff27372a96`，MED 未启用）提交两次独立正常 CCCI 重启请求，提交时 WAN 均在线。第一次 MD 回到 READY，单独重启 RIL/netd 后双栈 HTTPS 通过；第二次 MD 停在 `md1:2`，记录 `MD_BOOT_HS1_FAIL`，CCIF Q0/Q1 读写位置均为 0、双方 pending 为 0。该次启动诊断为 `0x54430007/0x0`，与 MED 试验第二次的 `0x53310000/0x53320000` 不同，不能仅凭相同 HS1 超时认定根因相同；但故障已不再局限于 MED 专用停启代码。未重复该请求，也未改动驱动来放宽停止条件。
+
+普通 A38 经一次正常软件重启返回，最终 boot `9508b938-f278-4b1d-8261-145822aa26f5`，根 MTD29、`confirmed / standby / verified`、控制 `0f0001000e000100`。48 项稳定配置一致，统计未回退、计量与 A S99 运行状态正常，相关七个 MTD 计数为零；有线首页及 IPv4/IPv6 HTTPS 均返回 200，TLS 校验通过。B38 及其已启用的 S99 保持本轮还原快照。无刷写进程，临时重启客户端已随正常重启清除，主机一次性对照脚本已移除；MED 仍未默认启用，共用基带启动流程继续离线定位。`log/med-stock618-_yv7s_yk/native-test/direct-control-1-complete.json` · `log/med-stock618-_yv7s_yk/native-test/direct-control-2-result.json` · `log/med-stock618-_yv7s_yk/native-test/direct-control-2-ccci.txt` · `log/med-stock618-_yv7s_yk/native-test/daily-final-verification.json`
+
+**本轮已完整冷返回并还原 A38/B38，日常联网验收通过；MED 重复停启仍未通过。** 用户确认断开全部供电和 USB 后，A38 以 boot `7aeae2c2-4c86-4e2c-8c47-4916ec3fba30` 返回，根 MTD29、控制 `0f0001000e060000`。绑定工具依次还原 B42/B40、同步四份原控制并恢复 A S99，均取得完成回执，无目标固件写后回读。同一启动仍显示 `recovery`，故在确认未运行 MED 后正常软件重启 A38；新 boot `d140efa1-541e-4257-9664-fbff27372a96` 已为 `confirmed / standby / verified`，控制归零为 `0f0001000e000100`。48 项稳定配置与入场备份一致，计量运行、统计未回退；A S99 启用，B 恢复为本轮已启用 S99 的快照。相关七个 MTD 介质计数均为零。WAN `ccmni1`、设备 IPv4/IPv6 HTTPS、有线电脑首页及双栈 HTTPS 均通过，无厂商下载进程。试验 RAM 中的用户态修正未装入日常系统，MED 未启用；HS1 失败的离线定位继续，不能把本次日常恢复算作 MED 修复完成。`log/med-stock618-_yv7s_yk/native-test/restoration-verification.json` · `log/med-stock618-_yv7s_yk/native-test/field/restore.complete.json` · `log/med-stock618-_yv7s_yk/native-test/field/finish.complete.json` · `log/med-stock618-_yv7s_yk/native-test/field/resume.complete.json`
+
+**本轮原生 MED 候选已在隔离 B 实机启动；重复基带停启尚未通过，现等待完整断电返回 A38。** 新 boot `b776ea41-bc02-42e1-8d31-d66ec9b99b6e`、根 MTD42，候选 boot 摘要 `e91d896e33c28a3f9d8ff08e4d379719d67ba3a1b68f130a0c65a6d388cc675a`，同机、签名绑定及四份最终尝试控制均核验。初始双栈正文各 17143 字节、有线 256 KiB 上传服务器完整回显通过。首次正常基带重启在同一系统 boot 内完成，MED 重新 ready、logger 握手计数由 1 增至 2，无 fault；但 WAN 报 RG_ACTIVATION，单独重启 RIL/netd 后双栈收发恢复，mdinit PID 不变。
+
+据此修正源码中的监督脚本：FSD 代次变化后只重启旧 RIL/netd，待新进程就绪再发布 ready；26 项定向检查通过，修正仅放入试验 RAM upper。第二次正常基带重启时 MED 再次 ready（logger 计数 3、fault=none），但 MD 未完成 HS1，报告 `MD_BOOT_HS1_FAIL`，自动用户态恢复尚未触发，不能记为通过。故障现场已保存，未重复重启请求。A38 与 B38 完整返回材料仍保留；进入本轮前 B S99 已恢复启用，A S99 为隔离试验暂时停用。当前蜂窝不可用，已准备冷返回只读观察器并通过用户指定 webhook 通知一次完整断电重接；本轮 B42/B40/控制还原尚未执行。`log/med-stock618-_yv7s_yk/native-test/acceptance-partial.json` · `log/med-stock618-_yv7s_yk/native-test/reset-complete.json` · `log/med-stock618-_yv7s_yk/native-test/user-recovery-complete.json` · `log/med-stock618-_yv7s_yk/native-test/automatic-failure-dmesg.txt`

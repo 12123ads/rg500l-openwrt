@@ -9,9 +9,9 @@
       {"rat":"NR","pci":44,"arfcn":627264,"rsrp":-109,"rsrq":-16,"sinr":0,"role":"neighbor"}
     ],
     "carriers": [
-      {"rat":"LTE","role":"PCC","band":3,"pci":42,"arfcn":250},
-      {"rat":"NR","role":"PCC","band":78,"pci":33,"arfcn":240},
-      {"rat":"NR","role":"SCC","band":78,"pci":33,"arfcn":200,"state":2}
+      {"rat":"LTE","role":"PCC","type":"LTE PCC","rat_index":0,"band":3,"pci":42,"arfcn":250,"carrier_key":"LTE:3:250:42"},
+      {"rat":"NR","role":"PCC","type":"NR PCC","rat_index":0,"band":78,"pci":33,"arfcn":240,"carrier_key":"NR:78:240:33"},
+      {"rat":"NR","role":"SCC","type":"NR SCC 2","rat_index":2,"band":78,"pci":33,"arfcn":200,"carrier_key":"NR:78:200:33","state":2,"active":true,"configured":true,"ul_configured":0}
     ]
   },
   "empty": {

@@ -22,6 +22,14 @@ function live(kind) {
 			return;
 		}
 		allow.registration = permission('ubus', 'rg500l', 'status');
+		allow.context = permission('ubus', 'rg500l.mobile', 'query');
+		allow.wan = allow.context && allow.registration && permission('ubus', 'network.interface.wan', 'status');
+		allow.network = allow.registration && permission('ubus', 'rg500l.mobile', 'plmn');
+		allow.endc = permission('ubus', 'rg500l.mobile', 'endc');
+		allow.physical = true;
+		allow.overview = http.formvalue('view') == 'overview';
+		let sections = http.formvalue('sections');
+		if (type(sections) == 'string') allow.sections = split(substr(sections,0,128), ',');
 	} else {
 		allow.system = permission('ubus', 'system', 'info');
 		allow.resources = permission('ubus', 'rgstats', 'status');

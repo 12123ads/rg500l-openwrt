@@ -36,7 +36,7 @@ return view.extend({
 
 		const at = s.option(form.Flag, 'at', _('只读 AT 串口'),
 			_('支持 AT、AT+CSQ 和 AT+CPIN?。'));
-		at.default = at.disabled;
+		at.default = at.enabled;
 		at.rmempty = false;
 
 		function update(data) {

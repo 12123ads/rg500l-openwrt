@@ -6,7 +6,10 @@
 #ifndef _MT_PMIC_API_BUCK_H_
 #define _MT_PMIC_API_BUCK_H_
 
-void vmd1_pmic_setting_on(void);
+struct device;
+
+int vmd1_pmic_init(struct device *dev);
+int vmd1_pmic_setting_on(void);
 void vmd1_pmic_setting_off(void);
 void rtc_clk_ctrl(unsigned char en);
 

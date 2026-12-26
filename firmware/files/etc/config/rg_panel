@@ -15,3 +15,12 @@ config lamp 'wifi_mesh'
 
 config lamp 'net_mode'
 	option mode 'native'
+
+config lamp 'air_plane'
+	option mode 'flight'
+
+config lamp 'net_status'
+	option mode 'native'
+
+config lamp 'system'
+	option mode 'on'

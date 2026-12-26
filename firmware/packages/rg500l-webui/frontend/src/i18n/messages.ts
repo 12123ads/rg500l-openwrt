@@ -786,6 +786,14 @@ export const messages: Record<string, { en: string; ja: string }> = {
     "en": "Retrying…",
     "ja": "再試行中…"
   },
+  "当前页面将保留": {
+    "en": "Your current page will stay open",
+    "ja": "現在のページは開いたままです"
+  },
+  "在新标签页打开": {
+    "en": "Open in a new tab",
+    "ja": "新しいタブで開く"
+  },
   "重新打开": {
     "en": "Reopen",
     "ja": "開き直す"
@@ -833,6 +841,14 @@ export const messages: Record<string, { en: string; ja: string }> = {
   "原始": {
     "en": "Raw",
     "ja": "生値"
+  },
+  "最近": {
+    "en": "Recent",
+    "ja": "最近"
+  },
+  "最近观测，非当前采样：原采样 {stamp} 毫秒，{age} 秒前，剩余 {left} 秒": {
+    "en": "Recent observation, not current: sampled at {stamp} ms, {age}s ago, {left}s until expiry",
+    "ja": "最近の観測（現在値ではありません）：{stamp} ミリ秒に取得、{age} 秒前、残り {left} 秒"
   },
   "导航": {
     "en": "Navigation",

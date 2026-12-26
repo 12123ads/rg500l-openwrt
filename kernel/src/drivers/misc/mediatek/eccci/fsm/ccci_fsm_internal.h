@@ -60,6 +60,7 @@ enum CCCI_FSM_COMMAND {
 	CCCI_COMMAND_WDT, /* from MD */
 	CCCI_COMMAND_EE, /* from MD */
 	CCCI_COMMAND_MD_HANG, /* from status polling thread */
+	CCCI_COMMAND_MED_ASSERT, /* MED IPI 14 with payload 5/5 */
 	CCCI_COMMAND_MAX,
 };
 
@@ -150,6 +151,7 @@ enum ccci_ipi_op_id {
 #define FSM_NAME "ccci_fsm"
 #define FSM_CMD_FLAG_WAIT_FOR_COMPLETE (1 << 0)
 #define FSM_CMD_FLAG_FLIGHT_MODE (1 << 1)
+#define FSM_CMD_FLAG_FORCE_STOP (1 << 2)
 
 #define EVENT_POLL_INTEVAL 20 /* ms */
 #define BOOT_TIMEOUT (30*1000)
@@ -244,6 +246,7 @@ struct ccci_fsm_ctl {
 	struct ccci_fsm_poller poller_ctl;
 	struct ccci_fsm_ee ee_ctl;
 	struct ccci_fsm_monitor monitor_ctl;
+	atomic_t needforcestop; /* monitor-close STOP commands still outstanding */
 };
 
 struct ccci_fsm_event {

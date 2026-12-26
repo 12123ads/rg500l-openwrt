@@ -1,0 +1,27 @@
+--- a/sbin/sysupgrade
++++ b/sbin/sysupgrade
+@@ -270,6 +270,7 @@
+ 	local conf_tar="$1"
+ 	local disabled
+ 	local err
++	local saved_umask
+ 
+ 	[ "$(rootfs_type)" = "tmpfs" ] && {
+ 		echo "Cannot save config while running from ramdisk." >&2
+@@ -284,6 +285,8 @@
+ 	v "Saving config files..."
+ 	[ "$VERBOSE" -gt 1 ] && TAR_V="v" || TAR_V=""
+ 	sed -i -e 's,^/,,' "$CONFFILES"
++	saved_umask=$(umask)
++	umask 077
+ 	set -o pipefail
+ 	{
+ 		local ret=0
+@@ -331,6 +334,7 @@
+ 	} | gzip > "${conf_tar:-/proc/self/fd/1}"
+ 	err=$?
+ 	set +o pipefail
++	umask "$saved_umask"
+ 
+ 	if [ "$err" -ne 0 ]; then
+ 		echo "Failed to create the configuration backup."

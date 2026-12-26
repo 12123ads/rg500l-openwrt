@@ -1,1334 +1,277 @@
-Base: 7197b5dde08fa24a797c6ec5158abfe9a0255ac6
-Offline RG500L MED experiment, deliberately outside the resident image.
-On that source snapshot, apply with patch --batch --fuzz=0 -p1.
-No Git metadata or vendor binaries are needed to compile the host fixtures.
+MT6890 MED peer additions for an isolated, prepared RG500L Linux 6.18.67 tree.
 
-    mkdir -p work/firmware
-    python3 -B -m unittest -v tests.test_med_rx.MedReceive
+Apply the common 986-med.patch to the SoC and PPE-integrated Ethernet tree
+first. This patch adds the peer-only Kconfig option, NAND policy, stopped
+watchdog, panic policy and diagnostic RX snapshot.
 
-Init requires the existing BAT/PIT command acknowledgments before queue
-enable and READY. RX commits a consumed translated PIT once, keeps outstanding
-BAT replacements across allocation failure and lets exactly one host-metadata
-consumer return each record. An ambiguous hardware command stops collection.
-The physical provider retains its post-publication DMA-stop restriction.
-With a vendor callback, a zero return on a normal packet also transfers the
-skb; only its BAT refill remains. With no callback the AP delivers or drops the
-packet and returns its metadata credit itself.
---- a/kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c
-+++ b/kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c
-@@ -1063,6 +1063,10 @@
- 	dma_unmap_single(ccci_md_get_dev_by_id(dpmaif_ctrl->md_id),
- 		cur_skb_info->data_phy_addr, cur_skb_info->data_len,
- 		DMA_FROM_DEVICE);
-+#ifdef _DPMAIF_MED_SUPPORT_
-+	/* A head can remain in assembly across polls or until verified stop. */
-+	cur_skb_info->data_len = 0;
-+#endif
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -130,5 +130,11 @@
+ endchoice
  
- 	#ifndef REFINE_BAT_OFFSET_REMOVE
- 	/* 2. calculate data address && data len. */
-@@ -2503,20 +2507,18 @@
-  */
++config RG500L_MED_PEER
++	bool "Unconfirmed B-slot MED peer"
++	depends on RG500L_MED_TRIAL && MEDIATEK_WATCHDOG=y && SYSFS
++	help
++	  Admit the peer from its embedded initramfs after checking the final B attempt.
++
+ endif # RG500L_MED
  
- #if defined(_DPMAIF_MED_SUPPORT_)
--static unsigned int dpmaifq_poll_med_rx_pit(struct dpmaif_rx_queue *rxq)
-+static int dpmaifq_poll_med_rx_pit(struct dpmaif_rx_queue *rxq)
- {
--	unsigned int pit_cnt = 0;
--	unsigned short sw_rd_idx = 0, hw_wr_idx = 0;
-+	unsigned int hw_wr_idx;
+ endmenu
+--- a/drivers/mtd/nand/raw/mtk_nand.c
++++ b/drivers/mtd/nand/raw/mtk_nand.c
+@@ -1883,14 +1883,18 @@
+ 		    (u64)reg[0] + reg[1] > SZ_1G)
+ 			return false;
  
--	if (rxq->que_started == false)
--		return pit_cnt;
--	sw_rd_idx = rxq->pit_rd_idx;
-+	if (!rxq->que_started)
-+		return 0;
-+	/* SSR1 reports 18 bits. Validate before storing in the software cursor. */
- 	hw_wr_idx = drv_dpmaif_dl_get_med_wridx(rxq->index);
--
--	pit_cnt = ringbuf_readable(rxq->pit_size_cnt, sw_rd_idx, hw_wr_idx);
--
-+	if (hw_wr_idx >= rxq->pit_size_cnt)
-+		return DATA_CHECK_FAIL;
- 	rxq->pit_wr_idx = hw_wr_idx;
--	return pit_cnt;
-+	return ringbuf_readable(rxq->pit_size_cnt, rxq->pit_rd_idx, hw_wr_idx);
+-		expected = &mt6880_parts[index++];
++		expected = &mt6880_parts[index];
++		if (IS_ENABLED(CONFIG_RG500L_MED_PEER) && expected->writable != (index == 42))
++			return false;
++		index++;
+ 		end += reg[1];
+ 		if (strcmp(label, expected->name) || reg[0] != expected->start ||
+ 		    end != expected->end || ro == expected->writable)
+ 			return false;
+ 	}
+ 	return index == ARRAY_SIZE(mt6880_parts) && end == 0x3ff00000 &&
+-	       mt6880_parts[RG_MISC].writable;
++	       (IS_ENABLED(CONFIG_RG500L_MED_PEER) ? RG_ACTIVE_ROOT == 42 :
++						 mt6880_parts[RG_MISC].writable);
  }
  
- static int dpmaif_alloc_med_rx_buf(struct dpmaif_bat_request *bat_req,
-@@ -2673,40 +2675,30 @@
- #if defined(CONFIG_HW_NAT) && defined(_DPMAIF_MED_SUPPORT_)
- extern int (*ppe_hook_rx_modem)(struct sk_buff *skb, u8 drop, u8 channel);
- #endif
--static int dpmaif_send_med_skb_to_net(struct dpmaif_rx_queue *rxq,
--	unsigned int skb_idx, int blocking)
-+static void dpmaif_send_med_skb_to_net(struct dpmaif_rx_queue *rxq,
-+				       unsigned int skb_idx)
+ static u8 mt6880_bbt_entry(const u8 *table, unsigned int block)
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -28,6 +28,9 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset-controller.h>
++#ifdef CONFIG_RG500L_MED_PEER
++#include <linux/rg500l_med.h>
++#endif
+ #include <linux/types.h>
+ #include <linux/watchdog.h>
+ #include <linux/interrupt.h>
+@@ -395,6 +398,28 @@
+ 	.restart	= mtk_wdt_restart,
+ };
+ 
++#ifdef CONFIG_RG500L_MED_PEER
++static bool peer_watchdog_stopped;
++
++bool rg_med_peer_watchdog_stopped(void)
++{
++	return smp_load_acquire(&peer_watchdog_stopped);
++}
++
++/* LK can leave the watchdog counting with no Linux userspace owner. Stop
++ * using this driver's keyed MODE write, then check the hardware enable bit.
++ * Never register a /dev/watchdog that early init or procd could re-arm. */
++static int mtk_wdt_peer_hold(struct mtk_wdt_dev *wdt)
++{
++	watchdog_set_drvdata(&wdt->wdt_dev, wdt);
++	mtk_wdt_stop(&wdt->wdt_dev);
++	if (readl(wdt->wdt_base + WDT_MODE) & WDT_MODE_EN)
++		return -EIO;
++	smp_store_release(&peer_watchdog_stopped, true);
++	return 0;
++}
++#endif
++
+ static int mtk_wdt_probe(struct platform_device *pdev)
  {
--	struct dpmaif_bat_skb_t *cur_skb = ((struct dpmaif_bat_skb_t *)
--		rxq->bat_req.bat_skb_ptr + skb_idx);
--	struct sk_buff *new_skb = cur_skb->skb;
--	int ret = 0;
-+	struct dpmaif_bat_skb_t *slot = rxq->bat_req.bat_skb_ptr;
-+	struct sk_buff *new_skb = slot[skb_idx].skb;
-+	struct lhif_header *lhif_h;
-+	struct ccci_header ccci_h;
-+	bool software_credit = true;
+ 	struct device *dev = &pdev->dev;
+@@ -412,6 +437,15 @@
+ 	if (IS_ERR(mtk_wdt->wdt_base))
+ 		return PTR_ERR(mtk_wdt->wdt_base);
  
--	struct lhif_header *lhif_h; /* for uplayer: port/ccmni */
--	struct ccci_header ccci_h; /* for collect debug info. */
-+#ifdef CONFIG_HW_NAT
-+	typeof(ppe_hook_rx_modem) hook = READ_ONCE(ppe_hook_rx_modem);
++#ifdef CONFIG_RG500L_MED_PEER
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt6880-wdt")) {
++		err = mtk_wdt_peer_hold(mtk_wdt);
++		if (err)
++			return dev_err_probe(dev, err, "peer watchdog still enabled\n");
++		dev_info(dev, "peer watchdog stopped, no userspace watchdog\n");
++		return 0;
++	}
++#endif
+ 	irq = platform_get_irq_optional(pdev, 0);
+ 	if (irq > 0) {
+ 		err = devm_request_irq(&pdev->dev, irq, mtk_wdt_isr, 0, "wdt_bark",
+--- a/kernel/panic.c
++++ b/kernel/panic.c
+@@ -562,6 +562,10 @@
+ 	if (!panic_blink)
+ 		panic_blink = no_blink;
  
--	if (rxq->pit_dp) {
--		WRITE_ONCE(rxq->med_dropped, rxq->med_dropped + 1);
--#if defined(CONFIG_HW_NAT) && defined(_DPMAIF_MED_SUPPORT_)
--		if (ppe_hook_rx_modem) {
--			ppe_hook_rx_modem(new_skb, 1, 255);
--		}
--#endif
--		dev_kfree_skb_any(new_skb);
--		goto END;
-+	if (hook) {
-+		software_credit = false;
-+		/* A zero return on a non-drop packet transfers the skb to the
-+		 * hook. Only its BAT slot still belongs to this RX path. */
-+		if (!hook(new_skb, rxq->pit_dp, rxq->pit_dp ? 255 : rxq->cur_chn_idx) &&
-+		    !rxq->pit_dp)
-+			goto consumed;
- 	}
--#ifdef DPMAIF_DEBUG_LOG
--		CCCI_HISTORY_LOG(-1, TAG, "before ppehook skb len: 0x%x+0x%x = 0x%x=> 0x%x\n",
--			skb_headlen(new_skb), new_skb->data_len,
--			new_skb->len, new_skb->truesize);
--		//print_hex_dump(KERN_ERR, "\nskb_data1:", DUMP_PREFIX_OFFSET, 16, 1, new_skb->data, 64, false); //for debug
++	/* This independent peer retains published DMA until complete power loss.
++	 * Its ROM sysctl defaults can otherwise reinstate a reboot timeout. */
++	if (IS_ENABLED(CONFIG_RG500L_MED_PEER))
++		panic_timeout = 0;
+ 	if (panic_timeout > 0) {
+ 		/*
+ 		 * Delay timeout seconds before rebooting the machine.
+--- a/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c
++++ b/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c
+@@ -129,6 +129,19 @@
+ static DEFINE_MUTEX(med_lifecycle);
+ static DECLARE_WAIT_QUEUE_HEAD(med_ready_wait);
+ static int med_error;
++#ifdef CONFIG_RG500L_MED_PEER
++/* The single RX worker owns the successful enqueue and refill counters. */
++static u32 peer_queued, peer_head_credits, peer_frag_credits;
++static struct rg_med_mailbox *peer_box;
++
++struct rg_med_peer_sample {
++	u64 ns;
++	u32 raw4[4], raw, completed, translated, consumed, released;
++	u32 queued, head_credits, frag_credits;
++	bool mapped, running;
++};
++static struct rg_med_peer_sample peer_fault_sample;
++#endif
+ static struct wakeup_source *push_wakelock;
  #endif
-+	if (rxq->pit_dp)
-+		goto drop;
- 
--#if defined(CONFIG_HW_NAT) && defined(_DPMAIF_MED_SUPPORT_)
--	if (ppe_hook_rx_modem) {
--		ppe_hook_rx_modem(new_skb, 0, rxq->cur_chn_idx);
--	}
--#endif
--
- 	//print_hex_dump(KERN_ERR, "\nskb_data2:", DUMP_PREFIX_OFFSET, 16, 1, new_skb->data, 64, false); //for  debug
- 	/* md put the ccmni_index to the msg pkt,
- 	 * so we need push it by self. maybe no need
-@@ -2729,33 +2721,19 @@
+ #endif
+@@ -2450,8 +2463,12 @@
  		(int)rxq->index, &ccci_h, 0);
  
  	/* Add data to rx thread SKB list */
--	ret = ccci_skb_to_list(&rxq->skb_list, new_skb);
--	if (ret < 0)
--		return ret;
--END:
--	cur_skb->skb = NULL;
--	ret = dpmaif_alloc_med_rx_buf(&rxq->bat_req, rxq->index, 1, skb_idx, blocking);
--	if (ret < 0) {
--#ifdef DPMAIF_DEBUG_LOG
--		CCCI_HISTORY_TAG_LOG(-1, TAG,
--			"rx alloc fail: %d\n", ret);
--#endif
--		CCCI_NORMAL_LOG(-1, TAG,
--			"rx alloc fail: %d, %d\n", ret, skb_idx);
--		return ret;
--	}
--
--	if(drv_dpamif_med_bat_recycle_cmd(false, skb_idx, 1) < 0) {
--#ifdef DPMAIF_DEBUG_LOG
--		CCCI_HISTORY_TAG_LOG(-1, TAG,
--			"rx med recycle fail: alloc ret = %d\n", ret);
--#endif
--		CCCI_NORMAL_LOG(-1, TAG,
--			"rx med recycle fail: alloc ret = %d\n", ret);
--		return DATA_CHECK_FAIL;
--	}
--
--	return ret;
-+	if (!ccci_skb_to_list(&rxq->skb_list, new_skb))
-+		goto consumed;
-+drop:
-+	WRITE_ONCE(rxq->med_dropped, rxq->med_dropped + 1);
-+	dev_kfree_skb_any(new_skb);
-+consumed:
-+	slot[skb_idx].skb = NULL;
-+	rxq->skb_idx = -1;
-+	rxq->med_refill[0] = skb_idx + 1;
-+	/* The reference hook returns one host record for both delivery and
-+	 * drop. Only the actual caller of that hook can delegate this DEC. */
-+	if (software_credit)
-+		DPMA_WRITE_MED_SSR1(MEDHW_SSR1_HNAT_HOST_DEC, 0x80000001);
- }
- 
- static int BAT_cur_med_bid_check(struct dpmaif_bat_request *bat_req,
-@@ -2843,10 +2821,8 @@
- }
- 
- static int dpmaif_get_rx_med_frag(struct dpmaif_rx_queue *rxq,
--	unsigned int skb_idx, int blocking,
--	struct dpmaifq_normal_pit *pkt_inf_t)
-+	unsigned int skb_idx, struct dpmaifq_normal_pit *pkt_inf_t)
- {
--	struct dpmaif_bat_request *bat_req = &rxq->bat_frag;
- 	int ret = 0;
- 	unsigned int pageId = (unsigned int) (pkt_inf_t->buffer_id |((pkt_inf_t->h_bid)<<13));
- 
-@@ -2867,74 +2843,55 @@
- 		return ret;
- 	}
- 
--	ret = dpmaif_alloc_med_rx_frag(bat_req, rxq->index, 1,
--		(pkt_inf_t->buffer_id|((pkt_inf_t->h_bid)<<13)), blocking);
--	if (ret < 0) {
--		CCCI_HISTORY_TAG_LOG(-1, TAG, "rx med_rx_frag alloc fail: %d", ret);
--		CCCI_NORMAL_LOG(-1, TAG, "rx med_rx_frag alloc fail: %d\n", ret);
--		return ret;
--	}
-+	rxq->med_refill[PKT_BUF_FRAG] = pageId + 1;
-+	return 0;
-+}
- 
--	if (drv_dpamif_med_bat_recycle_cmd(
--		true,(pkt_inf_t->buffer_id|((pkt_inf_t->h_bid)<<13)),1) < 0) {
--		CCCI_HISTORY_TAG_LOG(-1, TAG,
--			"rx get_rx_med_frag fail: alloc ret = %d", ret);
--		return HW_REG_TIME_OUT;
--	}
-+/* Complete only the outstanding BAT work. A replacement address becomes
-+ * device-owned through FIFO2. A timeout after that write is terminal. */
-+static int dpmaif_med_refill(struct dpmaif_rx_queue *rxq, int blocking)
-+{
-+	int type, ret;
-+	unsigned int bid;
- 
--	return ret;
--
-+	for (type = PKT_BUF_FRAG; type >= 0; type--) {
-+		if (!rxq->med_refill[type])
-+			continue;
-+		bid = rxq->med_refill[type] - 1;
+-	if (!ccci_skb_to_list(&rxq->skb_list, new_skb))
++	if (!ccci_skb_to_list(&rxq->skb_list, new_skb)) {
++#ifdef CONFIG_RG500L_MED_PEER
++		WRITE_ONCE(peer_queued, peer_queued + 1);
++#endif
+ 		goto consumed;
++	}
+ drop:
+ 	WRITE_ONCE(rxq->med_dropped, rxq->med_dropped + 1);
+ 	dev_kfree_skb_any(new_skb);
+@@ -2519,8 +2536,15 @@
+ 	/* A reset during allocation leaves the mapping owned by the BAT.
+ 	 * The command checks FAULT under the IRQ lock before writing FIFO2. */
+ 	ret = drv_dpamif_med_bat_recycle_cmd(&med_link, type == PKT_BUF_FRAG, bid, 1);
+-	if (!ret)
++	if (!ret) {
+ 		rxq->med_refill[type] = 0;
++#ifdef CONFIG_RG500L_MED_PEER
 +		if (type == PKT_BUF_FRAG)
-+			ret = dpmaif_alloc_med_rx_frag(&rxq->bat_frag, rxq->index, 1,
-+						       bid, blocking);
++			WRITE_ONCE(peer_frag_credits, peer_frag_credits + 1);
 +		else
-+			ret = dpmaif_alloc_med_rx_buf(&rxq->bat_req, rxq->index, 1,
-+						      bid, blocking);
-+		if (ret)
-+			return ret;
-+		ret = drv_dpamif_med_bat_recycle_cmd(type == PKT_BUF_FRAG, bid, 1);
-+		if (ret)
-+			return ret;
-+		rxq->med_refill[type] = 0;
++			WRITE_ONCE(peer_head_credits, peer_head_credits + 1);
++#endif
 +	}
-+	return 0;
- }
- 
- static int dpmaifq_rel_rx_med_pit_entry(struct dpmaif_rx_queue *rxq,
- 			unsigned short rel_entry_num)
- {
--	unsigned short old_sw_rel_idx = 0, new_sw_rel_idx = 0,
--		old_hw_wr_idx = 0;
--	int ret = 0;
-+	unsigned int rel = rxq->pit_rel_rd_idx;
-+	int ret;
- 
--	if (rxq->que_started != true)
-+	if (!rxq->que_started || !rel_entry_num)
- 		return 0;
--
--	if (rel_entry_num >= rxq->pit_size_cnt) {
--		CCCI_ERROR_LOG(-1, TAG,
--			"%s: (num >= rxq->pit_size_cnt)\n", __func__);
--		return -1;
--	}
--
--	old_sw_rel_idx = rxq->pit_rel_rd_idx;
--	new_sw_rel_idx = old_sw_rel_idx + rel_entry_num;
--
--	old_hw_wr_idx = rxq->pit_wr_idx;
--
--	/*queue had empty and no need to release*/
--	if (old_hw_wr_idx == old_sw_rel_idx) {
--		CCCI_HISTORY_LOG(-1, TAG,
--			"%s: (old_hw_wr_idx == old_sw_rel_idx)\n", __func__);
--	}
--
--	if (old_hw_wr_idx > old_sw_rel_idx) {
--		if (new_sw_rel_idx > old_hw_wr_idx) {
--			CCCI_HISTORY_LOG(-1, TAG,
--				"%s: (new_rel_idx > old_hw_wr_idx)\n",
--				__func__);
--		}
--	} else if (old_hw_wr_idx < old_sw_rel_idx) {
--		if (new_sw_rel_idx >= rxq->pit_size_cnt) {
--			new_sw_rel_idx = new_sw_rel_idx - rxq->pit_size_cnt;
--			if (new_sw_rel_idx > old_hw_wr_idx) {
--				CCCI_HISTORY_LOG(-1, TAG,
--					"%s: (new_rel_idx > old_wr_idx)\n",
--					__func__);
--			}
--		}
--	}
--
--	rxq->pit_rel_rd_idx = new_sw_rel_idx;
--
-+	/* Only the AP-consumed prefix is available for return, even while
-+	 * the MCU has published additional entries past pit_rd_idx.
-+	 */
-+	if (rel_entry_num > ringbuf_releasable(rxq->pit_size_cnt, rel, rxq->pit_rd_idx))
-+		return DATA_CHECK_FAIL;
- 	ret = drv_dpamif_med_dl_pit_nat_release(rel_entry_num);
--
--	return ret;
-+	if (ret)
-+		return ret;
-+	rxq->pit_rel_rd_idx = ringbuf_get_next_idx(rxq->pit_size_cnt, rel, rel_entry_num);
-+	return 0;
- }
- 
- static int dpmaifq_rx_notify_med_hw(struct dpmaif_rx_queue *rxq,
-@@ -3009,6 +2966,11 @@
- #endif
- 
- 	cur_pit = rxq->pit_rd_idx;
-+	if (rxq->med_refill[0] || rxq->med_refill[PKT_BUF_FRAG]) {
-+		ret = dpmaif_med_refill(rxq, blocking);
-+		if (ret)
-+			return ret;
-+	}
- 
- #ifdef PIT_USING_CACHE_MEM
- #ifndef _DPMAIF_MED_SUPPORT_
-@@ -3063,7 +3025,14 @@
- 				}
- 				WRITE_ONCE(rxq->med_messages, rxq->med_messages + 1);
- 			} else if (pkt_inf_t->packet_type == DES_PT_PD) {
--
-+				/* The RX worker is the only producer of this skb list.
-+				 * Leave the final PIT untouched while the list is full. */
-+				if (!pkt_inf_t->c_bit && !rxq->pit_dp &&
-+				    READ_ONCE(rxq->skb_list.skb_list.qlen) >= rxq->skb_list.max_len) {
-+					NOTIFY_RX_PUSH(rxq);
-+					ret = LOW_MEMORY_SKB;
-+					break;
-+				}
- 				if (pkt_inf_t->buffer_type != PKT_BUF_FRAG) {
- 					/* skb->data: add to skb ptr */
- 					/* && record ptr. */
-@@ -3116,9 +3085,7 @@
- 					break;
- 				} else {
- 					/* skb->frag_list: add to frag_list */
--					ret = dpmaif_get_rx_med_frag(rxq,
--						(unsigned int)rxq->skb_idx,
--					blocking, pkt_inf_t);
-+					ret = dpmaif_get_rx_med_frag(rxq, rxq->skb_idx, pkt_inf_t);
- 					if (ret < 0) {
- 						print_hex_dump(KERN_ERR, "\n[ccci][err]:",
- 							DUMP_PREFIX_OFFSET, 16, 1,
-@@ -3131,18 +3098,7 @@
- 				if (pkt_inf_t->c_bit == 0) {
- 					/* last one, not msg pit, */
- 					/* && data had rx. */
--					ret = dpmaif_send_med_skb_to_net(rxq,
--						rxq->skb_idx, blocking);
--					if (ret < 0)
--						break;
--#ifndef CONFIG_HW_NAT
--					/* The vendor hook retires one host metadata
--					 * record per assembled packet, including dp.
--					 * Software delivery must do the same, only
--					 * once the fallible handoff has succeeded. */
--					DPMA_WRITE_MED_SSR1(MEDHW_SSR1_HNAT_HOST_DEC,
--							   0x80000001);
--#endif
-+					dpmaif_send_med_skb_to_net(rxq, rxq->skb_idx);
- 					recv_skb_cnt++;
- 					if ((recv_skb_cnt&0x7) == 0) {
- 						NOTIFY_RX_PUSH(rxq);
-@@ -3156,6 +3112,11 @@
- 			cur_pit = ringbuf_get_next_idx(pit_len, cur_pit, 1);
- 			rxq->pit_rd_idx = cur_pit;
- 			notify_hw.pit_cnt++;
-+			if (rxq->med_refill[0] || rxq->med_refill[PKT_BUF_FRAG]) {
-+				ret = dpmaif_med_refill(rxq, blocking);
-+				if (ret)
-+					break;
-+			}
- 			if ((notify_hw.pit_cnt & 0x7F) == 0) {
- 				ret_hw = dpmaifq_rx_notify_med_hw(rxq, &notify_hw);
- 				if (ret_hw < 0)
-@@ -3169,12 +3130,15 @@
- 	/* update to HW */
- 	if (ret_hw == 0 && (notify_hw.pit_cnt))
- 		ret_hw = dpmaifq_rx_notify_med_hw(rxq, &notify_hw);
--	if (ret_hw < 0 && ret == 0)
--		ret = ret_hw;
-+	/* A timed-out DEC may already have been accepted. Never downgrade
-+	 * it to a retry for a packet allocation that also failed this pass.
-+	 */
-+	if (ret_hw < 0)
-+		return ret_hw;
- #ifdef DPMAIF_DEBUG_LOG
- 	CCCI_NORMAL_LOG(-1, TAG, "end %s: pit:0x%x, 0x%x, 0x%x\n",
- 		__func__, rxq->pit_wr_idx, rxq->pit_rd_idx,
--			rxq->pit_rel_rd_idx);
-+		rxq->pit_rel_rd_idx);
- #endif
- 
- 	return ret < 0?ret:rx_cnt;
-@@ -3184,13 +3148,19 @@
- 		unsigned char q_num, int budget, int blocking)
- {
- 	struct dpmaif_rx_queue *rxq = &hif_ctrl->rxq[q_num];
--	unsigned int cnt, rd_cnt = 0, max_cnt = budget;
--	int ret = ALL_CLEAR, real_cnt = 0;
-+	int rd_cnt, cnt, ret, real_cnt;
- 	unsigned long time_limit = jiffies + 2;
- 
-+	if (rxq->med_rx_fault)
-+		return ERROR_STOP;
-+	if (!rxq->que_started)
-+		return ALL_CLEAR;
- 	cnt = dpmaifq_poll_med_rx_pit(rxq);
--	if (cnt) {
--		max_cnt = cnt;
-+	if (cnt < 0) {
-+		rxq->med_rx_fault = true;
-+		return ERROR_STOP;
-+	}
-+	if (cnt || rxq->med_refill[0] || rxq->med_refill[PKT_BUF_FRAG]) {
- 		rd_cnt = (cnt > budget && !blocking) ? budget:cnt;
- 
- 		real_cnt = dpmaif_rx_med_start(rxq, rd_cnt, blocking, time_limit);
-@@ -3199,22 +3169,19 @@
- 			ret = LOW_MEMORY;
- 			CCCI_ERROR_LOG(-1, TAG, "rx low mem: %d\n", real_cnt);
- 		} else if (real_cnt <= ERROR_STOP_MAX) {
-+			rxq->med_rx_fault = true;
- 			ret = ERROR_STOP;
- 			CCCI_ERROR_LOG(-1, TAG, "rx ERR_STOP: %d\n", real_cnt);
- 		} else if (real_cnt < 0) {
- 			ret = LOW_MEMORY;
- 			CCCI_ERROR_LOG(-1, TAG, "rx ERROR: %d\n", real_cnt);
--		} else if (real_cnt < max_cnt)
-+		} else if (real_cnt < cnt)
- 			ret = ONCE_MORE;
- 		else
- 			ret = ALL_CLEAR;
- 	} else
- 		ret = ALL_CLEAR;
- 
--	/* hw ack. */
--	if (ret == ONCE_MORE) {
--
--	}
  	return ret;
  }
  
-@@ -4484,9 +4451,10 @@
-  * ========================================================
-  */
+@@ -2746,7 +2770,7 @@
+ 	spin_lock_irqsave(&med_link.lock, flags);
+ 	atomic_set(&rxq->rx_processing, 0);
+ 	if (rxq->med_rx_fault)
+-		med_link.state = RG_MED_FAULT;
++		rg_med_poison(&med_link);
+ 	pending = atomic_xchg(&rxq->should_ipi_re_process, 0);
+ 	if (med_link.state == RG_MED_UP && rxq->que_started &&
+ 	    (result == LOW_MEMORY || result == ONCE_MORE || pending)) {
+@@ -2772,6 +2796,82 @@
+ 	return container_of(med_link.owner, struct rg_med_mailbox, owner);
+ }
  
--static void dpmaif_rx_hw_init(struct dpmaif_rx_queue *rxq)
-+static int dpmaif_rx_hw_init(struct dpmaif_rx_queue *rxq)
++#ifdef CONFIG_RG500L_MED_PEER
++/* The owner and its WC mapping are pinned after FE publication. Block 7
++ * was validated at bind. Copy only raw descriptor 4; the MCU may advance
++ * during the reads. No hardware status word here is read-to-clear. */
++static void rg_med_peer_sample_locked(struct rg_med_link *link, bool up,
++				      struct rg_med_peer_sample *s)
++{
++	const struct rg_med_owner *r = &link->resources;
++	struct rg_med_mailbox *box = smp_load_acquire(&peer_box);
++	struct dpmaif_rx_queue *q;
++	void __iomem *raw4;
++	u32 offset;
++	int i;
++
++	s->ns = ktime_get_boottime_ns();
++	if (!box || link->owner != &box->owner || !smp_load_acquire(&box->fe_started))
++		return;
++	offset = r->layout.block[7].base - r->layout.block[0].base + 4 * 16;
++	raw4 = (void __iomem *)r->mapping + offset;
++	/* Only an UP operation holds the executing HIF engine and clocks.
++	 * Freeze/powerdown takes this same link lock before stopping queues. */
++	if (up && dpmaif_ctrl && READ_ONCE(dpmaif_ctrl->dpmaif_state) == HIFDPMAIF_STATE_PWRON &&
++	    READ_ONCE(dpmaif_ctrl->rxq[0].que_started)) {
++		q = &dpmaif_ctrl->rxq[0];
++		s->raw = drv_dpmaif_dl_get_wridx(0);
++		s->completed = DPMA_READ_MED_SSR1(MEDHW_SSR1_RAW_PIT_COMPLETED);
++		s->translated = drv_dpmaif_dl_get_med_wridx(0);
++		s->consumed = READ_ONCE(q->pit_rd_idx);
++		s->released = READ_ONCE(q->pit_rel_rd_idx);
++		s->running = true;
++	}
++	dma_rmb();
++	for (i = 0; i < ARRAY_SIZE(s->raw4); i++)
++		s->raw4[i] = readl(raw4 + i * sizeof(u32));
++	s->queued = READ_ONCE(peer_queued);
++	s->head_credits = READ_ONCE(peer_head_credits);
++	s->frag_credits = READ_ONCE(peer_frag_credits);
++	s->mapped = true;
++}
++
++void rg_med_peer_latch_fault(struct rg_med_link *link, bool was_up)
++{
++	rg_med_peer_sample_locked(link, was_up, &peer_fault_sample);
++}
++
++ssize_t rg_med_peer_rx_show(const struct rg_med_owner *owner, char *buf)
++{
++	struct rg_med_peer_sample s = {};
++	unsigned long flags;
++	bool fault;
++	int n;
++
++	if (!owner || smp_load_acquire(&med_link.owner) != owner)
++		return sysfs_emit(buf, "unpublished\n");
++	spin_lock_irqsave(&med_link.lock, flags);
++	fault = med_link.state == RG_MED_FAULT;
++	if (fault)
++		s = peer_fault_sample;
++	else
++		rg_med_peer_sample_locked(&med_link, med_link.state == RG_MED_UP, &s);
++	spin_unlock_irqrestore(&med_link.lock, flags);
++
++	if (!s.mapped)
++		return sysfs_emit(buf, "unpublished\n");
++	n = sysfs_emit(buf, "source=%s boottime_ns=%llu raw4=%08x,%08x,%08x,%08x\n",
++		       fault ? "fault" : "live", s.ns, s.raw4[0], s.raw4[1], s.raw4[2], s.raw4[3]);
++	if (s.running)
++		n += sysfs_emit_at(buf, n, "raw=%u completed=%u translated=%u consumed=%u released=%u\n",
++				   s.raw, s.completed, s.translated, s.consumed, s.released);
++	else
++		n += sysfs_emit_at(buf, n, "cursors=inactive\n");
++	return n + sysfs_emit_at(buf, n, "queued=%u head_credits=%u frag_credits=%u\n",
++				 s.queued, s.head_credits, s.frag_credits);
++}
++#endif
++
+ static int med_prepare_dma(void)
  {
- 	unsigned int pkt_alignment;
-+	int ret;
- 
- 	if (rxq->que_started == true) {
- 		/* 1. BAT buffer parameters setting */
-@@ -4565,9 +4533,13 @@
- 
- 		/* 3. notify HW init/setting done*/
- 		CCCI_REPEAT_LOG(-1, TAG, "%s:begin check\n", __func__);
--		drv_dpmaif_dl_bat_init_done(rxq->index, false);
-+		ret = drv_dpmaif_dl_bat_init_done(rxq->index, false);
-+		if (IS_ENABLED(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT) && ret)
-+			return ret;
- 		CCCI_REPEAT_LOG(-1, TAG, "%s: dl check done\n", __func__);
--		drv_dpmaif_dl_pit_init_done(rxq->index);
-+		ret = drv_dpmaif_dl_pit_init_done(rxq->index);
-+		if (IS_ENABLED(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT) && ret)
-+			return ret;
- 		CCCI_REPEAT_LOG(-1, TAG, "%s: ul check done\n", __func__);
- #ifdef HW_FRG_FEATURE_ENABLE
- 		/* 4. init frg buffer feature*/
-@@ -4583,7 +4555,9 @@
- 			rxq->bat_frag.bat_size_cnt);
- 
- 		drv_dpmaif_dl_bat_en(rxq->index, false);
--		drv_dpmaif_dl_bat_init_done(rxq->index, true);
-+		ret = drv_dpmaif_dl_bat_init_done(rxq->index, true);
-+		if (IS_ENABLED(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT) && ret)
-+			return ret;
- #endif
- #ifdef HW_CHECK_SUM_ENABLE
- 		drv_dpmaif_dl_set_ao_chksum_en(rxq->index, true);
-@@ -4593,6 +4567,7 @@
- 		DPMA_WRITE_PD_DL(DPMAIF_PD_DL_EMI_ENH2, 0x80000000);
- #endif
+ 	struct rg_med_mailbox *box = med_mailbox();
+@@ -2845,6 +2945,9 @@
+ 		box->owner.retire = NULL;
+ 		goto release;
  	}
-+	return 0;
- }
- /* =======================================================
-  *
-@@ -5025,7 +5000,9 @@
- #endif
- 		rxq->que_started = true;
- 		rxq->index = i;
--		dpmaif_rx_hw_init(rxq);
-+		ret = dpmaif_rx_hw_init(rxq);
-+		if (ret)
-+			return ret;
- 		/*re-use tst buffer and submit bat*/
- #if !defined(_DPMAIF_MED_SUPPORT_)
- 		ret = dpmaif_alloc_rx_buf(&rxq->bat_req, i,
-@@ -5037,7 +5014,7 @@
- 
- 		if (ret) {
- 			CCCI_HISTORY_LOG(-1, TAG, "dpmaif_alloc_rx_buf fail\n");
--			return LOW_MEMORY;
-+			return IS_ENABLED(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT) ? ret : LOW_MEMORY;
- 		}
- #ifdef HW_FRG_FEATURE_ENABLE
- #if !defined(_DPMAIF_MED_SUPPORT_)
-@@ -5051,7 +5028,7 @@
- 		if (ret) {
- 			CCCI_HISTORY_LOG(-1, TAG,
- 				"dpmaif_alloc_rx_frag fail\n");
--			return LOW_MEMORY;
-+			return IS_ENABLED(CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT) ? ret : LOW_MEMORY;
- 		}
- #endif
- #ifdef _E1_SB_SW_WORKAROUND_
-@@ -5367,11 +5344,12 @@
- 			+ j);
- 		skb = cur_skb->skb;
- 		if (skb) {
--			/* rx unmapping */
--			dma_unmap_single(
--				ccci_md_get_dev_by_id(dpmaif_ctrl->md_id),
--				cur_skb->data_phy_addr, cur_skb->data_len,
--				DMA_FROM_DEVICE);
-+#ifdef _DPMAIF_MED_SUPPORT_
-+			if (cur_skb->data_len)
++#ifdef CONFIG_RG500L_MED_PEER
++	smp_store_release(&peer_box, box);
 +#endif
-+				dma_unmap_single(ccci_md_get_dev_by_id(dpmaif_ctrl->md_id),
-+						 cur_skb->data_phy_addr, cur_skb->data_len,
-+						 DMA_FROM_DEVICE);
- 			ccci_free_skb(skb);
- 			cur_skb->skb = NULL;
- 		}
-@@ -5400,6 +5378,11 @@
- 	rxq->pit_rd_idx = 0;
- 	rxq->pit_wr_idx = 0;
- 	rxq->pit_rel_rd_idx = 0;
-+#ifdef _DPMAIF_MED_SUPPORT_
-+	memset(rxq->med_refill, 0, sizeof(rxq->med_refill));
-+	rxq->med_rx_fault = false;
-+	rxq->skb_idx = -1;
-+#endif
- 	rxq->bat_req.bat_rd_idx = 0;
- 	rxq->bat_req.bat_rel_rd_idx = 0;
- 	rxq->bat_req.bat_wr_idx = 0;
---- a/kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.h
-+++ b/kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.h
-@@ -342,6 +342,10 @@
- 	atomic_t ipi_processing;
- 	atomic_t should_ipi_re_process;
- 	u32 med_messages, med_dropped;
-+	/* One consumed BID per BAT type can await replacement. Zero means
-+	 * none, 1..8192 identifies slot 0..8191, including across PIT wrap. */
-+	u16 med_refill[2];
-+	bool med_rx_fault;
- #endif
- 
- 	unsigned int  cur_chn_idx:8;
---- a/kernel/src/drivers/misc/mediatek/eccci/hif/dpmaif_drv.c
-+++ b/kernel/src/drivers/misc/mediatek/eccci/hif/dpmaif_drv.c
-@@ -893,7 +893,7 @@
- 	return 0;
- }
- 
--void drv_dpmaif_dl_pit_init_done(unsigned char q_num)
-+int drv_dpmaif_dl_pit_init_done(unsigned char q_num)
- {
- 	unsigned int dl_pit_init = 0;
- 	int count = 0;
-@@ -912,7 +912,7 @@
- 				"%s 1st fail\n", __func__);
- 			dpmaif_ctrl->ops->dump_status(
- 				DPMAIF_HIF_ID, DUMP_FLAG_REG, NULL, -1);
--			return;
-+			return HW_REG_TIME_OUT;
- 		}
- 	}
- 
-@@ -924,9 +924,10 @@
- 				"%s 2nd fail\n", __func__);
- 			dpmaif_ctrl->ops->dump_status(
- 				DPMAIF_HIF_ID, DUMP_FLAG_REG, NULL, -1);
--			return;
-+			return HW_REG_TIME_OUT;
- 		}
- 	}
-+	return 0;
- }
- 
- void drv_dpmaif_dl_set_bat_base_addr(unsigned char q_num,
---- a/kernel/src/drivers/misc/mediatek/eccci/hif/dpmaif_drv.h
-+++ b/kernel/src/drivers/misc/mediatek/eccci/hif/dpmaif_drv.h
-@@ -63,7 +63,7 @@
- int drv_dpmaif_intr_hw_init(void);
- /* init: rx init */
- int drv_dpmaif_dl_bat_init_done(unsigned char q_num, bool frg_en);
--void drv_dpmaif_dl_pit_init_done(unsigned char q_num);
-+int drv_dpmaif_dl_pit_init_done(unsigned char q_num);
- void drv_dpmaif_dl_set_bat_base_addr(unsigned char q_num,
- 	dma_addr_t base_addr);
- void drv_dpmaif_dl_set_bat_size(unsigned char q_num, unsigned int size);
---- a/tests/test_med_rx.py
-+++ b/tests/test_med_rx.py
-@@ -5,113 +5,57 @@
- import unittest
- 
- from firmware import TOP, WORK
--from tests.test_dpmaif_tx import definition
-+from tests.test_dpmaif_tx import definition, structure
- 
--HARNESS = r"""
--#include <assert.h>
--#include <errno.h>
--#include <stdbool.h>
--#include <stdint.h>
--#include <stdarg.h>
--typedef uint32_t u32;
--#define WRITE_ONCE(a,b) ((a)=(b))
--#define DES_PT_MSG 1
--#define DES_PT_PD 0
--#define PKT_BUF_FRAG 1
--#define DATA_CHECK_FAIL (-EINVAL)
--#define MEDHW_SSR1_HNAT_HOST_DEC 0xb4
--#define KERN_ERR ""
--#define DUMP_PREFIX_OFFSET 0
--#define TAG ""
--#define DPMAIF_RXQ_NUM 1
--#define CCCI_ERROR_LOG(...) ((void)0)
--#define CCCI_DEBUG_LOG(...) ((void)0)
--#define CCCI_MEM_LOG_TAG(...) ((void)0)
--#define NOTIFY_RX_PUSH(q) ((void)(q))
--#define print_hex_dump(...) ((void)0)
--static void pr_notice(const char *fmt, ...) { (void)fmt; }
--static unsigned long jiffies;
--#define time_after_eq(a,b) ((a)>=(b))
--struct dpmaifq_normal_pit {
--    unsigned packet_type, c_bit, buffer_type, buffer_id, h_bid, dp;
--};
--#define dpmaifq_msg_pit dpmaifq_normal_pit
--struct dpmaif_rx_hw_notify { unsigned pit_cnt; };
--struct dpmaif_rx_queue {
--    struct dpmaifq_normal_pit *pit_base;
--    unsigned pit_size_cnt, pit_rd_idx, pit_dp, med_messages, cur_chn_idx;
--    int skb_idx;
--};
--struct hif_dpmaif_ctrl { unsigned md_id; };
--static struct hif_dpmaif_ctrl ctrl, *dpmaif_ctrl = &ctrl;
--static unsigned credits, host_read, packets, fragments, returned_pits;
--static int fail_assembly, fail_handoff;
--static unsigned ringbuf_get_next_idx(unsigned size, unsigned idx, unsigned n)
--{ return (idx+n)%size; }
--static void credit(unsigned reg, unsigned value)
--{
--    assert(reg==0xb4 && value==0x80000001);
--    credits++; host_read=(host_read+1)%5780;
--}
--#define DPMA_WRITE_MED_SSR1(reg,value) credit(reg,value)
--static void dpmaif_rx_msg_pit(struct dpmaif_rx_queue *q,
--                             struct dpmaifq_msg_pit *pit)
--{ (void)pit; q->cur_chn_idx=1; }
--static int dpmaif_get_rx_med_pkt(struct dpmaif_rx_queue *q,
--                               unsigned i, int blocking, struct dpmaifq_normal_pit *p)
--{ (void)q; (void)i; (void)blocking; (void)p; return fail_assembly ? -ENOMEM : 0; }
--static int dpmaif_get_rx_med_frag(struct dpmaif_rx_queue *q,
--                                unsigned i, int blocking, struct dpmaifq_normal_pit *p)
--{ (void)q; (void)i; (void)blocking; (void)p; fragments++; return 0; }
--static int dpmaif_send_med_skb_to_net(struct dpmaif_rx_queue *q, unsigned i, int b)
--{
--    (void)q; (void)i; (void)b;
--    if (fail_handoff) return -ENOMEM;
--    packets++;
--#ifdef CONFIG_HW_NAT
--    credit(MEDHW_SSR1_HNAT_HOST_DEC,0x80000001);
--#endif
--    return 0;
--}
--static void dpmaif_dump_partial_pit_nat(struct dpmaif_rx_queue *q,unsigned p)
--{ (void)q; (void)p; }
--static void dpmaif_dump_rxq_remain(struct hif_dpmaif_ctrl *c, unsigned n, int v)
--{ (void)c; (void)n; (void)v; }
--static int dpmaifq_rx_notify_med_hw(struct dpmaif_rx_queue *q,
--                                  struct dpmaif_rx_hw_notify *n)
--{ (void)q; returned_pits+=n->pit_cnt; n->pit_cnt=0; return 0; }
--@LOOP@
--int main(void)
--{
--    struct dpmaifq_normal_pit pit[8] = {
--        {.packet_type=DES_PT_MSG},
--        {.packet_type=DES_PT_PD,.c_bit=1,.buffer_id=2},
--        {.packet_type=DES_PT_PD,.buffer_type=PKT_BUF_FRAG,.buffer_id=3},
--        {.packet_type=DES_PT_MSG,.dp=1},
--        {.packet_type=DES_PT_PD,.buffer_id=4},
--    };
--    struct dpmaif_rx_queue q={.pit_base=pit,.pit_size_cnt=8,.skb_idx=-1};
--    host_read=5779;
--    assert(dpmaif_rx_med_start(&q,2,1,100)==2);
--    assert(!credits && !packets && q.pit_rd_idx==2);
--    assert(dpmaif_rx_med_start(&q,3,1,100)==3);
--    assert(packets==2 && fragments==1 && credits==2 && host_read==1);
--    assert(returned_pits==5 && q.pit_rd_idx==5 && q.pit_dp==1);
- 
--    q.pit_rd_idx=3; q.skb_idx=-1; credits=packets=returned_pits=0;
--    fail_assembly=1;
--    assert(dpmaif_rx_med_start(&q,2,1,100)==-ENOMEM);
--    assert(!credits && !packets && q.pit_rd_idx==4 && returned_pits==1);
--    fail_assembly=0; fail_handoff=1;
--    assert(dpmaif_rx_med_start(&q,1,1,100)==-ENOMEM);
--    assert(!credits && !packets && q.pit_rd_idx==4);
--    fail_handoff=0;
--    assert(dpmaif_rx_med_start(&q,1,1,100)==1);
--    assert(credits==1 && packets==1 && q.pit_rd_idx==5);
--}
--"""
-+def build_receive(directory, vendor):
-+    hif = TOP / "kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif"
-+    source = hif.with_suffix(".c").read_text()
-+    header = hif.with_suffix(".h").read_text()
-+    types = ("dpmaifq_normal_pit", "dpmaifq_msg_pit", "dpmaif_bat_t",
-+             "dpmaif_bat_skb_t", "dpmaif_bat_page_t", "dpmaif_bat_request")
-+    errors = header[header.index("enum error_num {"):]
-+    (directory / "med-rx-types.h").write_text(
-+        errors[:errors.index("};") + 2] + "\n" +
-+        "\n".join(structure(header, name) for name in types) + "\n" +
-+        structure(source, "dpmaif_rx_hw_notify"))
-+    shared = ("ringbuf_get_next_idx", "ringbuf_readable", "ringbuf_releasable",
-+              "dpmaif_rx_msg_pit", "dpmaif_rx_set_data_to_skb",
-+              "dpmaif_set_rx_frag_to_skb", "ccci_skb_to_list")
-+    start = source.index(definition(source, "dpmaifq_poll_med_rx_pit"))
-+    end = source.index("/*Communication functions with MEDMCU part*/", start)
-+    (directory / "med-rx-driver.h").write_text(
-+        "\n".join(definition(source, name) for name in shared) + "\n" +
-+        source[start:end].replace(definition(source, "dpmaif_dump_partial_pit_nat"), "") +
-+        definition(source, "dpmaif_stop_rxq"))
-+    exe = directory / ("vendor" if vendor else "software")
-+    flags = ["-DCONFIG_HW_NAT=1"] if vendor else []
-+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-fno-strict-aliasing",
-+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-+                    *flags, "-I", str(directory), Path(__file__).with_name("med_rx_fixture.c"),
-+                    "-o", str(exe)], check=True, timeout=15)
-+    return exe
- 
- 
-+def build_start(directory):
-+    hif = TOP / "kernel/src/drivers/misc/mediatek/eccci/hif"
-+    driver = (hif / "ccci_hif_dpmaif.c").read_text()
-+    hw = (hif / "dpmaif_drv.c").read_text()
-+    link = (TOP / "kernel/src/include/linux/rg500l_med_link.h").read_text()
-+    command = hw[hw.index("int drv_dpmaif_dl_bat_init_done("):
-+                 hw.index("void drv_dpmaif_dl_set_bat_base_addr(")]
-+    (directory / "med-init-driver.h").write_text(
-+        command + definition(driver, "dpmaif_rx_hw_init") + "\n" +
-+        definition(link, "rg_med_finish") + "\n#ifdef _DPMAIF_MED_SUPPORT_\n" +
-+        definition(driver, "med_start_locked") + "\n" + definition(driver, "med_transition"))
-+    exe = directory / "init"
-+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-O1",
-+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-+                    "-I", str(directory), Path(__file__).with_name("med_init_fixture.c"),
-+                    "-o", str(exe)], timeout=15, check=True)
-+    return exe
-+
-+
- class MedReceive(unittest.TestCase):
-     def test_owned_pit_snapshot_bounds(self):
-         source = (TOP / "kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c").read_text()
-@@ -208,16 +152,24 @@
-                            input=code, text=True, check=True, timeout=10)
-             subprocess.run([exe], check=True, timeout=3)
- 
-+    def test_start_requires_init_ack_and_buffers(self):
-+        with tempfile.TemporaryDirectory(dir=WORK) as name:
-+            exe = build_start(Path(name))
-+            for case in ("ready", "bat-before", "bat-after", "pit-before", "pit-after",
-+                         "frag-before", "frag-after", "head-map", "frag-alloc"):
-+                with self.subTest(case=case):
-+                    subprocess.run([exe, case], check=True, timeout=3)
-+
-     def test_metadata_credit_after_complete_packet(self):
--        source = (TOP / "kernel/src/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif.c").read_text()
--        code = HARNESS.replace("@LOOP@", definition(source, "dpmaif_rx_med_start"))
-+        cases = ("deliver", "drop", "head-refill", "drop-refill", "frag-refill",
-+                 "split", "list-full", "fifo-timeout", "pit-timeout", "pit-credit",
-+                 "invalid-producer", "producer-at-end", "bad-packet", "prefix-timeout",
-+                 "stop-partial")
-         with tempfile.TemporaryDirectory(dir=WORK) as name:
-             for vendor in (False, True):
--                with self.subTest(vendor_hook=vendor):
--                    exe = Path(name) / ("vendor" if vendor else "software")
--                    flags = ["-DCONFIG_HW_NAT=1"] if vendor else []
--                    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
--                                    "-fsanitize=address,undefined", *flags,
--                                    "-x", "c", "-", "-o", str(exe)], input=code,
--                                   text=True, check=True, timeout=10)
--                    subprocess.run([exe], check=True, timeout=3)
-+                exe = build_receive(Path(name), vendor)
-+                for hook in ([False, True] if vendor else [False]):
-+                    hook_cases = ("taken", "taken-refill") if hook else ()
-+                    for case in (*cases, *hook_cases):
-+                        with self.subTest(vendor=vendor, hook=hook, case=case):
-+                            subprocess.run([exe, case, str(int(hook))], check=True, timeout=3)
---- /dev/null
-+++ b/tests/med_init_fixture.c
-@@ -0,0 +1,158 @@
-+/* The driver, its bounded register polls, start transition and fault/retire
-+ * decision are compiled from the archived sources. No device is opened. */
-+#include <assert.h>
-+#include <errno.h>
-+#include <stdbool.h>
-+#include <stddef.h>
-+#include <string.h>
-+
-+#define _DPMAIF_MED_SUPPORT_ 1
-+#define _DPMAIF_GEN98_CODA_ 1
-+#define CONFIG_MTK_TINYSYS_MEDMCU_SUPPORT 1
-+#define IS_ENABLED(x) (x)
-+#define HW_FRG_FEATURE_ENABLE 1
-+#define BAT_CNT_BURST_UPDATE 1
-+#define DPMAIF_HIF_ID 2
-+#define DPMAIF_RXQ_NUM 1
-+#define DPMAIF_TXQ_NUM 4
-+#define DUMP_FLAG_REG 1
-+#define HW_REG_TIME_OUT (-5)
-+#define DMA_MAPPING_ERR (-9)
-+#define LOW_MEMORY_BAT (-13)
-+#define LOW_MEMORY 2
-+#define DPMAIF_HW_PKT_ALIGN 64
-+#define DPMAIF_DL_BAT_INIT_ALLSET 1U
-+#define DPMAIF_DL_BAT_FRG_INIT (1U << 16)
-+#define DPMAIF_DL_BAT_INIT_EN (1U << 31)
-+#define DPMAIF_DL_BAT_INIT_NOT_READY (1U << 31)
-+#define DPMAIF_DL_PIT_INIT_ALLSET 1U
-+#define DPMAIF_DL_PIT_INIT_EN (1U << 31)
-+#define DPMAIF_DL_PIT_INIT_NOT_READY (1U << 31)
-+enum { DPMAIF_PD_DL_BAT_INIT, DPMAIF_PD_DL_PIT_INIT };
-+enum { HIFDPMAIF_STATE_MIN, HIFDPMAIF_STATE_PWRON };
-+enum { RG_MED_IDLE, RG_MED_ARMED, RG_MED_REPLY, RG_MED_FROZEN, RG_MED_FAULT };
-+enum command { BAT, PIT, FRAG, COMMANDS };
-+static int busy = -1;
-+static bool after_write, configuring_frag, fail_head, fail_frag;
-+static unsigned int commands[COMMANDS], enables, reports, ready, irq, discarded, arms;
-+struct request { unsigned int bat_size_cnt, check_bid_fail_cnt; };
-+struct dpmaif_rx_queue {
-+	bool que_started;
-+	unsigned int index, budget;
-+	struct request bat_req, bat_frag;
-+};
-+struct dpmaif_tx_queue { bool que_started; };
-+struct ops { void (*dump_status)(int, int, void *, int); };
-+static void dump(int a, int b, void *c, int d) { reports++; }
-+static struct ops ops = {.dump_status = dump};
-+static struct {
-+	struct dpmaif_rx_queue rxq[DPMAIF_RXQ_NUM];
-+	struct dpmaif_tx_queue txq[DPMAIF_TXQ_NUM];
-+	struct ops *ops;
-+	int dpmaif_state;
-+} ctrl = {.ops = &ops}, *dpmaif_ctrl = &ctrl;
-+struct rg_med_link {
-+	int state, lock;
-+	struct { bool (*stopped)(void); void (*retire)(void); } resources;
-+};
-+static bool stopped(void) { return false; }
-+static void retire(void) { discarded++; }
-+static struct rg_med_link med_link = {.resources = {stopped, retire}};
-+static int med_error;
-+
-+static int phase(int reg) { return reg == DPMAIF_PD_DL_PIT_INIT ? PIT : (configuring_frag ? FRAG : BAT); }
-+static unsigned int read_reg(int reg)
-+{
-+	int stage = phase(reg);
-+	return busy == stage && (!after_write || commands[stage]) ? (1U << 31) : 0;
-+}
-+static void write_reg(int reg, unsigned int value)
-+{
-+	int stage = phase(reg);
-+	assert(value == (0x80000001U | (stage == FRAG ? 0x10000U : 0)));
-+	commands[stage]++;
-+}
-+#define DPMA_READ_PD_DL read_reg
-+#define DPMA_WRITE_PD_DL write_reg
-+#define CCCI_ERROR_LOG(...) ((void)0)
-+#define CCCI_NORMAL_LOG(...) ((void)0)
-+#define CCCI_REPEAT_LOG(...) ((void)0)
-+#define CCCI_HISTORY_LOG(...) ((void)0)
-+#define drv_dpmaif_dl_set_remain_minsz(...) ((void)0)
-+#define drv_dpmaif_dl_set_bat_bufsz(...) ((void)0)
-+#define drv_dpmaif_dl_set_bat_rsv_len(...) ((void)0)
-+#define drv_dpmaif_dl_set_bid_maxcnt(...) ((void)0)
-+#define drv_dpmaif_dl_set_pkt_align(...) ((void)0)
-+#define drv_dpmaif_dl_set_mtu(...) ((void)0)
-+#define drv_dpmaif_dl_set_pit_chknum(...) ((void)0)
-+#define drv_dpmaif_dl_set_bat_chk_thres(...) ((void)0)
-+#define drv_dpmaif_dl_set_chk_rbnum(...) ((void)0)
-+#define drv_dpmaif_dl_set_performance(...) ((void)0)
-+#define drv_dpmaif_dl_set_bat_base_addr(...) ((void)0)
-+#define drv_dpmaif_dl_set_pit_base_addr(...) ((void)0)
-+#define drv_dpmaif_dl_set_bat_size(...) ((void)0)
-+#define drv_dpmaif_dl_set_pit_size(...) ((void)0)
-+#define drv_dpmaif_dl_pit_en(...) ((void)0)
-+#define drv_dpmaif_dl_bat_en(...) ((void)0)
-+#define drv_dpmaif_dl_set_ao_frg_bat_feature(...) (configuring_frag = true)
-+#define drv_dpmaif_dl_set_ao_frg_bat_bufsz(...) ((void)0)
-+#define drv_dpmaif_dl_set_ao_frag_check_thres(...) ((void)0)
-+#define spin_lock_irqsave(lock, flags) ((flags) = 0)
-+#define spin_unlock_irqrestore(lock, flags) ((void)(flags))
-+#define mutex_trylock(lock) 1
-+#define mutex_unlock(lock) ((void)0)
-+#define READ_ONCE(x) (x)
-+#define rg_med_unchanged(link) true
-+#define rg_med_arm(link) (arms++, (link)->state = RG_MED_ARMED, 0)
-+#define dpmaif_late_init(...) 0
-+#define med_enable_clocks() 0
-+#define ccci_read32(...) 0
-+#define INFRA_PROT_DPMAIF_BIT 0x400
-+#define ccci_write32(base, reg, val) ((void)(val))
-+#define drv_dpmaif_common_hw_init() ((void)0)
-+#define drv_dpmaif_intr_hw_init() 0
-+#define dpmaif_alloc_med_rx_buf(...) (fail_head ? DMA_MAPPING_ERR : 0)
-+#define dpmaif_alloc_med_rx_frag(...) (fail_frag ? LOW_MEMORY_BAT : 0)
-+#define drv_dpmaif_dl_add_frg_bat_cnt(...) 0
-+#define drv_dpmaif_dl_add_bat_cnt(...) 0
-+#define drv_dpmaif_dl_all_frg_queue_en(...) (enables++, 0)
-+#define drv_dpmaif_dl_all_queue_en(...) (enables++, 0)
-+#define dpmaif_tx_hw_init(q) ((void)(q))
-+#define drv_dpmaif_hw_init_done() ((void)0)
-+#define drv_dpmaif_clear_ip_busy() ((void)0)
-+#define dpmaif_enable_irq(ctrl) (irq++)
-+#define rg_med_send(link, stop) (ready++, 0)
-+
-+#include "med-init-driver.h"
-+
-+int main(int argc, char **argv)
-+{
-+	assert(argc == 2);
-+	const char *name = argv[1];
-+	int want = 0;
-+	if (!strncmp(name, "bat-", 4)) busy = BAT;
-+	else if (!strncmp(name, "pit-", 4)) busy = PIT;
-+	else if (!strncmp(name, "frag-before", 11) || !strncmp(name, "frag-after", 10)) busy = FRAG;
-+	else if (!strcmp(name, "head-map")) fail_head = true;
-+	else if (!strcmp(name, "frag-alloc")) fail_frag = true;
-+	else assert(!strcmp(name, "ready"));
-+
-+	if (busy >= 0) {
-+		after_write = strstr(name, "-after") != NULL;
-+		want = HW_REG_TIME_OUT;
-+	} else if (fail_head || fail_frag) {
-+		want = fail_head ? DMA_MAPPING_ERR : LOW_MEMORY_BAT;
-+	}
-+	ctrl.rxq[0].bat_req.bat_size_cnt = ctrl.rxq[0].bat_frag.bat_size_cnt = 8192;
-+	assert(med_transition(DPMAIF_HIF_ID, med_start_locked) == want);
-+	for (int i = 0; i < COMMANDS; i++)
-+		assert(commands[i] == (unsigned int)(busy < 0 || i < busy || (i == busy && after_write)));
-+	assert(reports == (unsigned int)(busy >= 0));
-+	if (!want) {
-+		assert(ready == 1 && enables == 2 && irq == 1 && ctrl.dpmaif_state == HIFDPMAIF_STATE_PWRON);
-+	} else {
-+		assert(!ready && !enables && !irq && !discarded && med_link.state == RG_MED_FAULT);
-+		assert(med_transition(DPMAIF_HIF_ID, med_start_locked) == want && arms == 1);
-+		assert(!ready && !discarded);
-+	}
-+}
---- /dev/null
-+++ b/tests/med_rx_fixture.c
-@@ -0,0 +1,381 @@
-+/* Host fixture. The injected C contains the actual MT6890 descriptor parser,
-+ * mapping, assembly, enqueue, refill, credit and verified-stop cleanup paths. */
-+#include <assert.h>
-+#include <stdbool.h>
-+#include <stdint.h>
-+#include <stdio.h>
-+#include <stdlib.h>
-+#include <string.h>
-+
-+typedef uint8_t u8;
-+typedef uint16_t u16;
-+typedef uint32_t u32;
-+typedef uint64_t dma_addr_t;
-+#define _DPMAIF_MED_SUPPORT_ 1
-+#define _DPMAIF_GEN98_CODA_ 1
-+#define HW_FRG_FEATURE_ENABLE 1
-+#define DPMAIF_RXQ_NUM 1
-+#define DPMAIF_DL_BAT_ENTRY_SIZE 8192
-+#define DPMAIF_HW_FRG_PKTBUF 1920
-+#define MEDHW_SSR1_HNAT_HOST_DEC 0xb4
-+#define DES_PT_MSG 1
-+#define DES_PT_PD 0
-+#define PKT_BUF_FRAG 1
-+#define DMA_FROM_DEVICE 1
-+#define CHECKSUM_NONE 0
-+#define GFP_KERNEL 1
-+#define GFP_ATOMIC 0
-+#define L1_CACHE_ALIGN(x) (x)
-+#define READ_ONCE(x) (x)
-+#define WRITE_ONCE(x, value) ((x) = (value))
-+#define unlikely(x) (x)
-+#define wmb() ((void)0)
-+#define dma_wmb() ((void)0)
-+#define TAG "rx"
-+#define KERN_ERR ""
-+#define DUMP_PREFIX_OFFSET 0
-+#define CCCI_DUMP_NORMAL 0
-+#define CCCI_DUMP_HISTORY 0
-+#define IN 0
-+#define spin_lock_irqsave(lock, flags) ((void)(lock), (flags) = 0)
-+#define spin_unlock_irqrestore(lock, flags) ((void)(lock), (void)(flags))
-+#define time_after_eq(a, b) ((a) >= (b))
-+#define NOTIFY_RX_PUSH(q) ((void)(q))
-+#define flush_work(work) ((void)(work))
-+#define ccci_md_get_dev_by_id(id) ((void *)0)
-+#define CCCI_ERROR_LOG quiet
-+#define CCCI_DEBUG_LOG quiet
-+#define CCCI_MEM_LOG_TAG quiet
-+#define CCCI_NORMAL_LOG quiet
-+#define CCCI_NOTICE_LOG quiet
-+#define CCCI_HISTORY_TAG_LOG quiet
-+#define CCCI_HISTORY_LOG quiet
-+#define ccci_util_mem_dump(...) ((void)0)
-+#define print_hex_dump(...) ((void)0)
-+static void pr_notice(const char *fmt, ...) {}
-+#define pr_err pr_notice
-+enum { ALL_CLEAR, LOW_MEMORY, ERROR_STOP, ONCE_MORE };
-+static void quiet(int id, const char *tag, const char *fmt, ...) {}
-+
-+struct page { unsigned char data[96]; bool released; };
-+struct sk_buff {
-+	_Alignas(8) unsigned char storage[128];
-+	unsigned char *head, *data;
-+	unsigned int tail, end, len, ip_summed, nr_frags, frag_size;
-+	struct page *frag;
-+	bool queued, freed, taken;
-+};
-+struct skb_list { unsigned int qlen, lock; };
-+struct ccci_skb_queue {
-+	struct skb_list skb_list;
-+	unsigned int enq_count, max_history, max_len;
-+};
-+struct lhif_header { u16 count; u8 flags, netif; };
-+struct ccci_header { u32 words[4]; };
-+#include "med-rx-types.h"
-+
-+struct dpmaif_rx_queue {
-+	void *pit_base;
-+	unsigned int pit_size_cnt, index, pit_rd_idx, pit_rel_rd_idx, pit_wr_idx;
-+	unsigned int pit_dp, med_messages, med_dropped, cur_chn_idx, check_sum;
-+	u16 med_refill[2];
-+	bool que_started, med_rx_fault;
-+	int skb_idx, dpmaif_rxq0_work;
-+	struct dpmaif_bat_request bat_req, bat_frag;
-+	struct ccci_skb_queue skb_list;
-+};
-+struct hif_dpmaif_ctrl {
-+	struct dpmaif_rx_queue rxq[1];
-+	unsigned int md_id, wakeup_src, traffic_info;
-+};
-+static struct hif_dpmaif_ctrl ctrl, *dpmaif_ctrl = &ctrl;
-+static unsigned long jiffies;
-+static void ccci_md_add_log_history(void *ctx, int dir, int q, struct ccci_header *hdr, int drop) {}
-+static void dpmaif_dump_rxq_remain(void *ctx, int n, int v) {}
-+static void dpmaif_dump_partial_pit_nat(struct dpmaif_rx_queue *rxq, unsigned int pos) {}
-+static int atomic_cmpxchg(unsigned int *val, int from, int to)
-+{
-+	unsigned int old = *val;
-+	if (old == (unsigned int)from) *val = to;
-+	return old;
-+}
-+
-+static struct sk_buff skbs[8], *original;
-+static struct page pages[8];
-+static unsigned int nskbs, npages, unmaps[2], recycles[2], host_dec, hook_calls;
-+static bool oom[2], fifo_timeout, pit_timeout, use_hook, hook_takes;
-+static unsigned int producer, pit_writes, returned, host_rd = 5779;
-+struct mapping { unsigned int len, type; bool live; };
-+static struct mapping maps[16];
-+static unsigned int nmaps;
-+static dma_addr_t map_buffer(unsigned int len, unsigned int type)
-+{
-+	assert(nmaps + 1 < sizeof(maps) / sizeof(maps[0]));
-+	maps[++nmaps] = (struct mapping){len, type, true};
-+	return nmaps * 256;
-+}
-+static void unmap(dma_addr_t bus, unsigned int len, unsigned int type)
-+{
-+	struct mapping *m = &maps[bus / 256];
-+	assert(bus && bus % 256 == 0 && bus / 256 <= nmaps);
-+	assert(m->live && m->type == type && m->len == len);
-+	m->live = false;
-+	unmaps[type]++;
-+}
-+#define dma_map_single(dev, ptr, len, dir) map_buffer(len, 0)
-+#define dma_map_page(dev, pg, off, len, dir) map_buffer(len, 1)
-+#define dma_unmap_single(dev, bus, len, dir) unmap(bus, len, 0)
-+#define dma_unmap_page(dev, bus, len, dir) unmap(bus, len, 1)
-+#define dma_mapping_error(dev, addr) (!(addr))
-+
-+static struct sk_buff *__dev_alloc_skb(unsigned int len, int flags)
-+{
-+	if (oom[0]) return NULL;
-+	assert(nskbs < sizeof(skbs) / sizeof(skbs[0]) && len <= 96);
-+	struct sk_buff *s = &skbs[nskbs++];
-+	s->head = s->storage;
-+	s->data = s->head + 32;
-+	s->tail = 32;
-+	s->end = 32 + len;
-+	return s;
-+}
-+static void *netdev_alloc_frag(unsigned int len)
-+{
-+	if (oom[1]) return NULL;
-+	assert(npages < sizeof(pages) / sizeof(pages[0]) && len <= sizeof(pages[0].data));
-+	return pages[npages++].data;
-+}
-+#define virt_to_head_page(ptr) ((struct page *)(ptr))
-+#define page_address(pg) ((void *)(pg)->data)
-+#define skb_data_size(s) ((s)->end - (unsigned int)((s)->data - (s)->head))
-+#define skb_reset_tail_pointer(s) ((s)->tail = (s)->data - (s)->head)
-+#define skb_shinfo(s) (s)
-+static void put_page(struct page *p) { assert(!p->released); p->released = true; }
-+static void ccci_free_skb(struct sk_buff *s)
-+{
-+	assert(!s->freed && !s->queued && !s->taken);
-+	s->freed = true;
-+	if (s->frag) put_page(s->frag);
-+}
-+#define dev_kfree_skb_any ccci_free_skb
-+static void skb_reserve(struct sk_buff *s, int n) { s->data += n; s->tail += n; }
-+static void skb_put(struct sk_buff *s, unsigned int n) { s->tail += n; s->len += n; }
-+static void *skb_push(struct sk_buff *s, unsigned int n)
-+{
-+	assert(!s->taken && s->data >= s->head + n);
-+	s->len += n;
-+	s->data -= n;
-+	return s->data;
-+}
-+static void skb_add_rx_frag(struct sk_buff *s, unsigned int n, struct page *p,
-+			    unsigned int off, unsigned int len, unsigned int alloc)
-+{
-+	assert(!s->nr_frags && n == 0 && !off && len <= alloc && !p->released);
-+	s->nr_frags++;
-+	s->frag = p;
-+	s->frag_size = len;
-+	s->len += len;
-+}
-+static void __skb_queue_tail(struct skb_list *list, struct sk_buff *s)
-+{
-+	assert(!s->queued && !s->freed && !s->taken);
-+	s->queued = true;
-+	list->qlen++;
-+}
-+static void credit(unsigned int reg, unsigned int value)
-+{
-+	assert(reg == MEDHW_SSR1_HNAT_HOST_DEC && value == 0x80000001);
-+	host_dec++;
-+	host_rd = (host_rd + 1) % 5780;
-+}
-+#define DPMA_WRITE_MED_SSR1(reg, value) credit(reg, value)
-+#ifdef CONFIG_HW_NAT
-+int (*ppe_hook_rx_modem)(struct sk_buff *, u8, u8);
-+static int vendor_rx(struct sk_buff *skb, u8 drop, u8 chan)
-+{
-+	assert(skb == original && !skb->queued && !skb->freed);
-+	assert(drop == ctrl.rxq[0].pit_dp && chan == (drop ? 255 : 3));
-+	hook_calls++;
-+	credit(MEDHW_SSR1_HNAT_HOST_DEC, 0x80000001);
-+	if (hook_takes) {
-+		assert(!drop);
-+		skb->taken = true;
-+		return 0;
-+	}
-+	return 1;
-+}
-+#endif
-+static unsigned int drv_dpmaif_dl_get_med_wridx(unsigned int queue) { return producer; }
-+static int drv_dpamif_med_dl_pit_nat_release(unsigned int n)
-+{
-+	pit_writes++;
-+	if (pit_timeout) return HW_REG_TIME_OUT;
-+	returned += n;
-+	return 0;
-+}
-+static int drv_dpamif_med_bat_recycle_cmd(bool frag, unsigned int bid, unsigned int n)
-+{
-+	struct dpmaif_bat_request *r = frag ? &ctrl.rxq[0].bat_frag : &ctrl.rxq[0].bat_req;
-+	struct dpmaif_bat_t *table = r->bat_base;
-+	assert(n == 1 && !bid && maps[table[bid].p_buffer_addr / 256].live);
-+	recycles[frag]++;
-+	return fifo_timeout ? HW_REG_TIME_OUT : 0;
-+}
-+
-+#include "med-rx-driver.h"
-+
-+static struct dpmaifq_normal_pit ring[8];
-+static struct dpmaif_bat_t bats[2][4];
-+static struct dpmaif_bat_skb_t heads[4];
-+static struct dpmaif_bat_page_t frags[4];
-+static struct dpmaif_rx_queue *q = &ctrl.rxq[0];
-+
-+static void prepare(bool drop, bool fragment)
-+{
-+	q->pit_base = ring;
-+	q->pit_size_cnt = 8;
-+	q->pit_rd_idx = q->pit_rel_rd_idx = 6;
-+	q->skb_idx = -1;
-+	q->que_started = true;
-+	q->skb_list.max_len = 4;
-+	q->bat_req = (struct dpmaif_bat_request){.bat_base = bats[0], .bat_size_cnt = 4,
-+		.bat_skb_ptr = heads, .pkt_buf_sz = 64};
-+	q->bat_frag = (struct dpmaif_bat_request){.bat_base = bats[1], .bat_size_cnt = 4,
-+		.bat_skb_ptr = frags, .pkt_buf_sz = 64};
-+	assert(dpmaif_alloc_med_rx_buf(&q->bat_req, 0, 1, 0, 1) == 0);
-+	original = heads[0].skb;
-+	memcpy(original->data, "head", 4);
-+	struct dpmaifq_msg_pit msg = {.packet_type = DES_PT_MSG, .channel_id = 3, .dp = drop};
-+	_Static_assert(sizeof(msg) == 16 && sizeof(ring[0]) == 16, "Gen98 PIT");
-+	memcpy(&ring[6], &msg, sizeof(msg));
-+	ring[7] = (struct dpmaifq_normal_pit){.data_len = 4, .p_data_addr = heads[0].data_phy_addr,
-+		.c_bit = fragment};
-+	producer = 0;
-+	if (fragment) {
-+		assert(dpmaif_alloc_med_rx_frag(&q->bat_frag, 0, 1, 0, 1) == 0);
-+		memcpy(frags[0].page->data, "tail", 4);
-+		ring[0] = (struct dpmaifq_normal_pit){.buffer_type = PKT_BUF_FRAG, .data_len = 4,
-+			.p_data_addr = frags[0].data_phy_addr};
-+		producer = 1;
-+	}
-+}
-+static int collect(void) { return dpmaif_rx_med_data_collect(&ctrl, 0, 8, 1); }
-+static void consumed(bool drop, bool fragment)
-+{
-+	assert(host_dec == 1 && host_rd == 0 && hook_calls == (unsigned int)use_hook);
-+	bool queued = !drop && !hook_takes;
-+	assert(original->queued == queued && original->freed == drop && original->taken == hook_takes);
-+	assert(q->med_dropped == (unsigned int)drop);
-+	unsigned int prefix = queued ? sizeof(struct lhif_header) : 0;
-+	assert(original->len == prefix + (fragment ? 8 : 4));
-+	assert(!memcmp(original->data + prefix, "head", 4));
-+	if (queued) assert(((struct lhif_header *)original->data)->netif == 3);
-+	if (fragment) {
-+		assert(original->nr_frags == 1 && original->frag_size == 4);
-+		assert(!memcmp(original->frag->data, "tail", 4));
-+	}
-+	assert(unmaps[0] == 1 && unmaps[1] == (unsigned int)fragment);
-+	assert(q->pit_rd_idx == producer && q->pit_rel_rd_idx == producer);
-+	assert(returned == (fragment ? 3U : 2U));
-+}
-+
-+int main(int argc, char **argv)
-+{
-+	assert(argc == 3);
-+	const char *name = argv[1];
-+	use_hook = atoi(argv[2]);
-+	hook_takes = !strncmp(name, "taken", 5);
-+	assert(!hook_takes || use_hook);
-+#ifdef CONFIG_HW_NAT
-+	ppe_hook_rx_modem = use_hook ? vendor_rx : NULL;
-+#else
-+	assert(!use_hook);
-+#endif
-+	bool drop = !strcmp(name, "drop") || !strcmp(name, "drop-refill");
-+	bool fragment = !strcmp(name, "frag-refill") || !strcmp(name, "split") ||
-+			!strcmp(name, "stop-partial");
-+	prepare(drop, fragment);
-+	if (!strcmp(name, "pit-credit")) {
-+		q->pit_rel_rd_idx = 6; q->pit_rd_idx = 0; q->pit_wr_idx = 2;
-+		assert(dpmaifq_rel_rx_med_pit_entry(q, 3) == DATA_CHECK_FAIL);
-+		assert(!pit_writes && q->pit_rel_rd_idx == 6);
-+		assert(!dpmaifq_rel_rx_med_pit_entry(q, 2) && q->pit_rel_rd_idx == 0);
-+		assert(dpmaifq_rel_rx_med_pit_entry(q, 1) == DATA_CHECK_FAIL && pit_writes == 1);
-+		return 0;
-+	}
-+	if (!strcmp(name, "invalid-producer") || !strcmp(name, "producer-at-end")) {
-+		producer = !strcmp(name, "producer-at-end") ? q->pit_size_cnt : 0x10001;
-+		assert(collect() == ERROR_STOP && !pit_writes && !unmaps[0]);
-+		return 0;
-+	}
-+	if (!strcmp(name, "bad-packet")) {
-+		ring[7].h_bid = 1;
-+		assert(collect() == ERROR_STOP && !unmaps[0] && !host_dec);
-+		assert(q->pit_rd_idx == 7 && q->pit_rel_rd_idx == 7 && returned == 1);
-+		return 0;
-+	}
-+	if (!strcmp(name, "prefix-timeout")) {
-+		q->skb_list.skb_list.qlen = q->skb_list.max_len;
-+		pit_timeout = true;
-+		assert(collect() == ERROR_STOP && !unmaps[0] && !host_dec);
-+		assert(q->pit_rd_idx == 7 && q->pit_rel_rd_idx == 6 && pit_writes == 1);
-+		q->skb_list.skb_list.qlen = 0;
-+		pit_timeout = false;
-+		assert(collect() == ERROR_STOP && pit_writes == 1);
-+		return 0;
-+	}
-+	if (!strcmp(name, "pit-timeout")) {
-+		pit_timeout = true; oom[0] = true;
-+		assert(collect() == ERROR_STOP && q->pit_rel_rd_idx == 6 && pit_writes == 1);
-+		pit_timeout = false; oom[0] = false;
-+		assert(collect() == ERROR_STOP && pit_writes == 1 && unmaps[0] == 1);
-+		return 0;
-+	}
-+	if (!strcmp(name, "fifo-timeout")) {
-+		fifo_timeout = true;
-+		assert(collect() == ERROR_STOP);
-+		consumed(drop, fragment);
-+		assert(recycles[0] == 1);
-+		fifo_timeout = false;
-+		assert(collect() == ERROR_STOP && recycles[0] == 1 && nskbs == 2);
-+		return 0;
-+	}
-+	if (!strcmp(name, "list-full")) {
-+		q->skb_list.skb_list.qlen = q->skb_list.max_len;
-+		assert(collect() == LOW_MEMORY);
-+		assert(q->pit_rd_idx == 7 && q->pit_rel_rd_idx == 7 && returned == 1);
-+		assert(!host_dec && !unmaps[0] && !original->queued && !original->freed);
-+		q->skb_list.skb_list.qlen = 0;
-+	}
-+	if (!strcmp(name, "split") || !strcmp(name, "stop-partial")) {
-+		producer = 0;
-+		assert(collect() == ALL_CLEAR && !host_dec && !frags[0].page->released);
-+		assert(unmaps[0] == 1 && !unmaps[1] && !original->queued);
-+		if (!strcmp(name, "stop-partial")) {
-+			assert(dpmaif_stop_rxq(q) == 0);
-+			assert(original->freed && unmaps[0] == 1 && unmaps[1] == 1);
-+			return 0;
-+		}
-+		producer = 1;
-+	}
-+	if (strstr(name, "refill")) {
-+		oom[0] = true;
-+		oom[1] = fragment;
-+		assert(collect() == LOW_MEMORY);
-+		consumed(drop, fragment);
-+		assert(!recycles[0] && !recycles[1]);
-+		if (fragment) {
-+			oom[1] = false;
-+			assert(collect() == LOW_MEMORY);
-+			consumed(drop, fragment);
-+			assert(recycles[1] == 1 && !recycles[0]);
-+		}
-+		oom[0] = false;
-+	}
-+	assert(collect() == ALL_CLEAR);
-+	consumed(drop, fragment);
-+	assert(recycles[0] == 1 && recycles[1] == (unsigned int)fragment);
-+	assert(heads[0].skb != original && maps[heads[0].data_phy_addr / 256].live);
-+	assert(collect() == ALL_CLEAR && host_dec == 1 && recycles[0] == 1);
-+	return 0;
-+}
+ 	enable_irq(box->irq);
+ 	goto out;
+ release:
+@@ -2893,7 +2996,7 @@
+ 	if (!owner || smp_load_acquire(&med_link.owner) != owner)
+ 		return -ENODEV;
+ 	spin_lock_irqsave(&med_link.lock, flags);
+-	med_link.state = RG_MED_FAULT;
++	rg_med_poison(&med_link);
+ 	spin_unlock_irqrestore(&med_link.lock, flags);
+ 	wake_up_all(&med_ready_wait);
+ 	blocking_notifier_call_chain(&med_faults, SCP_EVENT_STOP_BY_WDT, NULL);

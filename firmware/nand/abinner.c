@@ -230,17 +230,19 @@ static int tree_ok(const void *dt, unsigned size, const struct ab_release *relea
         return 0;
     const char *keys[] = {"rg500l,action", "rg500l,kernel-sha256", "rg500l,root-sha256",
                           "rg500l,root-lebs", "rg500l,data-lebs",
-                          "rg500l,release", "rg500l,preinit-sha256"};
+                          "rg500l,release", "rg500l,preinit-sha256", "rg500l,med-resident"};
     char r[12], d[12], identity[64];
     snprintf(identity, sizeof(identity), "%u\n%s\n%c\n", release->serial, release->batch,
              slot ? 'b' : 'a');
     snprintf(r, sizeof(r), "%u", s->root_lebs);
     snprintf(d, sizeof(d), "%u", s->data_lebs);
     const char *values[] = {slot ? "ab-b" : "ab-a", s->kernel, s->root_sha256, r, d,
-                            identity, s->preinit};
+                            identity, s->preinit, NULL};
     const char *selector = slot ? "rg500l,ab-b" : "rg500l,ab-a", *empty = NULL;
     int nand = fdt_path_offset(dt, "/nfi@11005000/nand@0");
-    return properties(dt, fdt_path_offset(dt, "/chosen"), keys, values, 7) &&
+    /* Release 39 introduces PID1-admitted, persistent MED; older releases stay direct. */
+    unsigned count = release->serial >= 39 ? 8 : 7;
+    return properties(dt, fdt_path_offset(dt, "/chosen"), keys, values, count) &&
         properties(dt, nand, &selector, &empty, 1) && partitions_ok(dt, nand, slot);
 }
 

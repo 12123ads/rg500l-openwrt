@@ -10,8 +10,10 @@ slot=${RG_SLOT:-a}
 case "$slot" in a|b) ;; *) echo "RG_SLOT must be a or b" >&2; exit 2;; esac
 pcie_port=${RG_PCIE_PORT:-}
 case "$pcie_port" in ''|[0-3]) ;; *) echo "RG_PCIE_PORT must be empty or a single port 0-3" >&2; exit 2;; esac
-serial=${RG_SERIAL:-12}
+serial=${RG_SERIAL:-39}
 case "$serial" in ''|0*|*[!0-9]*) echo "RG_SERIAL must be a v2 serial" >&2; exit 2;; esac
+usb_speed=${RG_USB_MAXIMUM_SPEED:-high-speed}
+case "$usb_speed" in high-speed|super-speed) ;; *) echo "RG_USB_MAXIMUM_SPEED must be high-speed or super-speed" >&2; exit 2;; esac
 tree=$PWD/work/firmware/openwrt
 platform=$tree/target/linux/mediatek
 board=$platform/mt6890
@@ -29,6 +31,9 @@ mkdir -p "$board/patches-6.18" "$drivers/clk/mediatek" "$drivers/pmdomain/mediat
     "$drivers/mtd/nand/raw" "$board/files/include/dt-bindings/clock"
 cp kernel/rg500l.dts kernel/*.dtsi "$board/dts/"
 printf '\n/include/ "controls.dtsi"\n/include/ "ports.dtsi"\n' >> "$board/dts/rg500l.dts"
+if [[ $usb_speed == super-speed ]]; then
+    printf '/include/ "mt6890-usb3.dtsi"\n' >> "$board/dts/rg500l.dts"
+fi
 if [[ -n $pcie_port ]]; then
     printf '/include/ "ports-pcie%s.dtsi"\n' "$pcie_port" >> "$board/dts/rg500l.dts"
     install -Dm700 firmware/target/pcie-trial.sh "$tree/files/usr/sbin/rg-pcie-trial"
@@ -37,7 +42,7 @@ else
 fi
 cp -a kernel/src/. "$board/files/"
 install -d "$drivers/soc/mediatek/rg500l-thermal"
-cp firmware/pmif/{Makefile,board.h,soc.h,lvts-v5.h,frequency.h,interrupts.h,snapshot.h,once.h,ntc.h,rg500l-{soc,freq,pmif,ntc}.c} \
+cp firmware/pmif/{Makefile,board.h,soc.h,lvts-v5.h,frequency.h,interrupts.h,snapshot.h,once.h,ntc.h,leds.h,md-rails.h,usb-rail.h,rg500l-{soc,freq,pmif,ntc}.c} \
     "$drivers/soc/mediatek/rg500l-thermal/"
 # The factory kernel read this unit's 12-byte MT6330 temperature cell.
 # Its 16-byte LK device identity precedes the cell in the firmware record.
@@ -68,6 +73,10 @@ ln -sfn ../init.d/rg-panel "$tree/files/etc/rc.d/S97rg-panel"
 patch -s --batch --fuzz=0 -o "$tree/files/etc/init.d/sysfixtime" \
     "$tree/package/base-files/files/etc/init.d/sysfixtime" < firmware/target/mt6330-sysfixtime.patch
 chmod 755 "$tree/files/etc/init.d/sysfixtime"
+install -d "$tree/files/sbin"
+patch -s --batch --fuzz=0 -o "$tree/files/sbin/sysupgrade" \
+    "$tree/package/base-files/files/sbin/sysupgrade" < firmware/target/sysupgrade-backup-umask.patch
+chmod 755 "$tree/files/sbin/sysupgrade"
 # The standalone frontend builds from its source package. Keep host dependency
 # directories out of the generated checkout, as for a linked OpenWrt feed.
 for pkg in firmware/packages/*; do
@@ -88,6 +97,21 @@ upnp_view=www/luci-static/resources/view/upnp/upnp.js
 mkdir -p "$tree/files/${upnp_view%/*}"
 patch -s --batch --fuzz=0 -o "$tree/files/$upnp_view" \
     "work/firmware/luci/applications/luci-app-upnp/htdocs/${upnp_view#www/}" < firmware/target/luci-upnp-private.patch
+# The overview keeps only the root and tmp figures; per-mount rows repeat
+# storage already shown by the board page and other mounts as raw devices.
+storage_view=www/luci-static/resources/view/status/include/25_storage.js
+mkdir -p "$tree/files/${storage_view%/*}"
+patch -s --batch --fuzz=0 -o "$tree/files/$storage_view" \
+    "work/firmware/luci/modules/luci-mod-status/htdocs/${storage_view#www/}" < firmware/target/luci-storage-overview.patch
+chmod 0644 "$tree/files/$storage_view"
+for service in dnsmasq odhcpd; do
+    pkg_dir="$tree/package/network/services/$service"
+    patch -s --batch --fuzz=0 -o "$pkg_dir/files/rg500l-$service.init" \
+        "$pkg_dir/files/$service.init" < "firmware/target/$service-usb-sharing.patch"
+    sed -i "s|\./files/$service.init |./files/rg500l-$service.init |" "$pkg_dir/Makefile"
+done
+sed -i 's/^PKG_RELEASE:=21$/PKG_RELEASE:=22/' "$tree/package/network/services/dnsmasq/Makefile"
+sed -i 's/^PKG_RELEASE:=2$/PKG_RELEASE:=3/' "$tree/package/network/services/odhcpd/Makefile"
 install -Dm644 firmware/target/fw4-usb-sharing.patch "$tree/package/network/config/firewall4/patches/980-rg-usb-sharing.patch"
 install -Dm644 firmware/target/fw4-ratelimit.patch "$tree/package/network/config/firewall4/patches/981-rg-ratelimit.patch"
 sed -i '/^PKG_NAME:=firewall4$/{n;s/^PKG_RELEASE:=[12]$/PKG_RELEASE:=3/;}' "$tree/package/network/config/firewall4/Makefile"
@@ -104,6 +128,12 @@ awk '/^--- a\/drivers\/net\/ethernet\/mediatek\/Makefile$/{mac=1}
      mac {print > ethernet; next} {print > soc}' \
     ethernet="$board/ethernet.patch" soc="$board/patches-6.18/982-rg500l-net.patch" \
     kernel/patches/982-rg500l-net.patch
+# Ethernet is restored after kernel patching; apply MED after the board/PPE delta.
+awk '/^--- a\/drivers\/net\/ethernet\/mediatek\//{ethernet=1}
+     /^--- a\// && !/^--- a\/drivers\/net\/ethernet\/mediatek\//{ethernet=0}
+     ethernet {print > eth; next} {print > soc}' \
+    eth="$board/med-ethernet.patch" soc="$board/patches-6.18/986-med.patch" \
+    kernel/patches/986-med.patch
 cp -a firmware/target/base-files "$board/"
 # OpenWrt uses the first compatible for board identification.
 sed -i 's/"mediatek,evb6890v1_64_cpe", "mediatek,mt6890", "cyber,rg500l-eu-aa"/"cyber,rg500l-eu-aa", "mediatek,evb6890v1_64_cpe", "mediatek,mt6890"/' "$board/dts/phy13.dtsi"

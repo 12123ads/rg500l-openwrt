@@ -91,6 +91,9 @@
 #define _DPMAIF_GEN98_CODA_
 /* Data packets originate from or are destined for DPMAIF */
 #define DATA_PLANE_DPMAIF
+#ifdef CONFIG_RG500L_MED
+#define _DPMAIF_MED_SUPPORT_
+#endif
 //#ifdef CONFIG_MTK_TINYSYS_SCP_SUPPORT
 //#define FEATURE_SCP_CCCI_SUPPORT
 //#endif

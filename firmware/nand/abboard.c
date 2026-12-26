@@ -240,11 +240,11 @@ static int command_ok(char *s,unsigned b)
     return slots==1;
 }
 
-static void selectors(const char *path,const char *allowed)
+static void selectors(const char *path,const char *allowed,unsigned serial)
 {
     DIR *d=opendir(path);
     CHECK(d);
-    int found=0;
+    int found=0, med=0;
     for (;;) {
         errno=0;
         struct dirent *e=readdir(d);
@@ -254,13 +254,19 @@ static void selectors(const char *path,const char *allowed)
         if (allowed) {
             CHECK(!strcmp(key,allowed));
             found++;
+        } else if (!strcmp(key,"med-resident")) {
+            char file[PATH_MAX];
+            CHECK(serial>=39 && !med++);
+            int n=snprintf(file,sizeof(file),"%s%s",path,e->d_name);
+            CHECK(n>0 && (size_t)n<sizeof(file));
+            expect(file,"",0);
         } else {
             CHECK(!strcmp(key,"action") || !strcmp(key,"kernel-sha256") ||
                   !strcmp(key,"release") || !strcmp(key,"preinit-sha256") ||
                   !strcmp(key,"root-sha256") || !strcmp(key,"root-lebs") || !strcmp(key,"data-lebs"));
         }
     }
-    CHECK(!closedir(d) && found==(allowed!=NULL));
+    CHECK(!closedir(d) && found==(allowed!=NULL) && med==(!allowed && serial>=39));
 }
 
 static void live_read(struct ab_live *l)
@@ -283,8 +289,8 @@ static void live_read(struct ab_live *l)
     n=read_small(CHOSEN "rg500l,action",action,sizeof(action));
     CHECK(n==strlen(action)+1);
     CHECK(!strcmp(action,l->active?"ab-b":"ab-a"));
-    selectors(CHOSEN,NULL);
-    selectors(NAND,action);
+    selectors(CHOSEN,NULL,l->serial);
+    selectors(NAND,action,l->serial);
     snprintf(path,sizeof(path),NAND "rg500l,%s",action);
     expect(path,"",0);
     line("/proc/sys/kernel/random/boot_id",buf,sizeof(buf));

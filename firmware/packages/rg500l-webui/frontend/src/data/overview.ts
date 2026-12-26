@@ -88,17 +88,11 @@ export function present(snapshot: OverviewSnapshot | null, elapsed = 0) {
     aggregationKnown: typeof aggregation?.configured === 'boolean', aggregationActiveKnown: typeof aggregation?.active === 'boolean',
     signal: ['sinr', 'rsrq', 'rssi', 'rsrp'].map(measurement),
     ipv4: field(session, 'ipv4') || '—', ipv6: displayIPv6(field(session, 'ipv6')),
-    nr, qosContext, qci: finite(field(qos, 'qci')), ambrDown: finite(field(qos, 'ambr_downlink_mbps')), ambrUp: finite(field(qos, 'ambr_uplink_mbps')),
+    nr, qosContext, qci: finite(field(qos, 'qci')), qciLabel: 'QCI', qosVisible: false,
+    ambrDown: finite(field(qos, 'ambr_downlink_mbps')), ambrUp: finite(field(qos, 'ambr_uplink_mbps')),
     down, up, uplink: uplink?.kind === 'cellular' ? '蜂窝上行' : uplink?.kind === 'ethernet' ? '以太网上行' : uplink?.kind === 'other' ? uplink.interface : '未连接',
     identity, trafficInterface: uplink?.interface || '', trafficBoot: snapshot?.signal_boot_id || '',
     sample: { time: uplink?.kind === 'cellular' ? stamp - (envelope?.age_ms ?? 0) : stamp, down, up,
       key: `${identity}:${uplink?.kind === 'cellular' ? envelope?.revision : snapshot?.sequence}:${down === null}:${up === null}` } as RateSample,
   }
-}
-// Fixed piecewise scale requested for the overview. Values remain Mbps, with
-// 700+ visually capped; numeric labels always retain the actual measured rate.
-export function chartLevel(bps: number): number {
-  const scale = [0, 15, 50, 300, 450, 700], value = Math.max(0, bps / 1e6)
-  for (let i = 1; i < scale.length; i++) if (value <= scale[i]) return (i - 1 + (value - scale[i-1]) / (scale[i] - scale[i-1])) / 5
-  return 1
 }

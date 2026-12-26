@@ -68,8 +68,9 @@ def release_addons(output):
         return {p["name"]: p["version"] for p in json.loads(subprocess.check_output(args))}
 
     installed = versions([*base, *query, "--from", "installed", "*"])
-    targets = ["luci-theme-argon", "luci-i18n-argon-config-zh-cn", "luci-theme-glass",
-               "luci-i18n-glass-zh-cn", "ttyd", "luci-app-ttyd", "luci-i18n-ttyd-zh-cn",
+    targets = ["luci-theme-argon", "luci-i18n-argon-config-zh-cn", "netbird", "wget-ssl",
+               "mihomo-meta", "luci-app-nikki", "luci-i18n-nikki-zh-cn",
+               "ttyd", "luci-app-ttyd", "luci-i18n-ttyd-zh-cn",
                "librespeed-cli", "librespeed-common", "luci-app-librespeed", "librespeed-go"]
     if "rg500l-webui" not in installed:
         targets.append("rg500l-webui")

@@ -434,6 +434,11 @@ else {
 	skb->tstamp = 0;
 	netif_time = sched_clock();
 #endif
+	/* Only a translated MED packet can carry the checked MSG result. */
+#ifdef CONFIG_RG500L_MED
+	if (port->hif_id != DPMAIF_HIF_ID || skb->ip_summed != CHECKSUM_UNNECESSARY)
+#endif
+		skb->ip_summed = CHECKSUM_NONE;
 	ccmni_ops.rx_callback(port->md_id, GET_CCMNI_IDX(port), skb, NULL);
 
 #ifdef CCCI_SKB_TRACE

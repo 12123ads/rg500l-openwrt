@@ -4,10 +4,14 @@ import { t } from '../i18n'
 import type { SpeedSample } from '../composables/useSpeedtest'
 const props=defineProps<{samples:SpeedSample[];seconds:number}>()
 const scale=computed(()=>Math.max(100,...props.samples.map(s=>s.mbps))*1.1)
+// The LAN test runs for `seconds`; the internet run reports elapsed since it
+// started, so the axis follows the samples instead of pinning the curve at the
+// right edge once the LAN duration is passed.
+const span=computed(()=>Math.max(props.seconds,...props.samples.map(s=>s.t)))
 function path(phase:string) {
   const samples=props.samples.filter(s=>s.phase===phase)
   let smooth=0
-  const points=samples.map((s,i)=>{smooth=i? smooth*.45+s.mbps*.55:s.mbps;return [8+Math.min(1,s.t/props.seconds)*584,112-Math.min(1,smooth/scale.value)*104]})
+  const points=samples.map((s,i)=>{smooth=i? smooth*.45+s.mbps*.55:s.mbps;return [8+Math.min(1,s.t/span.value)*584,112-Math.min(1,smooth/scale.value)*104]})
   if(!points.length)return ''
   // Midpoint quadratic interpolation softens visual noise without changing measured results.
   let d=`M${points[0][0]} ${points[0][1]}`

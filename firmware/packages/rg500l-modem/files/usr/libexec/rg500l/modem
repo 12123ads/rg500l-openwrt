@@ -84,19 +84,40 @@ watch)
 	# healthy sample that differs from the previous one (first boot, modem or
 	# service restart, in-gap recovery) is a new epoch.
 	last=
+	last_fsd=
+	old_clients=
 	flight_generation=
 	while :; do
 		stopping && exit 0
-		if [ "$(boot)" = md1:4 ]; then
+		fsd=$(pidof ccci_fsd 2>/dev/null) || fsd=
+		if [ "$(boot)" = md1:4 ] && [ -n "$fsd" ]; then
+			# fsd exits on MD STOP; surviving clients retain the old modem session.
+			if [ -n "$last_fsd" ] && [ "$fsd" != "$last_fsd" ]; then
+				stopping && exit 0
+				publish services || exit 1
+				last=
+				flight_generation=
+				old_clients=$(pidof ql_netd ql_ril_service 2>/dev/null) || old_clients=
+				for pid in $old_clients; do
+					kill -TERM "$pid" 2>/dev/null || :
+				done
+			fi
+			last_fsd=$fsd
 			healthy=1
 			for svc in ccci_fsd mtk_netagent ql_netd ql_ril_service atcid; do
-				pidof "$svc" >/dev/null 2>&1 || { healthy=0; break; }
+				pids=$(pidof "$svc" 2>/dev/null) || { healthy=0; break; }
+				for pid in $pids; do
+					for old in $old_clients; do
+						[ "$pid" != "$old" ] || healthy=0
+					done
+				done
 			done
 		else
 			healthy=0
 		fi
 		state=$(cat "$work/modem" 2>/dev/null)
 		if [ "$healthy" = 1 ]; then
+			old_clients=
 			sig=
 			for svc in ccci_fsd ccci_mdinit mtk_netagent ql_netd ql_ril_service atcid; do
 				sig="$sig $(pidof "$svc" 2>/dev/null || echo -)"

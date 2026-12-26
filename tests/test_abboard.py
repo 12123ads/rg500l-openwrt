@@ -34,8 +34,31 @@ class Board(unittest.TestCase):
             main.write_text(r"""
 #include "abboard.c"
 #include <assert.h>
+static void check_selectors(unsigned serial,int success)
+{
+    pid_t pid=fork();
+    assert(pid>=0);
+    if (!pid) { selectors("chosen/",NULL,serial); _exit(0); }
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFEXITED(status));
+    assert((WEXITSTATUS(status)==0)==success);
+}
 int main(void)
 {
+    assert(!mkdir("chosen",0700));
+    check_selectors(38,1);
+    check_selectors(39,0);
+    int marker=open("chosen/rg500l,med-resident",O_WRONLY|O_CREAT|O_EXCL,0600);
+    assert(marker>=0 && !close(marker));
+    check_selectors(39,1);
+    check_selectors(38,0);
+    marker=open("chosen/rg500l,med-trial",O_WRONLY|O_CREAT|O_EXCL,0600);
+    assert(marker>=0 && !close(marker));
+    check_selectors(39,0);
+    assert(!unlink("chosen/rg500l,med-trial"));
+    marker=open("chosen/rg500l,med-resident",O_WRONLY);
+    assert(marker>=0 && write(marker,"x",1)==1 && !close(marker));
+    check_selectors(39,0);
     unsigned char h[4][32]={{0,65,66,48,255,255,255,255,15,5,0,0,14,0,1,0}};
     for (int i=1;i<4;i++) memcpy(h[i],h[0],32);
     assert(record_ok(h,9,0));
@@ -114,4 +137,4 @@ int main(void)
                             "-L", usr / "lib", "-lmbedcrypto", "-o", binary],
                            env=env, check=True, timeout=60)
             self.assertEqual(binary.read_bytes()[18:20], b"\xb7\0")
-            subprocess.run(["qemu-aarch64", binary], check=True, timeout=10)
+            subprocess.run(["qemu-aarch64", binary], cwd=folder, check=True, timeout=10)

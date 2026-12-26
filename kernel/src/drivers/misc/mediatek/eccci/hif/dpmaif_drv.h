@@ -37,7 +37,9 @@ unsigned int drv_dpmaif_dl_idle_check(void);
 void drv_dpmaif_mask_ul_que_interrupt(unsigned char q_num);
 void drv_dpmaif_unmask_ul_interrupt(unsigned char q_num);
 unsigned int drv_dpmaif_ul_get_ridx(unsigned char q_num);
-int drv_dpmaif_ul_add_wcnt(unsigned char q_num, unsigned short drb_wcnt);
+struct rg_med_link;
+int drv_dpmaif_ul_add_wcnt(unsigned char q_num, unsigned short drb_wcnt,
+			  struct rg_med_link *link);
 /* isr part */
 #define drv_dpmaif_get_dl_isr_event() \
 	DPMA_READ_PD_MISC(DPMAIF_PD_AP_DL_L2TISAR0)
@@ -63,7 +65,7 @@ void drv_dpmaif_clear_ip_busy(void);
 int drv_dpmaif_intr_hw_init(void);
 /* init: rx init */
 int drv_dpmaif_dl_bat_init_done(unsigned char q_num, bool frg_en);
-void drv_dpmaif_dl_pit_init_done(unsigned char q_num);
+int drv_dpmaif_dl_pit_init_done(unsigned char q_num);
 void drv_dpmaif_dl_set_bat_base_addr(unsigned char q_num,
 	dma_addr_t base_addr);
 void drv_dpmaif_dl_set_bat_size(unsigned char q_num, unsigned int size);
@@ -132,6 +134,14 @@ void drv_dpmaif_md_hw_bus_remap(void);
 #if defined(_DPMAIF_GEN98_CODA_)
 void drv_dpmaif_sram_init(void);
 void drv_dpmaif_hw_init_done(void);
+#endif
+
+#if defined(_DPMAIF_MED_SUPPORT_)
+unsigned int drv_dpmaif_dl_get_med_wridx(unsigned char q_num);
+int drv_dpmaif_med_return_host(struct rg_med_link *link);
+int drv_dpamif_med_bat_recycle_cmd(struct rg_med_link *link, bool frag,
+				  unsigned int buf_idx, unsigned int len);
+int drv_dpamif_med_dl_pit_nat_release(struct rg_med_link *link, unsigned int pit_num);
 #endif
 
 #endif

@@ -21,6 +21,8 @@ while sleep 5; do
 	json_init
 	json_add_string sim "$sim"
 	json_add_string operator "$op"
+	format=$(echo "$radio" | awk -F, 'NF==4 && $2~/^[012]$/ {print $2}')
+	json_add_string format "$format"
 	json_add_string rat "$rat"
 	json_add_string csq "$strength"
 	json_add_int time "$(cut -d. -f1 /proc/uptime)"

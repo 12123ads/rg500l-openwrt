@@ -1,16 +1,27 @@
 #!/bin/sh
 case "$1:$2" in
-	list:) echo '{"status":{},"quota":{},"quota_calibrate":{"mode":"","period":"","revision":0,"used":"","confirm":false},"quota_resume":{"mode":"","period":"","revision":0,"confirm":false},"quota_retry":{"mode":"","period":"","revision":0,"confirm":false}}';;
+	list:) echo '{"status":{"summary":false},"quota":{},"quota_calibrate":{"mode":"","period":"","revision":0,"used":"","confirm":false},"quota_resume":{"mode":"","period":"","revision":0,"confirm":false},"quota_retry":{"mode":"","period":"","revision":0,"confirm":false}}';;
 	call:quota|call:quota_calibrate|call:quota_resume|call:quota_retry)
 		exec /usr/libexec/rg500l/quota "$2";;
 	call:status)
-		read -r input || :
+		summary=$(jsonfilter -e '@.summary' 2>/dev/null)
 		billing=$(uci -q get rg500l.stats.billing_day 2>/dev/null)
 		case "$billing" in ''|*[!0-9]*) billing=1;; esac
 		[ "$billing" -ge 1 ] && [ "$billing" -le 31 ] || billing=1
 		state=/tmp/rg-history/state
 		if [ -s "$state" ]; then
-			awk -v action=status -v now="$(cut -d. -f1 /proc/uptime)" -v billing="$billing" -f /usr/libexec/rg500l/history.awk "$state"
+			now=$(cut -d. -f1 /proc/uptime)
+			if [ "$summary" = true ]; then
+				# Both reopens address the same atomically published inode.
+				exec 3<"$state" || exit 1
+				# The final two decimal counters occupy at most 96 bytes
+				# at the end of the last row, even with a long CA report.
+				{ head -n1 /proc/self/fd/3; tail -c 256 /proc/self/fd/3 | tail -n1; } |
+					awk -v action=summary -v now="$now" -v billing="$billing" -f /usr/libexec/rg500l/history.awk
+			else
+				/usr/bin/ucode /usr/share/ucode/rg500l/history_rows.uc "$state" |
+					awk -v action=status -v now="$now" -v billing="$billing" -f /usr/libexec/rg500l/history.awk
+			fi
 		else
 			echo '{"ready":false,"persistent":false,"samples":[]}'
 		fi;;

@@ -13,4 +13,6 @@ stop_service() {
 
 service_triggers() {
 	procd_add_reload_trigger rg_panel
+	# Flight mode is committed in rg500l; other commits are harmless reads.
+	procd_add_reload_trigger rg500l
 }

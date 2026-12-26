@@ -60,7 +60,11 @@
 
 /* 2048*/ /* 256, 100pkts*2*10ms=2000*12B=>24k */
 #define DPMAIF_DL_PIT_ENTRY_SIZE  (DPMAIF_DL_BAT_ENTRY_SIZE * 2)
+#if defined(_DPMAIF_MED_SUPPORT_)
+#define DPMAIF_UL_DRB_ENTRY_SIZE  8400 /* from 512 */
+#else
 #define DPMAIF_UL_DRB_ENTRY_SIZE  2048 /* from 512 */
+#endif
 
 #if defined(MT6297) || defined(_DPMAIF_GEN98_CODA_)
 #define DPMAIF_DL_PIT_BYTE_SIZE   16
@@ -323,9 +327,21 @@ struct dpmaif_rx_queue {
 	struct work_struct dpmaif_rxq0_work;
 	spinlock_t rx_lock;
 	atomic_t rx_processing;
+#if defined(_DPMAIF_MED_SUPPORT_)
+	/*for med case, pit in rx_queue means pit_nat*/
+	atomic_t ipi_processing;
+	atomic_t should_ipi_re_process;
+	u32 med_messages, med_dropped;
+	/* The current PIT stays at pit_rd_idx until its FIFO2 completes.
+	 * A pending frag is already attached; a pending head already delivered.
+	 * Zero means no pending BID, otherwise the slot is BID + 1. */
+	u16 med_refill[2];
+	bool med_csum_verified;
+	bool med_rx_fault;
+#endif
 
 	unsigned int  cur_chn_idx:8;
-#if defined(_DPMAIF_GEN98_CODA_)
+#if defined(_DPMAIF_GEN98_CODA_) && !defined(_DPMAIF_MED_SUPPORT_)
 	unsigned int compact_rx:1;
 #endif
 	unsigned int check_sum:2;
@@ -447,6 +463,11 @@ struct hif_dpmaif_ctrl {
 	void __iomem *dpmaif_ao_dl_sram_base;
 	void __iomem *dpmaif_ao_ul_sram_base;
 
+#if defined(_DPMAIF_MED_SUPPORT_)
+	void __iomem *dpmaif_naddr_medhw_ssr1_base;  //BASE_NADDR_MEDHW_SSR1
+	void __iomem *dpmaif_naddr_medhw_bmp_base;	//BASE_NADDR_MEDHW_BMP
+#endif
+
 	unsigned int dpmaif_irq_id;
 	unsigned long dpmaif_irq_flags;
 	atomic_t dpmaif_irq_enabled;
@@ -468,7 +489,27 @@ struct hif_dpmaif_ctrl {
 	//@module stand alone }
 	struct platform_device *plat_dev; /* maybe: no need. */
 
+#if defined(_DPMAIF_MED_SUPPORT_)
+	struct wakeup_source   *rx_wakelock;
+#endif
+
 };
+
+#if defined(_DPMAIF_MED_SUPPORT_)
+/*notify medmcu*/
+enum CCCI_DPMAIF_NOTIFY_EVENT {
+	CCCI_DPMAIF_EVENT_READY = 0,
+	CCCI_DPMAIF_EVENT_STOP,
+};
+
+/* scp notify event*/
+enum SCP_NOTIFY_EVENT {
+	SCP_EVENT_READY = 0,
+	SCP_EVENT_STOP,
+	SCP_EVENT_STOP_ACK, /*ccci needs to receive*/
+	SCP_EVENT_STOP_BY_WDT,
+};
+#endif
 
 #ifndef CCCI_KMODULE_ENABLE
 static inline int ccci_dpma_hif_send_skb(unsigned char hif_id, int tx_qno,

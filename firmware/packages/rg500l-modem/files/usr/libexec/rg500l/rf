@@ -192,6 +192,12 @@ function execute() {
 
 let result = execute();
 if (guard) guard.close();
+// The AT lock is free now. A committed flight change has no procd event,
+// so tell the panel policy to reread the new state.
+if (result.saved === true && (method == 'flight_set' || method == 'restore')) {
+	let panel = fs.popen('/usr/libexec/rg-panel reload', 'r');
+	if (panel) panel.close();
+}
 printf('%J\n', result);
 // The readiness watcher can defer a contended lock. Every dispatched
 // operation, including a lost reply, consumes this readiness generation.

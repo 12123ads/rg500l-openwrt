@@ -9,8 +9,26 @@ const action = ARGV[0];
 if (action != 'install' && action != 'remove') die('Expected install or remove');
 const path = '/etc/config/uhttpd';
 const entry = 'rg500l-webui/index.html';
+const rules = '/usr/share/rg500l-webui/uhttpd.json';
 const raw = fs.readfile(path);
 if (raw == null) die('Could not read uhttpd configuration');
+
+// Both index_page and json_script accept a UCI list or a space-separated option.
+function setItem(u, option, item, first) {
+	let current = u.get('uhttpd', 'main', option);
+	let old = type(current) == 'array' ? current : map(match(current ?? '', /\S+/g) ?? [], word => word[0]);
+	let next = filter(old, value => value != item);
+	if (action == 'install') {
+		if (first) unshift(next, item);
+		else push(next, item);
+	}
+	if (join('\n', old) == join('\n', next)) return false;
+	let ok = length(next)
+		? u.set('uhttpd', 'main', option, type(current) == 'array' ? next : join(' ', next))
+		: u.delete('uhttpd', 'main', option);
+	if (!ok) die('Could not set uhttpd ' + option);
+	return true;
+}
 
 // As in the board configuration writer, work on the committed file without
 // importing another user's pending changes. Commit only if it is still current.
@@ -19,16 +37,10 @@ function update(tmp) {
 	if (fs.writefile(copy, raw) != length(raw)) die('Could not stage uhttpd configuration');
 	let u = cursor(tmp, tmp, '');
 	if (!u.load(copy) || u.get('uhttpd', 'main') != 'uhttpd') die('Missing uhttpd.main');
-	let current = u.get('uhttpd', 'main', 'index_page');
-	let old = type(current) == 'array' ? current : map(match(current ?? '', /\S+/g) ?? [], word => word[0]);
-	let pages = filter(old, page => page != entry);
-	if (action == 'install') unshift(pages, entry);
-	if (join('\n', old) == join('\n', pages)) return;
-
-	let changed = length(pages)
-		? u.set('uhttpd', 'main', 'index_page', type(current) == 'array' ? pages : join(' ', pages))
-		: u.delete('uhttpd', 'main', 'index_page');
-	if (!changed || !u.commit('uhttpd')) die('Could not set uhttpd index');
+	let indexChanged = setItem(u, 'index_page', entry, true);
+	let rulesChanged = setItem(u, 'json_script', rules, false);
+	if (!indexChanged && !rulesChanged) return;
+	if (!u.commit('uhttpd')) die('Could not commit uhttpd configuration');
 	let next = fs.readfile(copy);
 	if (next == null) die('Could not read updated uhttpd configuration');
 	let result = commitFile(path, raw, next);

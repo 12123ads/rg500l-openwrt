@@ -1,0 +1,52 @@
+--- a/etc/init.d/dnsmasq
++++ b/etc/init.d/dnsmasq
+@@ -531,6 +531,7 @@
+ 
+ dhcp_add() {
+ 	local cfg="$1"
++	local rg_usb_management=0
+ 	local dhcp6range="::"
+ 	local nettag
+ 	local tags
+@@ -588,6 +589,10 @@
+ 	config_get dhcpv6 "$cfg" dhcpv6 disabled
+ 
+ 	config_get ra "$cfg" ra
++	if [ "$cfg:$net" = "usb:usb" ] && [ -x /lib/rg500l/usb-management-only ] && /lib/rg500l/usb-management-only; then
++		rg_usb_management=1
++		ra=disabled
++	fi
+ 	config_get ra_management "$cfg" ra_management
+ 	config_get ra_preference "$cfg" ra_preference
+ 	config_get dns "$cfg" dns
+@@ -692,6 +697,10 @@
+ 
+ 	dhcp_option_add "$cfg" "$networkid" 0
+ 	dhcp_option_add "$cfg" "$networkid" 2
++	if [ "$rg_usb_management" = 1 ]; then
++		xappend "--dhcp-option=$networkid,3"
++		xappend "--dhcp-option=$networkid,6"
++	fi
+ }
+ 
+ dhcp_option_append() {
+@@ -699,6 +708,11 @@
+ 	local networkid="$2"
+ 	local force="$3"
+ 
++	if [ "${rg_usb_management:-0}" = 1 ]; then
++		case "${option%%,*}" in
++			3|6|option:router|option:dns-server|121|249|option:classless-static-route|option:ms-classless-static-route) return 0 ;;
++		esac
++	fi
+ 	xappend "--dhcp-option${force:+-force}=${networkid:+$networkid,}$option"
+ }
+ 
+@@ -1397,6 +1411,7 @@
+ 	local trigger_interfaces vrf_trigger interface
+ 
+ 	procd_add_reload_trigger "dhcp" "system"
++	[ ! -x /lib/rg500l/usb-management-only ] || procd_add_reload_trigger "firewall"
+ 
+ 	config_load dhcp
+ 	config_foreach add_interface_trigger dhcp

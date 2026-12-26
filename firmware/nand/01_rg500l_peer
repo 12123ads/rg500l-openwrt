@@ -1,0 +1,54 @@
+# Embedded preinit replaces 80_mount_root. PID1 has already mounted a fresh
+# RAM upper and removed the release maintenance entry points from that view.
+pi_preinit_no_failsafe=y
+
+rg_peer_pending() {
+    local first copy block attr value
+    for block in 0 1 2 3; do
+        copy="$(hexdump -v -s "$((block * 262144 + 2048))" -n 32 \
+            -e '32/1 "%02x"' /dev/mtd3ro)" || return 1
+        [ "${#copy}" = 64 ] || return 1
+        [ "$block" != 0 ] || first="$copy"
+        [ "$copy" = "$first" ] || return 1
+    done
+    [ "${first%????????????????????????????????}" = 00414230ffffffff0e0001000f060000 ] || return 1
+    for attr in ecc_failures corrected_bits bad_blocks; do
+        read -r value < "/sys/class/mtd/mtd3/$attr" && [ "$value" = 0 ] || return 1
+    done
+}
+
+rg_peer_begin() {
+    rg_peer_pending || return 1
+    awk '$2 == "/" && $3 == "overlay" { r++ }
+         $2 == "/rom" && $3 == "squashfs" && $4 ~ /(^|,)ro(,|$)/ { s++ }
+         $2 == "/overlay" && $3 == "tmpfs" { t++ }
+         $3 == "ubifs" { bad=1 } END { exit !(r==1 && s==1 && t==1 && !bad) }' \
+        /proc/mounts || return 1
+    [ ! -e /etc/rc.d/S99rg-ab ] && [ ! -L /etc/rc.d/S99rg-ab ] &&
+        [ ! -e /usr/sbin/rg-ab ] && [ ! -e /lib/rg500l/download-check ] &&
+        [ ! -e /sbin/mount_root ] && [ ! -e /tmp/rg500l-resident-state ] &&
+        cmp -s /overlay/deny /rom/lib/rg500l/download-check &&
+        cmp -s /overlay/deny /rom/usr/sbin/rg-ab || return 1
+    # Keep the signed release's MAC setup and management firewall. Identity
+    # and the modem supervisor below are isolated to this RAM view.
+    cat > /etc/init.d/rg-identity <<'RG_PEER_IDENTITY' || return 1
+@PEER_IDENTITY@
+RG_PEER_IDENTITY
+    chmod 0755 /etc/init.d/rg-identity || return 1
+    cat > /usr/libexec/rg500l/modem <<'RG_PEER_MODEM' || return 1
+@PEER_MODEM@
+RG_PEER_MODEM
+    sh -n /usr/libexec/rg500l/modem && chmod 0755 /usr/libexec/rg500l/modem || return 1
+    sed -i 's/^kernel\.panic=3$/kernel.panic=0/' /etc/sysctl.d/10-default.conf &&
+        grep -qx 'kernel\.panic=0' /etc/sysctl.d/10-default.conf || return 1
+    printf '%s\n' final-pending > /tmp/rg500l-med-peer
+}
+
+rg_peer_preinit() {
+    rg_peer_begin || {
+        echo 'RG-PEER rejected boot state; remove all power' > /dev/kmsg
+        # procd proceeds to normal init if the preinit shell exits.
+        while :; do kill -STOP "$$"; done
+    }
+}
+boot_hook_add preinit_main rg_peer_preinit

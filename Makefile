@@ -8,6 +8,8 @@ FW_JOBS ?= 12
 SOURCE_OUT ?= dist
 ADDONS ?= $(IMAGE).packages
 FW_SLOT ?= a
+RG_SERIAL ?= 39
+export RG_SERIAL
 SIM_KERNEL ?= $(CURDIR)/work/firmware/sim/ab256
 FW_TREE = work/firmware/openwrt
 # Keep snapshot revisions independent of the enclosing checkout and extraction times.
@@ -16,7 +18,7 @@ FW_ENV = SOURCE_DATE_EPOCH=1797201928 GIT_CEILING_DIRECTORIES="$(abspath work/fi
 export FW_JOBS
 
 .PHONY: all help firmware-prepare firmware-config firmware-build firmware-release
-.PHONY: firmware-qemu firmware-sim source test
+.PHONY: firmware-qemu firmware-sim source test check-size
 
 all: firmware-build
 
@@ -28,6 +30,7 @@ help:
 	  'make firmware-qemu                 Boot the native management image under QEMU' \
 	  'make firmware-sim OLD_OTA=... OLD_PIN=... OTA=... PIN=... PUBLIC=... BACKUP=... PRELOADER=... LAB=...' \
 	  'make test                          Run offline tests' \
+	  'make check-size                    Check staged source file sizes' \
 	  'make source [SOURCE_OUT=...]       Export sources and SHA-256' \
 	  'See firmware/INSTALL.md for the signed release inputs and image types.'
 
@@ -45,7 +48,7 @@ firmware-build: firmware-prepare
 
 firmware-release:
 	@test -d "$(BACKUP)" && test -s "$(PUBLIC)" && test -s "$(SECRET)" && [[ "$(SERIAL)" =~ ^[1-9][0-9]+$$ ]] && test -n "$(OTA)" && test -n "$(IMAGE)" || { echo 'See make help for required release inputs' >&2; exit 2; }
-	+$(MAKE) firmware-build
+	+$(MAKE) firmware-build RG_SERIAL="$(SERIAL)"
 	python3 -B -m firmware.abrelease build "$(BACKUP)" "$(PUBLIC)" "$(SECRET)" "$(OTA)" --serial "$(SERIAL)" $(RELEASE_OPTIONS)
 	python3 -B -m firmware.absysupgrade wrap "$(OTA)" "$(IMAGE)"
 	python3 -B -m firmware.absysupgrade verify "$(IMAGE)"
@@ -64,3 +67,6 @@ source:
 
 test:
 	python3 -m unittest discover -s tests -v
+
+check-size:
+	python3 -B .githooks/pre-commit

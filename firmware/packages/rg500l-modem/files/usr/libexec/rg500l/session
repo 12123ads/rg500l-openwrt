@@ -262,6 +262,18 @@ activate() {
 			proto_add_dns_server "$server"
 		done
 	fi
+	# A real activation CID binds subsequent QoS flows to this interface.
+	# The requested call ID and the ccmni index do not establish that link.
+	local cid
+	cid=$(field cid)
+	case "$cid" in
+		[1-9]|[1-9][0-9]|[1-9][0-9][0-9])
+			if [ "$cid" -lt 255 ]; then
+				proto_add_data
+				json_add_int cid "$cid"
+				proto_close_data
+			fi;;
+	esac
 	proto_send_update "$iface" || return 1
 	state online
 	return 0

@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Reject staged source files larger than 20,000 bytes."""
+import os
+from pathlib import PurePosixPath
+import subprocess
+import sys
+
+LIMIT = 20_000
+GENERATED = {"work", "private", "dist", "out", ".tools", "node_modules", "__pycache__", ".venv"}
+LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+             "Cargo.lock", "poetry.lock", "uv.lock"}
+BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2",
+                   ".ttf", ".pdf", ".bin", ".img", ".ubi", ".ko", ".o", ".apk",
+                   ".gz", ".xz", ".zst", ".zip"}
+
+
+def main():
+    changes = subprocess.check_output([
+        "git", "diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
+        "--diff-filter=ACM", "-z",
+    ]).split(b"\0")
+    files = []
+    for index in range(0, len(changes) - 1, 2):
+        metadata, name = changes[index:index + 2]
+        _, mode, _, oid, _ = metadata.split()
+        path = PurePosixPath(os.fsdecode(name))
+        if (mode not in (b"100644", b"100755") or
+                GENERATED.intersection(path.parts) or path.name in LOCKFILES or
+                path.suffix.lower() in BINARY_SUFFIXES):
+            continue
+        files.append((oid, path))
+    if not files:
+        return 0
+
+    sizes = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectsize)"],
+        input=b"".join(oid + b"\n" for oid, _ in files),
+        stdout=subprocess.PIPE, check=True,
+    ).stdout.splitlines()
+    if len(sizes) != len(files):
+        raise RuntimeError("Git returned an incomplete staged file list")
+    rejected = False
+    for (_, path), value in zip(files, sizes):
+        size = int(value)
+        if size > LIMIT:
+            print(f"{str(path)!r}: {size:,} bytes > {LIMIT:,}; split by responsibility before committing.",
+                  file=sys.stderr)
+            rejected = True
+    return int(rejected)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

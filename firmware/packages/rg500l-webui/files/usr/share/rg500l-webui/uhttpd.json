@@ -1,0 +1,8 @@
+{
+	"request": [
+		["if", ["eq", "SCRIPT_NAME", "/rg500l-webui/index.html"], [
+			["no-cache"],
+			["add-header", "Cache-Control", "no-store"]
+		]]
+	]
+}

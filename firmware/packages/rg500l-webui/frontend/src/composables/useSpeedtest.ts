@@ -8,6 +8,13 @@ export interface SpeedSample {phase:string;t:number;mbps:number}
 export interface NodeList {nodes:SpeedNode[];loading:boolean;warnings:string[];query:string}
 interface SpeedInfo {available:boolean;lan:boolean;wan:boolean;seconds:number;address?:string;reason?:string}
 const blank=():SpeedResult=>({latency:null,jitter:null,download:null,upload:null})
+// The runner reports a stop it did not fail with as `last_error: stopped`.
+class Stopped extends Error {}
+// The CLI streams `ping`, `download` and `upload`; the page's latency step
+// shows the ping stage, and anything before it is still node selection.
+export function phaseStep(value:unknown){
+  return value==='ping'?'latency':value==='download'||value==='upload'||value==='latency'?value:'selecting'
+}
 const node=(name:string,host:string):SpeedNode=>({id:name,name,host,city:'',country:'',sponsor:'',source:'librespeed'})
 
 export async function speedRpc<T>(method:string,p:Fields={}):Promise<T>{
@@ -27,7 +34,7 @@ function pause(ms:number,signal:AbortSignal){
 }
 export function useSpeedtest(){
   const info=ref<SpeedInfo>(),error=ref(''),wanError=ref(''),busy=ref(false),segment=ref<'lan'|'wan'>('lan'),phase=ref('idle'),state=ref('idle')
-  const lan=ref(blank()),wan=ref(blank()),rate=ref(0),progress=ref(0),lanSamples=ref<SpeedSample[]>([]),wanSamples=ref<SpeedSample[]>([]),selectedNode=ref<SpeedNode>()
+  const lan=ref(blank()),wan=ref(blank()),rate=ref(0),progress=ref<number|null>(null),lanSamples=ref<SpeedSample[]>([]),wanSamples=ref<SpeedSample[]>([]),selectedNode=ref<SpeedNode>()
   let run:AbortController|undefined,owned:{pid:number;started:number}|undefined,closing=false
   async function refresh(){
     try{
@@ -64,6 +71,7 @@ export function useSpeedtest(){
       const s=await native('librespeed','status')
       if(!s.running){
         owned=undefined
+        if(signal.aborted || s.last_error==='stopped')throw new Stopped()
         if(s.last_error)throw new Error(s.last_error)
         const r=await native('librespeed','result')
         if(r.started!==started || r.finished!==s.last_finished)throw new Error('本次测速没有已确认的结果')
@@ -73,7 +81,11 @@ export function useSpeedtest(){
       }
       if(s.pid!==admission.pid || s.started!==started){owned=undefined;throw new Error('测速任务已变化')}
       if(performance.now()>deadline)throw new Error('本次测速未在时限内完成')
-      phase.value=['download','upload','latency'].includes(s.phase)?s.phase:'selecting';progress.value=Math.max(0,Math.min(1,(number(s.progress)??0)/100))
+      phase.value=phaseStep(s.phase)
+      const part=number(s.progress)
+      // No percent from the backend means unknown, not zero: the page shows an
+      // indeterminate native progress instead of a frozen empty one.
+      progress.value=part===null?null:Math.max(0,Math.min(1,part/100))
       if(number(s.mbps)!==null){rate.value=s.mbps;wanSamples.value.push({phase:phase.value,t:s.elapsed,mbps:s.mbps})}
     }
   }
@@ -110,7 +122,14 @@ export function useSpeedtest(){
     busy.value=true;run=new AbortController();const signal=run.signal
     state.value='running';error.value=wanError.value='';lan.value=blank();wan.value=blank();selectedNode.value=undefined;lanSamples.value=[];wanSamples.value=[]
     try{
-      if(info.value.wan)try{await internet(signal)}catch(e){wanError.value=e instanceof Error?e.message:'internet_unavailable'}
+      let stopped=false
+      if(info.value.wan)try{await internet(signal)}catch(e){
+        // A stop the user asked for is not an internet failure, and it must not
+        // start the LAN test or leave an error message in its place.
+        if(signal.aborted || e instanceof Stopped)stopped=true
+        else wanError.value=e instanceof Error?e.message:'internet_unavailable'
+      }
+      if(stopped){state.value='cancelled';return}
       signal.throwIfAborted()
       if(info.value.lan && info.value.address)await local(info.value.address,signal)
       else{segment.value='lan';throw new Error(info.value.reason??'service_unavailable')}
@@ -118,7 +137,7 @@ export function useSpeedtest(){
     }catch(e){state.value=signal.aborted?'cancelled':'failed';if(!signal.aborted)error.value=e instanceof Error?e.message:'transfer_failed'}
     finally{
       try{await stopOwned()}catch{if(!closing)error.value='请在测速状态中确认任务是否已结束'}
-      busy.value=false;rate.value=0;phase.value=state.value;progress.value=state.value==='complete'?1:0;run=undefined
+      busy.value=false;rate.value=0;phase.value=state.value;progress.value=state.value==='complete'?1:null;run=undefined
     }
   }
   function stop(){run?.abort()}

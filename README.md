@@ -5,9 +5,22 @@
 | 要做的事 | 入口 |
 | --- | --- |
 | 核对设备最后一次实测的系统、槽位、软件和故障边界 | [实机状态与 EL2](firmware/EL2_FAILURE.md) |
-| 构建、校验和安装序号 36 签名包，备份配置或恢复配套软件 | [刷入与启动验收](firmware/INSTALL.md) |
+| 构建、校验和安装序号 39 常驻 MED 签名包，备份配置或恢复配套软件 | [刷入与启动验收](firmware/INSTALL.md) |
 | 处理失联、拒写或配置损坏，找同机备份 | [故障与恢复](firmware/RECOVERY.md) |
 | 判断功能是否在对应硬件上通过 | [能力对照](firmware/COMPARISON.md) · [待验证项](ROADMAP.md) |
+
+本分支 `med` 保存启用常驻 MED 的版本，默认构建序号 39；`main` 为不启用 MED 的 direct/PPE 版本。两者保留持久 UBIFS 和标准 A/B 升级。已签发序号 39 的 MED 身份不随分支改变，不能把同一发行改作 direct。当前槽位与实测结果只在[实机状态](firmware/EL2_FAILURE.md#当前状态)维护，历史过程从该页索引按需查阅；未完成的验收集中在 [ROADMAP](ROADMAP.md)。
+
+## 目录与修改入口
+
+| 目录 | 内容与用途 |
+| --- | --- |
+| `firmware/target/`、`firmware/files/`、`firmware/packages/` | 板型配置、系统文件和应用源代码。 |
+| `kernel/`、`firmware/nand/`、`firmware/pmif/` | 共享内核/设备树/补丁、A/B 管理器与板级驱动。 |
+| `firmware/experiments/`、`firmware/sim/` | 独立试验工具与离线模拟；历史现场任务不可重放。 |
+| `tests/` | 定向离线测试；按改动模块及调用方选择。 |
+| `firmware/history/` | 按主题归档的历史记录、旧发行和参考材料；不代表当前设备状态。 |
+| `private/`、`work/`、`dist/` | 同机私有输入/密钥、构建缓存/实机原始证据、交付产物；整理源码时保留。 |
 
 ## 在电脑上构建
 
@@ -20,16 +33,18 @@
 ```sh
 make help
 make test
-make firmware-build FW_JOBS=8
+RG_PCIE_PORT=1 RG_SERIAL=39 make firmware-build FW_JOBS=8
 ```
 
-构建生成 `work/firmware/openwrt/`。板型、驱动和软件修改放在仓库源目录。[板型](firmware/target/) · [内核与设备树](kernel/) · [系统脚本](firmware/files/) · [软件包](firmware/packages/)
+构建生成 `work/firmware/openwrt/`，不要直接修改生成树。改动后运行对应模块及调用方的定向测试；`make test` 是完整离线测试入口。
+
+`make check-size` 检查 Git 暂存版本的源码：单文件超过 20,000 字节时报告路径和大小，需按职责拆分；锁文件、生成目录与二进制产物不计入。提交钩子为 [pre-commit](.githooks/pre-commit)，不会修改暂存内容；不把既有大驱动或历史原始证据为了过检查随意切碎。
 
 ## 管理与联网
 
 设备首页使用现有账号和本板 rpcd 接口。通用 OpenWrt 设置由首页工具箱中的 LuCI 项进入。[界面约定](DESIGN.md) · [接口说明](firmware/packages/rg500l-webui/API.md)
 
-A/B 两槽保留同一管理方式：USB ECM `192.168.77.1`、有线 LAN `192.168.78.1`，开发镜像通过 USB ADB 提供 root shell。登录账号与密码沿用本机初始化配置，具体值只保留在本机私有记录，不随仓库发布。两槽配置不自动同步；活动槽以当次启动回执为准。
+A/B 两槽保留同一管理方式：USB ECM `192.168.77.1`、有线 LAN `10.0.0.1`，开发镜像通过 USB ADB 提供 root shell。登录账号与密码沿用本机初始化配置，具体值只保留在本机私有记录，不随仓库发布。两槽配置不自动同步；活动槽以当次启动回执为准。
 
 ## 源码分发与来源
 

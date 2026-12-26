@@ -12,17 +12,27 @@ import { useMetrics } from '../composables/useMetrics'
 import { useMetricsScroll } from '../composables/useMetricsScroll'
 import '../styles/metrics.css'
 
-const { view, hasSnapshot, connected } = useMetrics()
-const connection = computed(() => connectionLayout(view.value.connectionSummary))
 const showInactive = ref(false)
 // User intent survives topic expiry and SCC reorder; keys follow native slots.
 const expanded = ref<Record<string, boolean>>({ mac: true })
 const defaultExpanded = ref(false)
 const carrierRevision = ref(0)
 const sectionKeys = ['protocol', 'mac', 'measurements', 'rx', 'signals', 'neighbors', 'counters']
+const isExpanded = (key: string) => expanded.value[key] ?? defaultExpanded.value
+// Only open slow groups are dispatched; an all-collapsed page sends an empty
+// list, while an omitted parameter keeps the full legacy set for other callers.
+// An open carrier detail needs the slow band group; no dynamic carrier key is
+// sent as a section.
+const sections = computed(() => {
+  const open = sectionKeys.filter(key => isExpanded(key))
+  if (defaultExpanded.value || Object.entries(expanded.value).some(([key, value]) => value && key.startsWith('carrier:')))
+    open.push('carriers')
+  return open.join(',')
+})
+const { view, hasSnapshot, connected } = useMetrics(() => sections.value)
+const connection = computed(() => connectionLayout(view.value.connectionSummary))
 const visibleCarriers = computed(() => showInactive.value ? view.value.configuredCarriers : view.value.carrierSlots)
 const expansionKeys = computed(() => [...sectionKeys, ...visibleCarriers.value.map(carrier => `carrier:${carrier.key}`)])
-const isExpanded = (key: string) => expanded.value[key] ?? defaultExpanded.value
 const visibleExpansion = computed(() => Object.fromEntries(expansionKeys.value.map(key => [key, isExpanded(key)])))
 const allExpanded = computed(() => expansionKeys.value.every(isExpanded))
 const pageRoot = ref<HTMLElement | null>(null)

@@ -41,12 +41,58 @@ class History(unittest.TestCase):
     def test_rpc(self):
         rpc = FILES / "usr/libexec/rpcd/rgstats"
         methods = json.loads(subprocess.check_output([rpc, "list"]))
-        self.assertEqual(methods["status"], {})
+        self.assertEqual(methods["status"], {"summary": False})
         self.assertEqual(methods["quota_calibrate"],
                          {"mode": "", "period": "", "revision": 0, "used": "", "confirm": False})
         self.assertFalse(json.loads(subprocess.check_output(
             [rpc, "call", "status"], input=b"{}\n"))["ready"])
         self.assertEqual(subprocess.run([rpc, "call", "reset"]).returncode, 2)
+
+    def test_summary_and_legacy_radio_rows(self):
+        # Real failure shape: awk -v consumed the escaped quote in a CC
+        # label. The counters and independently parseable cells still belong
+        # to the sample. The persisted base is from a previous boot.
+        params = dict(now=30, device="ccmni2", idx=4, up=10, rx=100, tx=80,
+                      day="2026-12-25", wall=1700000030, billing=1, persistent=1)
+        old = run("sample", saved=run("restore", "800 900").strip(), **params)
+        zero = status(old, 30)
+        self.assertEqual((zero["boot_rx"], zero["boot_tx"]), ("0", "0"))
+        header, row = old.splitlines()
+        first = json.loads(row)
+        del first["boot_rx"], first["boot_tx"]
+        first.update(cells=[{"pci": 17}], carriers=[{"type": 'NR SCC 1"'}])
+        damaged = json.dumps(first, separators=(",", ":")).replace(r'\"', '"')
+        old = header + "\n" + damaged + "\n"
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(damaged)
+        params.update(now=60, up=40, rx=113, tx=99, wall=1700000060)
+        state = run("sample", old, **params)
+        self.assertEqual(run("persist", state).split()[:2], ["813", "919"])
+        # The RPC reads just the header and at most 256 trailing bytes.
+        hdr, _, last = state.splitlines()
+        summary = json.loads(run("summary", hdr + "\n" + last[-256:] + "\n", now=60))
+        self.assertEqual((summary["boot_rx"], summary["boot_tx"]), ("13", "19"))
+        self.assertEqual((summary["period_rx"], summary["period_tx"]), ("13", "19"))
+        self.assertEqual(summary["samples"], [])
+        self.assertFalse(json.loads(run("summary", hdr + "\n" + last + "\n", now=151))["ready"])
+        self.assertNotIn("boot_rx", json.loads(run("summary", hdr + "\n" + hdr + "\n", now=60)))
+        # If the original row has aged out, there is no boot baseline.
+        partial = run("sample", old.replace('"gap":0', '"gap":30'), **params)
+        self.assertNotIn("boot_rx", json.loads(partial.splitlines()[-1]))
+        root = FILES.parents[3]
+        host = root / "work/firmware/openwrt/staging_dir/hostpkg"
+        with tempfile.TemporaryDirectory(dir=root / "work") as folder:
+            raw = Path(folder) / "state"
+            raw.write_text(state)
+            recovered = subprocess.check_output(
+                [host / "bin/ucode", "-L", host / "lib/ucode",
+                 FILES / "usr/share/ucode/rg500l/history_rows.uc", raw], text=True)
+            self.assertEqual(raw.read_text(), state)
+        full = status(recovered, 60)
+        self.assertEqual(full["samples"][0]["cells"], [{"pci": 17}])
+        self.assertNotIn("carriers", full["samples"][0])
+        self.assertEqual([r["rx"] for r in full["samples"]], ["0", "13"])
+        self.assertEqual(full["boot_tx"], summary["boot_tx"])
 
     def test_sessions_and_restore(self):
         state = ""
@@ -348,8 +394,8 @@ exit 0
             put(fake / "billing", "1\n")
             put(fake / "cells", '[{"rat":"LTE","pci":1,"arfcn":100,"band":3,'
                                   '"rsrp":-90,"rsrq":-10,"sinr":5}]\n')
-            put(fake / "carriers", '[{"rat":"LTE","role":"PCC","band":3,'
-                                    '"pci":1,"arfcn":100}]\n')
+            put(fake / "carriers", json.dumps([{"rat": "LTE", "role": "PCC", "band": 3,
+                                                "type": 'LTE PCC"', "pci": 1, "arfcn": 100}]) + "\n")
             put(fake / "net/ccmni1/ifindex", "5\n")
             put(fake / "net/ccmni1/statistics/rx_bytes", "100\n")
             put(fake / "net/ccmni1/statistics/tx_bytes", "200\n")
@@ -396,6 +442,7 @@ exit 0
             self.assertEqual(rows[-1]["gap"], 35)
             detail_rows = [row for row in rows if "cells" in row]
             self.assertEqual(len(detail_rows), 2)
+            self.assertEqual(detail_rows[0]["carriers"][0]["type"], 'LTE PCC"')
             self.assertFalse(detail_rows[0]["valid"])
             self.assertTrue(detail_rows[1]["valid"])
             self.assertEqual((detail_rows[1]["rx"], detail_rows[1]["tx"]), ("100", "100"))

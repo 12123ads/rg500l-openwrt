@@ -28,8 +28,33 @@ if [ "$(cat "$base/UDC" 2>/dev/null)" = 11201000.usb ]; then
 		fi
 	done
 fi
-json_add_string state "$(cat "$udc/state" 2>/dev/null)"
-json_add_string speed "$(cat "$udc/current_speed" 2>/dev/null)"
+role=
+switch=/sys/class/usb_role/11201000.usb-role-switch/role
+dr_mode=/sys/firmware/devicetree/base/usb@11201000/dr_mode
+if [ -r "$switch" ]; then
+	json_add_boolean role_switch_registered 1
+	role=$(cat "$switch" 2>/dev/null)
+else
+	json_add_boolean role_switch_registered 0
+	# A registered UDC on this fixed-peripheral board is an observed device.
+	if [ -d "$udc" ] && [ -r "$dr_mode" ] && [ "$(tr -d '\000' <"$dr_mode")" = peripheral ]; then
+		role=device
+	fi
+fi
+case "$role" in host|device|none) json_add_string role "$role";; esac
+case "$role" in
+	host|none) state=unknown;;
+	*) state=$(cat "$udc/state" 2>/dev/null);;
+esac
+json_add_string state "$state"
+case "$state" in
+	powered|default|addressed|configured|suspended)
+		json_add_string speed "$(cat "$udc/current_speed" 2>/dev/null)";;
+	*) json_add_string speed unknown;;
+esac
+if [ -r "$udc/maximum_speed" ]; then
+	json_add_string maximum_speed "$(cat "$udc/maximum_speed")"
+fi
 if iface=$(ubus -t 2 call network.interface.usb status 2>/dev/null) &&
    [ "$(jsonfilter -s "$iface" -e '@.l3_device')" = usb0 ]; then
 	json_add_string address "$(jsonfilter -s "$iface" -e '@["ipv4-address"][0].address')"

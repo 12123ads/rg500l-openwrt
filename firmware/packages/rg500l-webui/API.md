@@ -4,6 +4,16 @@
 
 权限查询由已认证的 LuCI 会话按当前账号向 rpcd 查询，只返回指定操作是否获准。受限账号无需额外获授查询整个会话权限表的能力。实际读写仍由原生 rpcd 按同一会话执行授权。
 
+### 首页文档和导航恢复
+
+从 r15 起，uhttpd 对实际解析到 `/rg500l-webui/index.html` 的请求返回完整 HTML 和 `Cache-Control: no-store`，包括默认首页 `/`、`/rg500l-webui/` 和显式文件地址。哈希静态资源继续使用各自的 HTTP 校验器。
+
+路由模块加载失败时才检查当前入口。总览、蜂窝指标、关于本机和信令说明页在没有表单或 Wi-Fi 草稿时，确认新版入口可用后自动重开目标路由一次。其他来源页可在新标签打开目标，原页面继续保留。网络故障或同版缺件会保留加载失败提示。确认新版时跳过旧版预加载资源。已打开的旧版本文档在重新加载前执行该版本自己的恢复逻辑。
+
+### r16 测速取消
+
+互联网测速期间点击停止，或 `librespeed.status` 返回 `running=false`、`last_error=stopped` 时，页面显示「测速已停止」，清除忙碌状态和进度，结束本轮测速。取消后不会进入局域网测速阶段。清理时仅向 `pid` 和 `started` 均与本轮一致的在跑任务请求停止。
+
 ### r9 总览与蜂窝指标的实时读取
 
 总览和蜂窝指标页在可见、在线、已登录期间每秒尝试读取。设备按需采样，所有会话共享同一台设备上的易失快照。两个固定 GET 路由位于 `/cgi-bin/luci/admin/rg500l-webui/live/`。控制器按当前 LuCI 会话调用原生 `session.access`，检查通过才返回对应数据。前端沿用原卡片、曲线和导航。
@@ -18,6 +28,38 @@
 采样代码位于 `files/usr/share/ucode/rg500l/live.uc`，固定读路由位于 `luci/controller/rg500l_webui.uc`。前端由 `native/live.ts`、`useOverview.ts` 和 `useMetrics.ts` 消费。原版总览服务每 150 ms 可发一帧，系统快照每秒更新。A34 的三次正常 detail 为 50、50、70 ms。本机记录见 `work/firmware/log/webui-live-r8/check/detail-baseline.txt`。
 
 A34 的 r9 实机回执中，64 秒双页面观察共收到 120 次蜂窝响应，去重后有 61 个原始采样戳，间隔中位数 1.06 秒。桌面总览的 60 个系统采样间隔中位数 1.05 秒。两个页面超过 60 秒后仍有新样本。本机刷新回执见 `work/firmware/log/webui-live-r9/field/browser.json`，锁忙、重启与回退记录见 `work/firmware/log/webui-live-r8/check/native-samples.log`。
+
+### r12 蜂窝观测
+
+首页的快速 `radio` 样本继续使用 5 秒有效期。`cells[]` 和 `carriers[]` 共用一次小区与载波快照。测量按 RAT、PCI、频点关联，SCC 槽号只从载波自己的类型字符串提取。仅有 RAT 和 RSRP 时，使用单独的 `sample.data.signal`，不分配小区角色。
+
+可见页面触发的补充读取在设备上由一个临时工作进程完成。HTTP 不等待可选的慢查询，多个浏览器共享采样。每个补件的原始观测戳和期限与同一帧的 `boot_id/modem_generation` 一起校验。锁忙、超时和重新读取缓存均不延长观测时间。权限下降时，返回值按当前账号重新投影。
+
+| 数据 | 来源与口径 |
+| --- | --- |
+| 小区与载波 | `rg500l.mobile.detail`。LTE/NR 广播小区 CID、TAC、PLMN、PCI、频点、RSSI/RSRP（dBm）、RSRQ/SINR（dB），LTE eNodeB ID、NR 原生 TA。CA 返回类型、频段、射频身份键、原生 SCC 槽号、状态与 UL 配置。状态 1/2 为已配置未激活/激活。缺值或 255 保持未知。每 CC 的带宽分别按 LTE/NR 码表转 MHz；MIMO 原值、调制、RB、MCS、控制/共享信道 TX 功率、LTE TM、载波吞吐均取当前记录。载波吞吐由原生 KiB/s 乘 8192 转 bit/s；BWP 单位未核实，只给原码。SCC 未启用上行时省略对应上行量。 |
+| 独立物理读数 | `radio.band` 是当前 RAT 的服务频段、上下行带宽/信道、CQI、NR Point A 与 SCS 原码。`radio.signal` 是 RAT 级信号与各载波实际返回的四路接收测量。`radio.measurements` 分别报告服务测量、秩和 NR SSB/TRS 指标；`path_loss_raw` 与 `brsrp_raw` 保留厂家原值，两项缩放与单位未证。不同观测戳的记录不能按数组位置并入某个 PCC/SCC。ERRC 明确报告时，`radio.nr_neighbors` 附频点、PCI 与原始 SS 读数。 |
+| 注册和状态 | 原 `registration` 使用 COPS 缓存的 RAT、运营商，数值 PLMN 格式已确认时附 MCC/MNC。补充 `network.registration` 及 `network.rrc` 同时要求 `rg500l.status` 与 `rg500l.mobile.plmn`。前者取实际注册状态、所属制式、MCC/MNC、CID/TAC 和漫游态；运营商名称还核对同一 PLMN。后者保留 CSCON 原答的主/次 RAT 记录和实际返回的字段。EN-DC/DCNR 单独检查 `rg500l.mobile.endc`。 |
+| QoS 和 AMBR | `frame.context.data.qos[]` 仅在原生 `rg500l.mobile.query` 获准时采集和返回。`cid,qci,five_qi,ambr_downlink_mbps,ambr_uplink_mbps` 按实际返回的每个流独立记录，未报告的字段省略。AMBR 为十进制 Mbit/s。多个流或 RAT 的值不相加。NET/IMS 的独立原生速率在 `data.ambr`，沿用相同权限。仅凭核实的激活 CID 或同接口 PDN 回复、采集前后同一 WAN 并再次核验时，返回 `frame.context.data.wan`，另需状态和 WAN 读权。 |
+| MAC、拒绝与诊断 | `data.throughput.lte/nr` 是 800 毫秒内实际收到的本地基带通知，保留接收单调时间。MAC 速率为 bit/s，BLER 为百分比。两向 BLER/调度全零时不把空初始化报告为测量。独立短窗口收到拒绝通知才返回 `network.rejection`（需注册读权）。`detail({part:"tdd"})` 和 `detail({part:"csi"})` 是按需入口，页面不会自动采集。这两项仅经离线验证，本轮未做实机验收，不列为已验证可用的能力。 |
+
+V1.21 的网页没有调用 SDK 样例中的累计 RACH、切换、RRC 和 SCG 计数接口。r11 两次自然发生的现场记录中，该组均未取得有效样本，其调度与 `ql_ril_service` 更替及 WAN 重新上线有时间关联。现场未取得退出信号或调用栈。r12 已移除该查询及手工入口。
+
+无线快采与主动补充查询共用原有的非阻塞 `at.lock`。主动补件有短时限与耗时退让，订阅只接收已存在的本地对象通知。没有可证的 BSR 数据源。各数据来源和单位采用 V1.21 的面板及其配套程序，实际加载的基带库仍由现有挂载流程校验。
+
+独立 WebUI r13 在尚未核实单位或缩放的原码旁显示「原始」。这项显示更新使用相同的 r12 蜂窝接口。
+
+### r14 可见区采样与用量
+
+`radio?view=overview` 请求在网注册和 QoS。快帧已给出服务小区的完整信号或频段时，总览省去相应的独立查询。`radio?sections=...` 传已展开的指标区名称，以逗号分隔。空串表示全部折叠，未传参数兼容旧调用。注册、RRC 与已激活辅载波的测量服务于常显卡片。其他组仅在其内容需要时调度。各组的查看需求合并保留至最后续期后 4.5 秒。每次派发和投影仍按当前读取账号检查相应原生权限。批准的接口与查询参数在后端固定。
+
+设备一次只发一张 1 秒有效的票据，同组未到最小查询周期时让出机会，多个到期组先处理最早到期者。共享派发至少相隔 2 秒，主动查询完成后继续按实耗的 9 倍退让。新接收的 MAC 或拒绝事件保留本身的单调时钟戳。已关闭或隐藏的页面不维持后台采样。
+
+`extras[topic]` 为 `{observed_at_ms,fresh_ms,ttl_ms,data}`。以设备单调时钟计算年龄；达到 `fresh_ms` 后标为最近观测，达到 `ttl_ms` 即移除。没有 `fresh_ms` 的同帧邻区沿用 `ttl_ms`。信号和测量的新鲜期均为 5 秒，RRC 为 7 秒，MAC 为 10 秒，这四组的显示上限均为 26 秒。独立频段为 20 / 32 秒。注册保留 40 秒，QoS、AMBR 与 EN-DC 各 60 秒。快帧仍限 5 秒。不同数据源保留各自的年龄和物理量名称。
+
+只有前后两个快帧包围慢测量的整个采样区间，且中间快帧的 RAT、原生槽号、完整载波键连续匹配时，才给 `radio.measurements.carriers[]` 附 `carrier_key`。忙、快帧间隔超过 1.6 秒、CA 不完整、键不唯一、SCC 未激活或同槽换载波均会断开关联。无法确认的测量仍留在独立测量表。运营商名称按当前注册网络和 PLMN 匹配，未知标识保留数字；原始 MCC、MNC 与 PLMN 保留前导零。
+
+总览以原 `rgstats.status` 读权限调用 `status({summary:true})`，从同一份原子 RAM 状态读取计量头及最后 256 字节。它与 `rgstats.quota` 的权限及失败独立。账期用量取 `period_rx/period_tx`，本次开机已计流量取 `boot_rx/boot_tx`，单位均为十进制字节字符串。开机值只计入历史服务已测得的增量，包括同次开机切换 WAN 时可核实的旧接口尾量。升级时只从仍有原始起点的完整 RAM 环恢复，无法证明起点时省略。跨开机的持久总数另为 `rx/tx`。无参数的 `status` 继续返回历史样本；旧样本的可选射频数组损坏时分别解析其余部分，计量头和持久账本保持原样。
 
 | 操作 | 当前板型接口及授权 |
 | --- | --- |

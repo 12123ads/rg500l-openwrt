@@ -11,6 +11,6 @@ tar -xJf "$archive" -C "$linux" --strip-components=1 \
     linux-6.18.67/include/linux/soc/mediatek/mtk_wed.h \
     linux-6.18.67/drivers/net/pcs/pcs-mtk-lynxi.c \
     linux-6.18.67/include/linux/pcs/pcs-mtk-lynxi.h
-for change in ethernet.patch ppe-api.diff; do
+for change in ethernet.patch ppe-api.diff med-ethernet.patch; do
     patch --batch --fuzz=0 -p1 -d "$linux" <"$here/$change"
 done

@@ -5,7 +5,7 @@ import * as fs from 'fs';
 import { cursor } from 'uci';
 
 const methods = {
-	detail: {}, capabilities: {}, diagnostics: {}, query: { name: '' }, sms: {}, smsc: {},
+	detail: { part: '' }, capabilities: {}, diagnostics: {}, query: { name: '' }, sms: {}, smsc: {},
 	send: { number: '', text: '', operation: '', confirm: false },
 	send_status: { operation: '' }, send_generation: {}, send_list: {}, send_ack: { operation: '', confirm: false },
 	sms_delete: { messages: [], confirm: false },
@@ -17,8 +17,8 @@ const methods = {
 	controls: {}, set_mode: { mode: '', confirm: false }, set_cells: { cells: [], confirm: false },
 	cell_schedule: {}, cell_schedule_set: { revision:0, enabled:false, rules:[], confirm:false },
 	set_bands: { rat: '', bands: [], confirm: false },
-	mimo: {}, endc: {}, mimo_set: { rat: '', mode: -1, confirm: false },
-	plmn: {}, flight: {}, plmn_set: { mode: -1, plmn: '', act: -1, confirm: false },
+	mimo: {}, endc: { quick: false }, mimo_set: { rat: '', mode: -1, confirm: false },
+	plmn: { part: '' }, flight: {}, plmn_set: { mode: -1, plmn: '', act: -1, confirm: false },
 	flight_set: { enabled: -1, confirm: false }
 };
 const dir = '/tmp/rg500l/';
@@ -1121,32 +1121,126 @@ function ops_status(id, flight) {
 // 3GPP TS 27.007 §10.1.23: +CGCONTRDP lists the active contexts; a dual-stack
 // session repeats the same <cid>. Query each real cid only. §10.1.50 reports
 // 5GS 5QI and §10.1.27 reports EPS QCI; multiple flows may share a cid.
+function monotonic_seconds() {
+	return +(split(fs.readfile('/proc/uptime'), ' ')[0]);
+}
+
+function qos_reply(command, deadline) {
+	let remaining = deadline ? int(deadline - monotonic_seconds()) : 4;
+	if (remaining < 1) return null;
+	let bounded_cli = replace(cli, 'KILL 4 ', 'KILL ' + min(4,remaining) + ' ');
+	let raw = read_command(bounded_cli + "--at_cmd '" + command + "'");
+	if (!raw || match(raw, /(^|\n)[ \t]*(ERROR|\+CM[ES] ERROR:)/) ||
+	    !match(raw, /(^|\n)[ \t]*OK[ \t\r]*(\n|$)/)) return null;
+	return split(raw, '\n');
+}
+
+
+function qos_flows(name, cids, deadline, combined) {
+	let cmd = name == '5qi' ? 'C5GQOSRDP' : 'CGEQOSRDP';
+	let prefix = '+' + cmd + ':', rows = [], observed = !length(cids);
+	for (let cid in cids) {
+		// Each vendor call already has a four-second hard timeout. Leave
+		// the shared AT channel before starting a call outside this budget.
+		if (deadline && monotonic_seconds() >= deadline) break;
+		let lines = qos_reply('AT+' + cmd + '=' + cid, deadline);
+		if (!lines) {
+			if (!combined) return null;
+			continue;
+		}
+		observed = true;
+		for (let line in lines) {
+			line = trim(line);
+			if (index(line, prefix) != 0) continue;
+			let fields = split(trim(substr(line, length(prefix))), ',');
+			if (trim(fields[0]) != cid) continue;
+			let code = trim(fields[1] ?? '');
+			if (!match(code, /^\d{1,3}$/) || int(code) > 255) continue;
+			if (!combined) { push(rows, { cid:int(cid), value:code }); continue; }
+			let row = { cid:int(cid) };
+			row[name == '5qi' ? 'five_qi' : 'qci'] = int(code);
+			// 27.007 negotiated flow response: DL/UL AMBR are kbit/s.
+			for (let i, key in ['ambr_downlink_mbps', 'ambr_uplink_mbps']) {
+				let rate = trim(fields[6 + i] ?? '');
+				if (match(rate, /^\d{1,10}$/) && int(rate) > 0 && int(rate) < 4294967295)
+					row[key] = int(rate) / 1000.0;
+			}
+			push(rows, row);
+		}
+	}
+	return observed ? rows : null;
+}
+
 function qos(name) {
-	let contexts = read_command(cli + "--at_cmd 'AT+CGCONTRDP'");
-	if (!contexts || index(contexts, 'ERROR') >= 0) return unavailable;
+	let combined = name == 'qos', deadline = combined ? monotonic_seconds() + 2.5 : null;
+	let contexts = qos_reply('AT+CGCONTRDP', deadline);
+	if (!contexts) return unavailable;
 	let cids = [], seen = {};
-	for (let line in split(contexts, '\n')) {
+	for (let line in contexts) {
 		let m = match(trim(line), /^\+CGCONTRDP: *([0-9]{1,3}),/);
 		if (m && !seen[m[1]]) { seen[m[1]] = true; push(cids, m[1]); }
 	}
-	let rows = [];
-	for (let cid in cids) {
-		let command = (name == '5qi' ? 'C5GQOSRDP' : 'CGEQOSRDP') + '=' + cid;
-		let data = read_command(cli + "--at_cmd 'AT+" + command + "'");
-		if (!data || index(data, 'ERROR') >= 0) return unavailable;
-		for (let line in split(data, '\n')) {
-			let m = match(trim(line), name == '5qi' ?
-				/^\+C5GQOSRDP: *([0-9]{1,3}),([0-9]{1,3})(,|$)/ :
-				/^\+CGEQOSRDP: *([0-9]{1,3}),([0-9]{1,3})(,|$)/);
-			if (m && m[1] == cid && int(m[2]) <= 255)
-				push(rows, { cid: int(m[1]), value: m[2] });
+	if (combined) {
+		let qos = [], observed = false;
+		for (let kind in ['5qi', 'qci']) {
+			let flow = qos_flows(kind, cids, deadline, true);
+			if (flow == null) continue;
+			observed = true;
+			for (let row in flow) push(qos, row);
 		}
+		return observed ? { ok:true, qos } : unavailable;
 	}
-	return length(rows) ? { ok: true, value: rows } : { ok: false, error: 'not_reported' };
+	let rows = qos_flows(name, cids, null, false);
+	return rows == null ? unavailable : length(rows) ? {ok:true, value:rows} : {ok:false, error:'not_reported'};
+}
+
+// Project the PDN reply before it leaves the local worker. A missing iface
+// TLV is formatted as ccmni0 by the vendor CLI, so it cannot prove that link.
+function pdn_binding() {
+	if (trim(fs.readfile(dir+'modem') ?? '') != 'ready') return null;
+	let guard = fs.open(dir+'at.lock', 'a', 0600);
+	if (!guard || !guard.lock('xn')) return null;
+	let raw = read_command(replace(cli,'KILL 4 ','KILL 1 ') + '--data_call_get');
+	let found = null;
+	for (let line in split(raw ?? '', '\n')) {
+		line = trim(line);
+		if (substr(line,0,1) != '{') continue;
+		let record;
+		try { record = json(line); } catch { continue; }
+		if (type(record?.CID) != 'int' || record.CID < 1 || record.CID >= 255 ||
+		    !match(record.iface ?? '', /^ccmni([1-9]|1[0-9]|20)$/)) continue;
+		if (found != null) return null;
+		found = { cid:record.CID, device:record.iface };
+	}
+	return found;
+}
+
+function rrc() {
+	let lines = qos_reply('AT+CSCON?', monotonic_seconds()+2.5);
+	if (!lines) return unavailable;
+	let records = [];
+	for (let line in lines) {
+		line = trim(line);
+		if (index(line,'+CSCON:') != 0) continue;
+		let fields = split(trim(substr(line,7)),',');
+		if (length(fields) < 2 || length(fields) > 5 || !match(trim(fields[0]),/^[0-4]$/) ||
+		    !match(trim(fields[1]),/^[01]$/)) return unavailable;
+		let row = {mode:int(trim(fields[1]))};
+		for (let i, key in ['state','access','core_network']) {
+			let v=trim(fields[i+2] ?? '');
+			if (match(v,/^\d{1,3}$/) && int(v) <= [9,5,1][i]) row[key]=int(v);
+		}
+		push(records,row);
+	}
+	return {ok:true, topics:length(records) ? {'network.rrc':{con_status:records[0],connections:records}} : {}};
 }
 
 function query(name) {
-	if (name == '5qi' || name == 'qci') return qos(name);
+	if (name == 'qos' || name == '5qi' || name == 'qci') return qos(name);
+	if (name == 'ambr') {
+		let raw = read_command(ril + 'ambr');
+		return raw ? (json(raw) ?? unavailable) : unavailable;
+	}
 	let cmd, pattern;
 	switch (name) {
 	case 'csq': cmd = 'AT+CSQ'; pattern = /^\+CSQ: *([0-9]+),[0-9]+$/; break;
@@ -1444,6 +1538,8 @@ function cell_io() { return {accepted:accepted_cells,generation:cell_generation,
 
 function execute(method, args) {
 	if (type(args) != 'object' || !exists(methods, method)) return invalid;
+	if ((method == 'detail' || method == 'plmn') && !exists(args,'part')) args.part = '';
+	if (method == 'endc' && !exists(args,'quick')) args.quick = false;
 	if ((method=='archive' || method=='archive_delete') && !exists(args,'peer')) args.peer='';
 	for (let k in keys(args))
 		if (k != 'ubus_rpc_session' && !exists(methods[method], k)) return invalid;
@@ -1550,7 +1646,7 @@ function execute(method, args) {
 	}
 	// The rf helper owns the same at.lock and checks ready and the rf switch
 	// itself, so these calls deliberately run before the generic at.lock.
-	if (method == 'plmn' || method == 'flight') {
+	if ((method == 'plmn' && args.part == '') || method == 'flight') {
 		let raw = read_command(rf + method);
 		if (!raw) return unavailable;
 		let value;
@@ -1569,17 +1665,35 @@ function execute(method, args) {
 		return type(value) == 'object' ? value : uncertain;
 	}
 	if (trim(fs.readfile(dir+'modem') ?? '') != 'ready') return unavailable;
+	if ((method == 'detail' && args.part == 'throughput') || (method == 'plmn' && args.part == 'rejection')) {
+		// This subscriber only receives existing ubus notifications. No
+		// modem request or change to radio indications takes place.
+		let raw = read_command('timeout -s KILL 2 /usr/libexec/rg500l/notices ' + args.part);
+		return raw ? (json(raw) ?? unavailable) : unavailable;
+	}
 	let guard = fs.open(dir+'at.lock', 'a', 0600);
 	if (!guard || !guard.lock('xn')) return { ok: false, error: 'busy' };
 	if (method == 'query') return query(args.name);
+	if ((method == 'detail' && args.part != 'live' || method == 'plmn') && args.part != '') {
+		if (method == 'plmn' && args.part == 'rrc') return rrc();
+		if (method == 'plmn' ? args.part != 'registration' :
+		    index(['band','signal','measurements','tdd','csi'], args.part) < 0) return invalid;
+		let raw = read_command(ril + args.part);
+		return raw ? (json(raw) ?? unavailable) : unavailable;
+	}
 	if (method == 'detail') {
 		let result = { ok: true, cells: [] };
 		if (fs.access('/modemroot/usr/bin/rg-ril', 'x')) {
-			let raw = read_command(ril + 'detail');
+			let raw = read_command(ril + (args.part == 'live' ? 'live_detail' : 'detail'));
 			if (raw) {
 				let detail = json(raw);
 				result.cells = detail.cells;
 				if (exists(detail, 'carriers')) result.carriers = detail.carriers;
+				if (args.part == 'live') {
+					if (exists(detail,'nr_neighbors')) result.nr_neighbors = detail.nr_neighbors;
+					if (exists(detail,'serving_rat')) result.serving_rat = detail.serving_rat;
+					if (detail.carriers_complete === false) result.carriers_complete = false;
+				}
 				if (length(result.cells)) return result;
 			}
 		}
@@ -1600,7 +1714,7 @@ function execute(method, args) {
 	}
 	if (!fs.access('/modemroot/usr/bin/rg-ril', 'x')) return unsupported;
 	if (method == 'mimo' || method == 'endc') {
-		let raw = read_command(ril + method);
+		let raw = read_command(ril + (method == 'endc' && args.quick ? 'quick_endc' : method));
 		if (!raw) return unavailable;
 		let value;
 		try { value = json(raw); } catch { return unavailable; }
@@ -1834,6 +1948,8 @@ try {
 		print(sprintf('%J\n',r));
 		if (!r.ok) exit(r.error=='busy'?75:1);
 	}
+	else if (ARGV[0] == 'live-pdn' && length(ARGV)==1)
+		print(sprintf('%J\n', pdn_binding()));
 	else if (ARGV[0] == 'call') print(sprintf('%J\n', execute(ARGV[1], json(fs.stdin.read('line')))));
 	else if (ARGV[0] == 'watch') {
 		// A part left dispatching by an earlier process is unknown: stop it,

@@ -3,11 +3,11 @@
 board_config_update
 case "$(board_name)" in
 	cyber,rg500l-eu-aa)
-		ucidef_set_interface lan device 'eth0 eth1' protocol static ipaddr 192.168.78.1 netmask 255.255.255.0
+		ucidef_set_interface lan device 'eth0 eth1' protocol static ipaddr 10.0.0.1 netmask 255.255.255.0
 		ucidef_set_interface usb device usb0 protocol static ipaddr 192.168.77.1 netmask 255.255.255.0
 		;;
 	linux,dummy-virt)
-		ucidef_set_interface lan device eth0 protocol static ipaddr 192.168.78.1 netmask 255.255.255.0
+		ucidef_set_interface lan device eth0 protocol static ipaddr 10.0.0.1 netmask 255.255.255.0
 		;;
 esac
 board_config_flush

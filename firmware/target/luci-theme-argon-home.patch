@@ -1,9 +1,16 @@
 --- a/Makefile
 +++ b/Makefile
+@@ -10,4 +10,4 @@
+ # Older SDKs require the coreutils parent menu to enable coreutils-timeout.
+-# Virtual wget providers include wget-nossl, but every wallpaper API uses HTTPS.
+-LUCI_DEPENDS:=+luci-base +wget-ssl +ca-bundle +jsonfilter +ucode-mod-math +flock +coreutils +coreutils-timeout
++# Both RPC helpers support the board's TLS-enabled uclient-fetch.
++LUCI_DEPENDS:=+luci-base +uclient-fetch +libustream-mbedtls +ca-bundle +jsonfilter +ucode-mod-math +flock +coreutils +coreutils-timeout
+ # Keep existing translation package names and the argon-config message domain.
 @@ -15,3 +15,3 @@
  PKG_VERSION:=3.2.3
 -PKG_RELEASE:=20261222
-+PKG_RELEASE:=20261224
++PKG_RELEASE:=20261225
  PKG_LICENSE:=Apache-2.0 MIT
 @@ -21,3 +21,3 @@
  ifneq ($(CONFIG_USE_APK),)

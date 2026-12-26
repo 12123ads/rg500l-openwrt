@@ -12,7 +12,7 @@ class Snapshot(unittest.TestCase):
     def test_fsm_and_timeout_latch(self):
         src = (HERE / "pmif/rg500l-pmif.c").read_text()
         constants = src[src.index("#define RG_ACCESS"):src.index("struct rg_bus {")]
-        read = src[src.index("static int rg_bus_read("):src.index("static int rg_fetch(")] + "#endif\n"
+        read = src[src.index("static int rg_bus_read_request("):src.index("static int rg_fetch(")] + "#endif\n"
         code = r"""
 #include <assert.h>
 #include <stddef.h>

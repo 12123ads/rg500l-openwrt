@@ -1,0 +1,72 @@
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -18,6 +18,7 @@
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/rg500l_usb3.h>
+ 
+ #include "phy-mtk-io.h"
+ 
+@@ -1255,6 +1256,27 @@
+ 	struct device *dev = &instance->phy->dev;
+ 	int ret = 0;
+ 
++	/* LK supplies this board's USB3 trim in a logical devinfo array.
++	 * The factory DT offsets are not addresses in the eFuse MMIO bank.
++	 * Use the normal T-PHY programming path after decoding the word.
++	 */
++	if (instance->type == PHY_TYPE_USB3 &&
++	    of_device_is_compatible(tphy->dev->of_node, "quectel,rg500l-tphy")) {
++		struct rg_u3_trim trim;
++		const u8 *tag;
++		int len = 0;
++
++		tag = of_get_property(of_chosen, "atag,devinfo", &len);
++		if (!rg_u3_decode(tag, len, &trim))
++			return -ENODATA;
++
++		instance->efuse_intr = trim.intr;
++		instance->efuse_rx_imp = trim.rx;
++		instance->efuse_tx_imp = trim.tx;
++		instance->efuse_sw_en = true;
++		return 0;
++	}
++
+ 	/* tphy v1 doesn't support sw efuse, skip it */
+ 	if (!tphy->pdata->sw_efuse_supported) {
+ 		instance->efuse_sw_en = 0;
+--- a/drivers/usb/mtu3/mtu3_plat.c
++++ b/drivers/usb/mtu3/mtu3_plat.c
+@@ -251,9 +251,22 @@
+ 		ssusb->num_phys = 0;
+ 	}
+ 
++	of_property_read_u32(node, "mediatek,u3p-dis-msk", &ssusb->u3p_dis_msk);
++
+ 	for (i = 0; i < ssusb->num_phys; i++) {
+ 		ssusb->phys[i] = devm_of_phy_get_by_index(dev, node, i);
+ 		if (IS_ERR(ssusb->phys[i])) {
++			/* Port 0 has a working USB2 PHY independent of its
++			 * calibrated SS lane. Preserve all other probe errors.
++			 */
++			if (i == 1 && ssusb->num_phys == 2 &&
++			    PTR_ERR(ssusb->phys[i]) == -ENODATA &&
++			    of_device_is_compatible(node, "quectel,rg500l-mtu3")) {
++				ssusb->num_phys = 1;
++				ssusb->u3p_dis_msk |= BIT(0);
++				dev_warn(dev, "USB3 trim unavailable, using USB2\n");
++				break;
++			}
+ 			dev_err(dev, "failed to get phy-%d\n", i);
+ 			return PTR_ERR(ssusb->phys[i]);
+ 		}
+@@ -271,8 +284,6 @@
+ 	if (ssusb->dr_mode == USB_DR_MODE_UNKNOWN)
+ 		ssusb->dr_mode = USB_DR_MODE_OTG;
+ 
+-	of_property_read_u32(node, "mediatek,u3p-dis-msk", &ssusb->u3p_dis_msk);
+-
+ 	if (ssusb->dr_mode == USB_DR_MODE_PERIPHERAL)
+ 		goto out;
+ 

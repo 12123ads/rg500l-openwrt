@@ -116,6 +116,8 @@ static void metric(const char *key, int value, int lo, int hi)
 	if (value >= lo && value <= hi) printf(",\"%s\":%d", key, value);
 }
 
+#include "telemetry.h"
+
 /* modem_webapi get_cainfo (9048): a 1312-byte response with one 656-byte
  * group per RAT. The PCC starts at +8, the eight 72-byte SCCs at +80. */
 struct primary_carrier {
@@ -123,7 +125,7 @@ struct primary_carrier {
 	uint16_t band;
 	uint32_t pci;
 	uint64_t arfcn;
-	uint8_t other[40];
+	struct carrier_metrics measurements;
 };
 struct secondary_carrier {
 	char type[10];
@@ -131,7 +133,7 @@ struct secondary_carrier {
 	uint16_t band;
 	uint32_t pci;
 	uint64_t arfcn;
-	uint8_t other[40];
+	struct carrier_metrics measurements;
 };
 struct carrier_group {
 	uint8_t primary_count;
@@ -142,13 +144,32 @@ struct carrier_group {
 _Static_assert(sizeof(struct primary_carrier) == 64 && sizeof(struct secondary_carrier) == 72 &&
 	       sizeof(struct carrier_group) == 656, "carrier information ABI");
 
-static void carrier(unsigned nr, int secondary, unsigned band, unsigned pci, uint64_t arfcn, unsigned state)
+static void carrier(unsigned nr, int secondary, const char type[10], unsigned band, unsigned pci,
+		    uint64_t arfcn, unsigned state, unsigned ul, const struct carrier_metrics *measurements)
 {
-	printf("{\"rat\":\"%s\",\"role\":\"%s\"", nr ? "NR" : "LTE", secondary ? "SCC" : "PCC");
-	metric("band", band, 1, nr ? 1024 : 256);
-	if (pci <= (nr ? 1007u : 503u)) printf(",\"pci\":%u", pci);
-	if (arfcn <= (nr ? 3279165u : 262143u)) printf(",\"arfcn\":%u", (unsigned)arfcn);
-	if (secondary) printf(",\"state\":%u", state);
+	const char *rat = nr ? "NR" : "LTE";
+	int valid_band = band >= 1 && band <= (nr ? 1024u : 256u);
+	int valid_pci = pci <= (nr ? 1007u : 503u);
+	int valid_freq = valid_carrier_frequency(nr, arfcn);
+	printf("{\"rat\":\"%s\",\"role\":\"%s\"", rat, secondary ? "SCC" : "PCC");
+	struct json_fields fields = {1};
+	char label[11];
+	carrier_label(label,type);
+	field_text(&fields, "type", label, sizeof(label));
+	int slot = secondary ? carrier_slot(label, nr) : 0;
+	if (!secondary || slot > 0) field_int(&fields, "rat_index", slot);
+	if (valid_band) field_int(&fields, "band", band);
+	if (valid_pci) field_int(&fields, "pci", pci);
+	if (valid_freq) field_int(&fields, "arfcn", arfcn);
+	if (valid_band && valid_pci && valid_freq)
+		printf(",\"carrier_key\":\"%s:%u:%u:%u\"", rat, band, (unsigned)arfcn, pci);
+	if (secondary) {
+		field_int(&fields, "state", state);
+		if (state <= 2) printf(",\"active\":%s,\"configured\":%s",
+			state == 2 ? "true" : "false", state ? "true" : "false");
+		if (ul <= 1) field_int(&fields, "ul_configured", ul);
+	}
+	carrier_values(&fields, nr, !secondary || ul == 1, measurements);
 	putchar('}');
 }
 
@@ -161,12 +182,12 @@ static void carriers(const struct carrier_group groups[2])
 		if (g->primary_count) {
 			const struct primary_carrier *p = &g->primary;
 			if (count++) putchar(',');
-			carrier(nr, 0, p->band, p->pci, p->arfcn, 0);
+			carrier(nr, 0, p->type, p->band, p->pci, p->arfcn, 0, 1, &p->measurements);
 		}
 		for (unsigned i = 0; i < g->secondary_count; i++) {
 			const struct secondary_carrier *s = &g->secondary[i];
 			if (count++) putchar(',');
-			carrier(nr, 1, s->band, s->pci, s->arfcn, s->state);
+			carrier(nr, 1, s->type, s->band, s->pci, s->arfcn, s->state, s->ul_configured, &s->measurements);
 		}
 	}
 	putchar(']');
@@ -237,20 +258,26 @@ static int is_nr_neighbor(const struct nr_neighbor_report *report, unsigned arfc
 	return 0;
 }
 
-static int detail(void)
+static int read_detail(int live)
 {
 	_Alignas(8) unsigned char info[2248] = {0};
 	struct carrier_group ca[2] = {0};
 	int cells_ok = !invoke("ql_nw_get_cell_info", info);
-	int ca_ok = !invoke("ql_nw_get_ca_info", ca) &&
-		ca[0].primary_count <= 1 && ca[1].primary_count <= 1 &&
-		ca[0].secondary_count <= 8 && ca[1].secondary_count <= 8;
+	int ca_ok = !invoke("ql_nw_get_ca_info", ca), ca_complete = ca_ok;
+	if (ca_ok) for (int nr=0; nr<=1; nr++) {
+		if (ca[nr].primary_count > 1 || ca[nr].secondary_count > 8) {
+			memset(&ca[nr],0,sizeof(ca[nr]));
+			ca_complete = 0;
+		}
+	}
+	if (!ca_complete) ca_ok = ca_ok && (ca[0].primary_count || ca[0].secondary_count ||
+					   ca[1].primary_count || ca[1].secondary_count);
 	if (!cells_ok && !ca_ok) return 1;
 	unsigned rat = word(info), count = 0;
 	// ql_nw_get_band_info logs the two leading u16 fields as LTE and NR.
 	// These describe the serving carriers only, never the neighbour list.
-	_Alignas(8) uint16_t serving[1124] = {0};
-	int bands_ok = cells_ok && !ca_ok && !invoke("ql_nw_get_band_info", serving);
+	struct band_report serving = {0};
+	int bands_ok = cells_ok && !ca_ok && !invoke("ql_nw_get_band_info", &serving);
 	struct nr_neighbor_report neighbors;
 	int neighbors_ok = -1;
 	printf("{\"cells\":[");
@@ -262,7 +289,7 @@ static int detail(void)
 		for (unsigned i = 0; i < group[1]; i++, p += nr ? 48 : 40) {
 			unsigned pci = nr ? word(p+20) : word(p+16) >> 16;
 			unsigned arfcn = nr ? word(p+24) : word(p+20) & 65535;
-			if (pci > (nr ? 1007u : 503u) || arfcn > 3279165) continue;
+			if (pci > (nr ? 1007u : 503u) || !valid_carrier_frequency(nr, arfcn)) continue;
 			printf("%s{\"rat\":\"%s\",\"pci\":%u,\"arfcn\":%u",
 			       count++ ? "," : "", nr ? "NR" : "LTE", pci, arfcn);
 			int matched = ca_ok && cell_carrier(&ca[nr], nr, pci, arfcn);
@@ -273,19 +300,47 @@ static int detail(void)
 				neighbor = neighbors_ok && is_nr_neighbor(&neighbors, arfcn, pci);
 			}
 			if (neighbor) printf(",\"role\":\"neighbor\"");
-			else if (!i && bands_ok) metric("band", serving[nr], 1, nr ? 1024 : 256);
-			const unsigned char *m = p + (nr ? 32 : 24);
-			metric("rsrp", word(m), -156, -30);
-			metric("rsrq", word(m+4), -43, -1);
-			if (word(m) || word(m+4)) metric("sinr", word(m+8), -40, 60);
+			else if (!i && bands_ok && arfcn == (nr ? serving.nr_dl_arfcn : serving.lte_dl_earfcn))
+				metric("band", nr ? serving.nr_band : serving.lte_band, 1, nr ? 1024 : 256);
+			struct json_fields fields = {1};
+			cell_values(&fields, p, nr, i);
 			putchar('}');
 		}
 	}
 	putchar(']');
 	if (ca_ok) carriers(ca);
+	if (live && ca_ok && !ca_complete) printf(",\"carriers_complete\":false");
+	if (live && cells_ok && (rat == 4 || rat == 18 || rat == 19))
+		printf(",\"serving_rat\":%u",rat);
+	if (live && neighbors_ok == 1) {
+		unsigned n = 0;
+		printf(",\"nr_neighbors\":[");
+		for (unsigned i=0; i<neighbors.frequency_count; i++) {
+			const struct nr_neighbor_frequency *freq = &neighbors.frequencies[i];
+			if (!valid_carrier_frequency(1,freq->arfcn)) continue;
+			for (unsigned j=0; j<freq->cell_count; j++) {
+				const struct nr_neighbor_cell *cell = &freq->cells[j];
+				if (cell->pci > 1007) continue;
+				printf("%s{\"arfcn\":%u,\"pci\":%u",n++ ? "," : "",freq->arfcn,cell->pci);
+				struct json_fields f = {1};
+				for (unsigned k=0; k<3; k++) {
+					int value = (int32_t)cell->unused_signal[k];
+					static const char *const names[] = {"ss_rsrp_raw","ss_rsrq_raw","ss_sinr_raw"};
+					if (value != -9999 && value != 65535 && value != -255 &&
+					    (value != -1 || k == 2) && (k == 2 || value))
+						field_int(&f,names[k],value);
+				}
+				putchar('}');
+			}
+		}
+		putchar(']');
+	}
 	puts("}");
 	return !count && !ca_ok;
 }
+
+static int detail(void) { return read_detail(0); }
+static int live_detail(void) { return read_detail(1); }
 
 static void print_mask(const uint32_t *mask, unsigned words)
 {
@@ -557,7 +612,10 @@ int main(int argc, char **argv)
 	int sms = !strcmp(argv[1], "sms") || !strcmp(argv[1], "send") ||
 		!strcmp(argv[1], "sms_delete") || !strcmp(argv[1], "sms_store");
 	struct { const char *name; int (*run)(void); } commands[] = {
-		{"detail", detail}, {"controls", controls}, {"lock", restrict_network},
+		{"detail", detail}, {"live_detail", live_detail}, {"band", radio_band}, {"signal", radio_signal},
+		{"measurements", radio_measurements}, {"registration", radio_registration},
+		{"tdd", radio_tdd}, {"csi", radio_csi},
+		{"ambr", radio_ambr}, {"quick_endc", endc}, {"controls", controls}, {"lock", restrict_network},
 		{"set_bands", set_bands}, {"set_cells", set_cells},
 		{"mimo", mimo}, {"endc", endc}, {"mimo_set", mimo_set},
 		{"plmn_set", plmn_set},
@@ -573,7 +631,10 @@ int main(int argc, char **argv)
 		sigemptyset(&action.sa_mask);
 		if (sigaction(SIGALRM, &action, NULL)) return 2;
 	}
-	alarm(18);
+	int brief = run == radio_band || run == radio_signal || run == radio_measurements ||
+		run == radio_registration || run == radio_tdd || run == radio_csi ||
+		run == radio_ambr || !strcmp(argv[1], "quick_endc");
+	alarm(brief ? 2 : 18);
 	lib = dlopen("/usr/lib/libqlril.so", RTLD_NOW | RTLD_LOCAL);
 	if (!lib) return 2;
 	int (*init)(int) = symbol(sms ? "ql_sms_init" : "ql_nw_init");

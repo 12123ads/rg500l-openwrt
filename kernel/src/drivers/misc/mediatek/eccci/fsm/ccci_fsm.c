@@ -10,6 +10,9 @@
 #include "ccci_fsm_internal.h"
 #include "linux/reboot.h"
 #include <linux/bootprof.h>
+#ifdef CONFIG_RG500L_MED
+#include <linux/rg500l_med_link.h>
+#endif
 
 /* scp notify event*/
 enum SCP_NOTIFY_EVENT {
@@ -27,7 +30,6 @@ static void fsm_finish_command(struct ccci_fsm_ctl *ctl,
 static void fsm_finish_event(struct ccci_fsm_ctl *ctl,
 	struct ccci_fsm_event *event);
 
-static int needforcestop;
 static bool sForceWakeup;
 
 int force_md_stop(struct ccci_fsm_monitor *monitor_ctl)
@@ -35,8 +37,9 @@ int force_md_stop(struct ccci_fsm_monitor *monitor_ctl)
 	int ret = -1;
 	struct ccci_fsm_ctl *ctl = fsm_get_entity_by_md_id(monitor_ctl->md_id);
 
-	needforcestop = 1;
-	ret = fsm_append_command(ctl, CCCI_COMMAND_STOP, 0);
+	if (!ctl)
+		return -ENODEV;
+	ret = fsm_append_command(ctl, CCCI_COMMAND_STOP, FSM_CMD_FLAG_FORCE_STOP);
 	CCCI_NORMAL_LOG(monitor_ctl->md_id, FSM,
 			"force md stop\n");
 	return ret;
@@ -78,6 +81,10 @@ static struct ccci_fsm_command *fsm_check_for_ee(struct ccci_fsm_ctl *ctl,
 static inline int fsm_broadcast_state(struct ccci_fsm_ctl *ctl,
 	enum MD_STATE state)
 {
+	bool first = IS_ENABLED(CONFIG_RG500L_MED) &&
+		     (state == BOOT_WAITING_FOR_HS1 || state == GATED);
+	int ret = 0;
+
 	if (unlikely(ctl->md_state != BOOT_WAITING_FOR_HS2 && state == READY)) {
 		CCCI_NORMAL_LOG(ctl->md_id, FSM,
 		"ignore HS2 when md_state=%d\n",
@@ -85,6 +92,13 @@ static inline int fsm_broadcast_state(struct ccci_fsm_ctl *ctl,
 		return 0;
 	}
 
+	/* Before HS1, MED must own its queues. Publish GATED only after its
+	 * release was acknowledged and both DMA engines have been fenced. */
+	if (first) {
+		ret = ccci_hif_state_notification(ctl->md_id, state);
+		if (ret)
+			return ret;
+	}
 	CCCI_NORMAL_LOG(ctl->md_id, FSM,
 		"md_state change from %d to %d\n",
 		ctl->md_state, state);
@@ -94,11 +108,12 @@ static inline int fsm_broadcast_state(struct ccci_fsm_ctl *ctl,
 	 * otherwise send message on HS2 may fail
 	 */
 	ccci_port_md_status_notify(ctl->md_id, state);
-	ccci_hif_state_notification(ctl->md_id, state);
+	if (!first)
+		ret = ccci_hif_state_notification(ctl->md_id, state);
 #ifdef FEATURE_SCP_CCCI_SUPPORT
 	schedule_work(&ctl->scp_ctl.scp_md_state_sync_work);
 #endif
-	return 0;
+	return ret;
 }
 
 static void fsm_routine_zombie(struct ccci_fsm_ctl *ctl)
@@ -257,14 +272,15 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 		goto success;
 	if (ctl->curr_state != CCCI_FSM_GATED) {
 		fsm_finish_command(ctl, cmd, -1);
-		fsm_routine_zombie(ctl);
+		if (ctl->curr_state != CCCI_FSM_STARTING || !atomic_read(&ctl->needforcestop))
+			fsm_routine_zombie(ctl);
 		return;
 	}
 	ctl->last_state = ctl->curr_state;
 	ctl->curr_state = CCCI_FSM_STARTING;
 	__pm_stay_awake(ctl->wakelock);
 	/* 2. poll for critical users exit */
-	while (count < BOOT_TIMEOUT/EVENT_POLL_INTEVAL && !needforcestop) {
+	while (count < BOOT_TIMEOUT/EVENT_POLL_INTEVAL && !atomic_read(&ctl->needforcestop)) {
 		if (ccci_port_check_critical_user(ctl->md_id) == 0) {
 			user_exit = 1;
 			break;
@@ -292,14 +308,22 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	spin_unlock_irqrestore(&ctl->event_lock, flags);
 	/* 3. action and poll event queue */
 	ccci_md_pre_start(ctl->md_id);
-	fsm_broadcast_state(ctl, BOOT_WAITING_FOR_HS1);
+	ret = fsm_broadcast_state(ctl, BOOT_WAITING_FOR_HS1);
+	if (IS_ENABLED(CONFIG_RG500L_MED) && ret) {
+		CCCI_ERROR_LOG(ctl->md_id, FSM, "MED handoff failed before MD start: %d\n", ret);
+		ccci_md_post_start(ctl->md_id);
+		ctl->curr_state = CCCI_FSM_GATED;
+		fsm_finish_command(ctl, cmd, -1);
+		__pm_relax(ctl->wakelock);
+		return;
+	}
 	ret = ccci_md_start(ctl->md_id);
 	if (ret)
 		goto fail;
 	ctl->boot_count++;
 	count = 0;
 	hs_timeout = BOOT_TIMEOUT;
-	while (count < hs_timeout/EVENT_POLL_INTEVAL) {
+	while (count < hs_timeout/EVENT_POLL_INTEVAL && !atomic_read(&ctl->needforcestop)) {
 		spin_lock_irqsave(&ctl->event_lock, flags);
 		if (!list_empty(&ctl->event_queue)) {
 			event = list_first_entry(&ctl->event_queue,
@@ -361,6 +385,12 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	}
 	/* 4. check result, finish command */
 fail:
+	if (atomic_read(&ctl->needforcestop)) {
+		/* The queued STOP takes over STARTING. No handshake timed out. */
+		__pm_relax(ctl->wakelock);
+		fsm_finish_command(ctl, cmd, -1);
+		return;
+	}
 	if (hs1_got)
 		fsm_routine_exception(ctl, NULL, EXCEPTION_HS2_TIMEOUT);
 	else
@@ -396,12 +426,13 @@ static void fsm_routine_stop(struct ccci_fsm_ctl *ctl,
 	/* 1. state sanity check */
 	if (ctl->curr_state == CCCI_FSM_GATED)
 		goto success;
-	if (ctl->curr_state != CCCI_FSM_READY
-			&& ctl->curr_state != CCCI_FSM_EXCEPTION) {
+	if (ctl->curr_state != CCCI_FSM_READY && ctl->curr_state != CCCI_FSM_EXCEPTION &&
+	    !(ctl->curr_state == CCCI_FSM_STARTING && atomic_read(&ctl->needforcestop))) {
 		fsm_finish_command(ctl, cmd, -1);
 		fsm_routine_zombie(ctl);
 		return;
 	}
+	__pm_stay_awake(ctl->wakelock);
 	ctl->last_state = ctl->curr_state;
 	ctl->curr_state = CCCI_FSM_STOPPING;
 	/* 2. pre-stop: polling MD for infinit sleep mode */
@@ -416,7 +447,12 @@ static void fsm_routine_stop(struct ccci_fsm_ctl *ctl,
 		fsm_check_ee_done(&ctl->ee_ctl, EE_DONE_TIMEOUT);
 	}
 	/* to block port's write operation, must after EE flow done */
-	fsm_broadcast_state(ctl, WAITING_TO_STOP);
+	if (fsm_broadcast_state(ctl, WAITING_TO_STOP) &&
+	    IS_ENABLED(CONFIG_RG500L_MED)) {
+		__pm_relax(ctl->wakelock);
+		fsm_finish_command(ctl, cmd, -1);
+		return;
+	}
 	/*reset fsm poller*/
 	ctl->poller_ctl.poller_state = FSM_POLLER_RECEIVED_RESPONSE;
 	wake_up(&ctl->poller_ctl.status_rx_wq);
@@ -435,11 +471,16 @@ static void fsm_routine_stop(struct ccci_fsm_ctl *ctl,
 		fsm_finish_event(ctl, event);
 	}
 	spin_unlock_irqrestore(&ctl->event_lock, flags);
-	/* 6. always end in stopped state */
+	__pm_relax(ctl->wakelock);
 success:
+	if (IS_ENABLED(CONFIG_RG500L_MED) && fsm_broadcast_state(ctl, GATED)) {
+		fsm_finish_command(ctl, cmd, -1);
+		return;
+	}
 	ctl->last_state = ctl->curr_state;
 	ctl->curr_state = CCCI_FSM_GATED;
-	fsm_broadcast_state(ctl, GATED);
+	if (!IS_ENABLED(CONFIG_RG500L_MED))
+		fsm_broadcast_state(ctl, GATED);
 	fsm_finish_command(ctl, cmd, 1);
 }
 
@@ -492,6 +533,50 @@ static void fsm_routine_wdt(struct ccci_fsm_ctl *ctl,
 	fsm_finish_command(ctl, cmd, 1);
 }
 
+static void fsm_queue_command(struct ccci_fsm_ctl *ctl, struct ccci_fsm_command *cmd)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctl->command_lock, flags);
+	if (cmd->flag & FSM_CMD_FLAG_FORCE_STOP)
+		atomic_inc(&ctl->needforcestop);
+	list_add_tail(&cmd->entry, &ctl->command_queue);
+	spin_unlock_irqrestore(&ctl->command_lock, flags);
+	wake_up(&ctl->command_wq);
+}
+
+#ifdef CONFIG_RG500L_MED
+/* MBOX2 latches its first failure and disables the IRQ for this boot.
+ * Reserve that one request even when packet allocations are failing. */
+static struct ccci_fsm_command med_assert_cmd;
+
+static bool fsm_med_can_assert(const struct ccci_fsm_ctl *ctl)
+{
+	return READ_ONCE(ctl->curr_state) == CCCI_FSM_READY && READ_ONCE(ctl->md_state) == READY;
+}
+
+void rg_med_request_md_assert(void)
+{
+	struct ccci_fsm_ctl *ctl = fsm_get_entity_by_md_id(MD_SYS1);
+
+	if (ctl && fsm_med_can_assert(ctl)) {
+		med_assert_cmd.cmd_id = CCCI_COMMAND_MED_ASSERT;
+		fsm_queue_command(ctl, &med_assert_cmd);
+	}
+}
+
+/* The STOP command can disable CCIF and power down MD1 after the IRQ
+ * accepted the request. Recheck on the thread that performs that stop. */
+static void fsm_routine_med_assert(struct ccci_fsm_ctl *ctl, struct ccci_fsm_command *cmd)
+{
+	int ret = -ENODEV;
+
+	if (fsm_med_can_assert(ctl))
+		ret = ccci_md_force_assert(ctl->md_id, MD_FORCE_ASSERT_BY_MED, NULL, 0);
+	fsm_finish_command(ctl, cmd, ret ? -1 : 1);
+}
+#endif
+
 static int fsm_main_thread(void *data)
 {
 	struct ccci_fsm_ctl *ctl = (struct ccci_fsm_ctl *)data;
@@ -532,6 +617,11 @@ static int fsm_main_thread(void *data)
 			fsm_routine_exception(ctl, cmd,
 				EXCEPTION_MD_NO_RESPONSE);
 			break;
+#ifdef CONFIG_RG500L_MED
+		case CCCI_COMMAND_MED_ASSERT:
+			fsm_routine_med_assert(ctl, cmd);
+			break;
+#endif
 		default:
 			fsm_finish_command(ctl, cmd, -1);
 			fsm_routine_zombie(ctl);
@@ -571,9 +661,7 @@ int fsm_append_command(struct ccci_fsm_ctl *ctl,
 		flag &= ~FSM_CMD_FLAG_WAIT_FOR_COMPLETE;
 	cmd->flag = flag;
 
-	spin_lock_irqsave(&ctl->command_lock, flags);
-	list_add_tail(&cmd->entry, &ctl->command_queue);
-	spin_unlock_irqrestore(&ctl->command_lock, flags);
+	fsm_queue_command(ctl, cmd);
 	CCCI_NORMAL_LOG(ctl->md_id, FSM,
 		"command %d is appended %x from %ps\n",
 		cmd_id, flag,
@@ -581,7 +669,6 @@ int fsm_append_command(struct ccci_fsm_ctl *ctl,
 	/* after this line, only dereference cmd
 	 * when "wait-for-complete"
 	 */
-	wake_up(&ctl->command_wq);
 	if (flag & FSM_CMD_FLAG_WAIT_FOR_COMPLETE) {
 		wait_event(cmd->complete_wq, cmd->complete != 0);
 		if (cmd->complete != 1)
@@ -602,6 +689,12 @@ static void fsm_finish_command(struct ccci_fsm_ctl *ctl,
 		"command %d is completed %d by %ps\n",
 		cmd->cmd_id, result,
 		__builtin_return_address(0));
+#ifdef CONFIG_RG500L_MED
+	if (cmd == &med_assert_cmd)
+		return;
+#endif
+	if (cmd->flag & FSM_CMD_FLAG_FORCE_STOP)
+		atomic_dec(&ctl->needforcestop);
 	if (cmd->flag & FSM_CMD_FLAG_WAIT_FOR_COMPLETE) {
 		spin_lock_irqsave(&ctl->cmd_complete_lock, flags);
 		cmd->complete = result;
@@ -714,6 +807,7 @@ int ccci_fsm_init(int md_id)
 	spin_lock_init(&ctl->command_lock);
 	spin_lock_init(&ctl->cmd_complete_lock);
 	atomic_set(&ctl->fs_ongoing, 0);
+	atomic_set(&ctl->needforcestop, 0);
 	snprintf(ctl->wakelock_name, sizeof(ctl->wakelock_name),
 		"md%d_wakelock", ctl->md_id + 1);
 	ctl->wakelock = wakeup_source_register(NULL, ctl->wakelock_name);

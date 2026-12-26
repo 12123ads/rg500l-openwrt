@@ -2001,7 +2001,6 @@ static int ccmni_rx_callback(int md_id, int ccmni_idx, struct sk_buff *skb,
 	skb_set_mac_header(skb, -ETH_HLEN);
 	skb_reset_network_header(skb);
 	skb->dev = dev;
-	skb->ip_summed = CHECKSUM_NONE;
 	skb_len = skb->len;
 
 	if (ccmni_rx_profile) {

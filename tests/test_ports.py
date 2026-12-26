@@ -16,7 +16,7 @@ class Ports(unittest.TestCase):
         for ss in (False, True):
             src = '/include/ "rg500l.dts"\n/include/ "ports.dtsi"\n'
             if ss:
-                src += '/include/ "ports-usb3.dtsi"\n'
+                src += '/include/ "mt6890-usb3.dtsi"\n'
             with tempfile.TemporaryDirectory(dir=".") as tmp:
                 dt = Path(tmp, "board.dtb")
                 subprocess.run(["dtc", "-q", "-i", "kernel", "-o", dt, "-"],
@@ -28,6 +28,11 @@ class Ports(unittest.TestCase):
 
                 usb = "usb@11201000"
                 self.assertEqual(get(usb, "dr_mode"), "peripheral")
+                self.assertNotIn("usb-role-switch", subprocess.check_output(
+                    ["fdtget", "-p", dt, "/" + usb], text=True).splitlines())
+                xhci = usb + "/xhci0@11200000"
+                self.assertEqual(get(xhci, "compatible"), "mediatek,mtk-xhci")
+                self.assertEqual(get(xhci, "status"), "disabled")
                 self.assertEqual(get(usb, "maximum-speed"), "super-speed" if ss else "high-speed")
                 self.assertEqual(get(usb, "phys", "x"), "64 3 65 4" if ss else "64 3")
                 self.assertEqual(get("usb-phy@11e30000/usb3-phy0@11e30700", "status"),
@@ -109,6 +114,7 @@ class Ports(unittest.TestCase):
 
     def test_gadget(self):
         init = Path("firmware/files/etc/init.d/rg-usb").read_text()
+        at_init = Path("firmware/files/etc/init.d/rg-usb-at").read_text()
         worker = Path("firmware/adb/gadget.sh").read_text()
         with tempfile.TemporaryDirectory(dir="work") as tmp:
             root = Path(tmp).resolve()
@@ -126,7 +132,7 @@ class Ports(unittest.TestCase):
 uci() {
     case "$3" in
         rg_ports.usb.mode) [ -n "$requested" ] && echo "$requested";;
-        rg_ports.usb.at) echo "$serial_port";;
+        rg_ports.usb.at) [ -n "$serial_port" ] && echo "$serial_port";;
         rg_ports.usb.adb) [ -n "$adb_setting" ] && echo "$adb_setting";;
         *) return 1;;
     esac
@@ -135,13 +141,14 @@ logger() { :; }
 procd_open_instance() { :; }
 procd_set_param() {
     if [ "$1" = command ]; then
+        if [ "$2" = /usr/libexec/rg-usb-at ]; then touch "$at_service"; return; fi
         test "$2" = /usr/libexec/rg-adb || exit 1
         printf '%s\\n' "$3" "$4" "$5" "$6" >"$argsfile"
     fi
 }
 procd_close_instance() { :; }
-start_service
-"""
+start_service || exit $?
+""" + at_init + "\nstart_service\n"
             worker = worker.replace("/sys/kernel/config/usb_gadget", str(root))
             worker = worker.replace("/sys/class/udc", str(root / "udc"))
             worker = worker.replace("/etc/rg500l/", str(root / "etc") + "/")
@@ -177,19 +184,21 @@ echo() {
     command echo "$@"
 }
 """ + worker
-            cases = [("", 0, "", ""), ("ncm", 1, "1", ""), ("rndis", 1, "1", "bind-failure"),
-                     ("rndis", 1, "1", ""), ("ncm", 1, "1", "adb-failure"), ("ncm", 0, "0", ""),
-                     ("ecm", 1, "0", ""), ("ecm", 0, "1", "")]
-            argsfile, bound = root / "args", root / "bound"
-            for requested, at, adb_setting, fault in cases:
-                mode = requested or "ecm"
-                env = dict(os.environ, requested=requested, serial_port=str(at), fault=fault, adb_setting=adb_setting,
-                           argsfile=str(argsfile), bound=str(bound))
-                with self.subTest(mode=mode, at=at, fault=fault):
+            cases = [("", "", "", ""), ("ncm", "1", "1", ""), ("rndis", "1", "1", "bind-failure"),
+                     ("rndis", "1", "1", ""), ("ncm", "1", "1", "adb-failure"), ("ncm", "0", "0", ""),
+                     ("ecm", "1", "0", ""), ("ecm", "0", "1", "")]
+            argsfile, bound, at_service = root / "args", root / "bound", root / "at-service"
+            for requested, at_setting, adb_setting, fault in cases:
+                mode, at = requested or "ecm", at_setting or "1"
+                env = dict(os.environ, requested=requested, serial_port=at_setting, fault=fault, adb_setting=adb_setting,
+                           argsfile=str(argsfile), bound=str(bound), at_service=str(at_service))
+                with self.subTest(mode=mode, at=at_setting, fault=fault):
                     bound.unlink(missing_ok=True)
+                    at_service.unlink(missing_ok=True)
                     subprocess.run(["sh", "-c", init], env=env, cwd=root, check=True)
                     args = argsfile.read_text().splitlines()
-                    self.assertEqual(args, [udc, mode, str(at), adb_setting or "1"])
+                    self.assertEqual(args, [udc, mode, at, adb_setting or "1"])
+                    self.assertEqual(at_service.exists(), at == "1")
                     result = subprocess.run(["sh", "-c", worker, "worker", *args],
                                             env=env, cwd=root, timeout=4)
                     self.assertEqual(result.returncode == 0, fault != "adb-failure")
@@ -205,7 +214,7 @@ echo() {
                     self.assertEqual((gadget / "strings/0x409/serialnumber").read_text(),
                                      usb.replace(":", ""))
                     self.assertFalse((config / "ffs.adb").is_symlink())
-                    self.assertEqual((config / "acm.GS0").is_symlink(), bool(at) and fault != "bind-failure")
+                    self.assertEqual((config / "acm.GS0").is_symlink(), at == "1" and fault != "bind-failure")
                     self.assertEqual((gadget / "os_desc/c.1").is_symlink(), mode == "rndis")
                     self.assertEqual((gadget / "os_desc/use").read_text().strip(), str(int(mode == "rndis")))
                     if mode == "rndis":
@@ -288,6 +297,9 @@ pidof() { [ "$test_daemon" = running ] && [ "$1" = adbd_usb ]; }
                 (config / "network").symlink_to("../../functions/" + name + ".usb0")
                 self.assertIn("ECM=unlinked network=" + name, observe())
             self.assertIn("mode=peripheral role=unseen policy=disabled", baseline)
+            xhci = dt / "usb@11201000/xhci0@11200000/status"
+            put(xhci, b"disabled\0")
+            self.assertIn("mode=peripheral role=unseen policy=disabled", observe())
             self.assertEqual(baseline.count("pair=match downstream=unknown policy=disabled"), 4)
 
             (config / "debug").symlink_to("../../functions/ffs.adb")

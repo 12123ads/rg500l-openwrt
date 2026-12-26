@@ -1687,10 +1687,13 @@ static int component_carriers(void *data) {
         struct itimerval remaining = { .it_value = { .tv_sec = 5, .tv_usec = 500000 } };
         if (setitimer(ITIMER_REAL, &remaining, NULL)) abort();
     }
+    if (!access("ca-wire", F_OK)) return reply_from("ca-wire",data,1312);
     if (!access("ca-error", F_OK)) return 2;
     if (!access("ca-empty", F_OK)) return 0;
     if (!access("ca-invalid", F_OK)) { p[72] = 9; return 0; }
     /* Original get_cainfo uses offsets 0/72 and 656/728 for the counts. */
+    memcpy(p+8,"LTE PCC",7); memcpy(p+664,"NR PCC",6); memcpy(p+736,"NR SCC 2",8);
+    memset(p+32,0xff,36); memset(p+688,0xff,36); memset(p+768,0xff,36);
     p[656] = 1; p[674] = 78; p[676] = 33; p[680] = 240;
     if (!access("sa-pcc-only", F_OK)) return 0;
     p[0] = p[728] = 1;
@@ -1699,10 +1702,21 @@ static int component_carriers(void *data) {
     return 0;
 }
 static int serving(void *data) {
+    if (!access("band-report",F_OK)) return reply_from("band-report",data,128);
     uint16_t *bands = data;
     bands[0] = 3; bands[1] = 78;
+    uint32_t dl = 250;
+    memcpy((char *)data+44,&dl,4);
+    dl = 240;
+    memcpy((char *)data+52,&dl,4);
     return 0;
 }
+static int signal_report(void *data, int *level) { *level=3; return reply_from("signal-report",data,600); }
+static int measurements(void *data) { return reply_from("meas-report",data,476); }
+static int registration_report(void *data) { return reply_from("reg-report",data,64); }
+static int operator_report(void *data) { return reply_from("names-report",data,138); }
+static int tdd_report(void *data) { return reply_from("tdd-report",data,48); }
+static int csi_report(void *data) { return reply_from("csi-report",data,36); }
 static int bands(void *data) {
     struct bands *b = data;
     if (b->mode == 1) {
@@ -1760,6 +1774,12 @@ static int send_pdu(void *data) {
 static void *lookup(const char *name) {
     if (!strcmp(name, "ql_sms_init") || !strcmp(name, "ql_nw_init")) return init;
     if (!strcmp(name, "ql_nw_get_cell_info")) return cells;
+    if (!strcmp(name, "ql_nw_get_signal_strength")) return signal_report;
+    if (!strcmp(name, "ql_nw_get_meas_info")) return measurements;
+    if (!strcmp(name, "ql_nw_get_data_reg_status")) return registration_report;
+    if (!strcmp(name, "ql_nw_get_mobile_operator_name")) return operator_report;
+    if (!strcmp(name, "ql_nw_get_nr_tdd_config")) return tdd_report;
+    if (!strcmp(name, "ql_nw_get_csi_report_config")) return csi_report;
     if (!strcmp(name, "ql_nw_get_ca_info")) return component_carriers;
     if (!strcmp(name, "ql_nw_get_errc_nr_meas_info")) return nr_measurements;
     if (!strcmp(name, "ql_nw_get_band_info")) return serving;
@@ -1773,7 +1793,7 @@ static void *lookup(const char *name) {
     return NULL;
 }
 """
-        subprocess.run(["cc", "-x", "c", "-", "-o", "ril"], cwd=self.cwd,
+        subprocess.run(["cc", "-I", str(FILES.parent), "-x", "c", "-", "-o", "ril"], cwd=self.cwd,
                        env={"PATH": "/usr/bin:/bin", "TMPDIR": str(self.cwd)},
                        input=source, text=True, check=True)
         cells = bytearray(2248)
@@ -1862,6 +1882,116 @@ static void *lookup(const char *name) {
             state.touch()
             self.assertEqual(detail(), fixture[expected])
             state.unlink()
+
+    def test_v121_measurements(self):
+        cells = self.install_ril_fixture()
+        ca = bytearray(1312)
+        ca[0] = ca[656] = ca[728] = 1
+        ca[8:15], ca[664:670], ca[736:745] = b"LTE PCC", b"NR PCC", b'NR SCC 3"'
+        struct.pack_into("<HIQ", ca, 18, 3, 42, 250)
+        struct.pack_into("<HIQ", ca, 674, 78, 33, 240)
+        struct.pack_into("<H", ca, 748, 78)
+        struct.pack_into("<IQ", ca, 752, 33, 0)
+        struct.pack_into("<Q", ca, 760, 200)
+        ca[747] = 0
+        struct.pack_into("<HH", ca, 32, 0, 5)
+        struct.pack_into("<HH", ca, 688, 14, 11)
+        struct.pack_into("<HHHH", ca, 768, 11, 11, 4, 2)
+        struct.pack_into("<H", ca, 768+28, 7)
+        struct.pack_into("<h", cells, 456+22, -83)
+        struct.pack_into("<i", cells, 456+32, -1)
+        struct.pack_into("<Q", cells, 1288, 0x123456789)
+        cells[1296:1302] = b"001001"
+        struct.pack_into("<I", cells, 1288+16, 1234)
+        struct.pack_into("<h", cells, 1288+28, -76)
+        struct.pack_into("<i", cells, 1288+40, 0)
+        struct.pack_into("<I", cells, 1288+44, 11)
+        (self.cwd / "cell-info").write_bytes(cells)
+        for state, active in [(0,False), (1,False), (2,True), (255,None)]:
+            ca[746] = state
+            (self.cwd / "ca-wire").write_bytes(ca)
+            result = self.call("detail", part="live")
+            pcc, nr, scc = result["carriers"]
+            self.assertEqual((pcc["dl_bandwidth"],nr["dl_bandwidth"],nr["ul_bandwidth"]), (1.4,70,100))
+            self.assertEqual((scc["type"],scc["rat_index"],scc.get("active"),scc["dl_tput"]),
+                             ("NR SCC 3",3,active,7*8192))
+            self.assertEqual(scc.get("configured"), None if state==255 else state in (1,2))
+            self.assertFalse(any(k in scc for k in ("ul_bandwidth","ul_mimo","ul_tput","pucch_tx_pwr")))
+            lte, serving = result["cells"][:2]
+            self.assertEqual((lte["rssi"], lte["sinr"], serving["rssi"], serving["sinr"]), (-83,-1,-76,0))
+            self.assertEqual((serving["cell_id"],serving["tac"],serving["timing_advance"],serving["broadcast_plmn"]),
+                             (0x123456789,1234,11,"001001"))
+        signal = bytearray(600)
+        signal[188] = signal[198] = 1
+        struct.pack_into("<hhhh",signal,190,-76,-10,-89,-1)
+        signal[200:206] = b"NR PCC"
+        struct.pack_into("<hhhh",signal,210,-82,-255,-80,-77)
+        struct.pack_into("<hhhh",signal,218,-1,10,20,0)
+        struct.pack_into("<hhhh",signal,226,-100,-90,-92,-95)
+        (self.cwd/"signal-report").write_bytes(signal)
+        native = self.call("detail",part="signal")["topics"]["radio.signal"]["nr"]
+        paths = native["carriers"][0]
+        self.assertEqual((native["rssi"],native["snr"],paths["carrier_slot"]),(-76,-1,0))
+        self.assertEqual(paths["rssi_rx"],[{"rx":0,"value":-82},{"rx":2,"value":-80},{"rx":3,"value":-77}])
+        self.assertEqual([r["value"] for r in paths["ssb_snr_rx"]],[-1,10,20,0])
+        meas = bytearray(476)
+        meas[184] = 1
+        meas[186:192] = b"NR PCC"
+        meas[196:198] = bytes([102, 3])
+        struct.pack_into("<hhh",meas,198,413,-89,-11)
+        (self.cwd/"meas-report").write_bytes(meas)
+        report = self.call("detail",part="measurements")["topics"]["radio.measurements"]["carriers"][0]
+        self.assertEqual((report["path_loss_raw"],report["brsrp_raw"],report["rank_indicator"]), (102,413,3))
+        self.assertNotIn("path_loss",report)
+        self.assertNotIn("brsrp",report)
+        meas[196] = 255
+        struct.pack_into("<h",meas,198,-9999)
+        (self.cwd/"meas-report").write_bytes(meas)
+        report = self.call("detail",part="measurements")["topics"]["radio.measurements"]["carriers"][0]
+        self.assertNotIn("path_loss_raw",report)
+        self.assertNotIn("brsrp_raw",report)
+        band = bytearray(128)
+        struct.pack_into("<H",band,2,78)
+        band[20:26], band[28:34] = b"100MHz", b"65535\x00"
+        band[66:74], band[81:89] = b"150 Mbps", b"250 Kbps"
+        (self.cwd/"band-report").write_bytes(band)
+        self.assertEqual(self.call("query",name="ambr")["rates"], {"net_ambr_dl_mbps":150,"net_ambr_ul_mbps":0.25})
+        reported = self.call("detail",part="band")["topics"]["radio.band"]["nr"]
+        self.assertEqual(reported["dl_bandwidth"],100)
+        self.assertNotIn("ul_bandwidth",reported)
+        self.assertNotIn("ul_bandwidth_raw",reported)
+        band[28:36]=b"tokenX\x00\x00"
+        (self.cwd/"band-report").write_bytes(band)
+        reported = self.call("detail",part="band")["topics"]["radio.band"]["nr"]
+        self.assertEqual(reported["ul_bandwidth_raw"],"tokenX")
+        self.assertNotIn("ul_bandwidth",reported)
+        reg = bytearray(64)
+        struct.pack_into("<i",reg,4,18)
+        struct.pack_into("<i",reg,16,6)
+        reg[20:23], reg[24:26] = b"001",b"01"
+        struct.pack_into("<Q",reg,32,123456)
+        struct.pack_into("<I",reg,48,235)
+        (self.cwd/"reg-report").write_bytes(reg)
+        r = self.call("plmn",part="registration")["topics"]["network.registration"]
+        self.assertEqual((r["roaming"],r["mcc"],r["mnc"],r["plmn"],r["cid"],r["tac"]), (1,"001","01","00101",123456,235))
+        (self.cwd/"tdd-report").write_bytes(struct.pack("<12i",1,3,6,2,10,2,0,0,0,0,0,0))
+        tdd=self.call("detail",part="tdd")["topics"]["diagnostics.tdd"]["patterns"]
+        self.assertEqual((tdd[0]["number_of_dl_slot"],tdd[1]),(6,{"valid":0}))
+        self.assertEqual(self.call("detail",part="counters"),{"ok":False,"error":"invalid"})
+
+    def test_combined_context(self):
+        (self.cwd/"cgcontrdp").write_text('+CGCONTRDP: 1,,"test"\n+CGCONTRDP: 1,,"test"\n+CGCONTRDP: 2,,"ims"\nOK\n')
+        (self.cwd/"c5gqos1").write_text("+C5GQOSRDP: 1,6,,,,,2048000,204800\n+C5GQOSRDP: 1,9\nOK\n")
+        (self.cwd/"c5gqos2").write_text("ERROR\n")
+        (self.cwd/"epsqos1").write_text("+CGEQOSRDP: 1,8,,,,,0,\nOK\n")
+        (self.cwd/"epsqos2").write_text("OK\n")
+        self.assertEqual(self.call("query",name="qos")["qos"],[
+            {"cid":1,"five_qi":6,"ambr_downlink_mbps":2048,"ambr_uplink_mbps":204.8},
+            {"cid":1,"five_qi":9},{"cid":1,"qci":8}])
+        (self.cwd/"reply").write_text("+CSCON: 4,0,9,5,1\n+CSCON: 4,1,7,4,0\nOK\n")
+        rrc=self.call("plmn",part="rrc")["topics"]["network.rrc"]
+        self.assertEqual(rrc["con_status"],{"mode":0,"state":9,"access":5,"core_network":1})
+        self.assertEqual(rrc["connections"][1]["state"],7)
 
     def test_ril_controls_and_sms(self):
         self.install_ril_fixture()

@@ -17,12 +17,10 @@ SOURCES = {
     "luci": ("140badcef72924e8bfa895c74525d79575462520",
              "4003806675bba9df3b7f2a1f3ce68c31fff001e5b67a3ad47fd9a9a59d35f4b9"),
 }
-THEMES = {
-    "luci-theme-argon": ("jerrykuku", "ffddd4c3c27c55031881c7e7906f649206c4ee04",
-                         "d39c7dbdcedbeb4a53fff6a7436f5f86564b5162705a5a1b69477e1405968250"),
-    "luci-theme-glass": ("rchen14b", "d3207f55c7a9f52c1bf59e02fdd484fc8453620f",
-                         "62d70cdc502f9cbcf2a97e7fd14c25451cbbb6f410642d7bd3d9374821831b46"),
-}
+ARGON = ("ffddd4c3c27c55031881c7e7906f649206c4ee04",
+         "d39c7dbdcedbeb4a53fff6a7436f5f86564b5162705a5a1b69477e1405968250")
+NIKKI = ("2f47af550bc2562f103b4966f494e456b0e0b931",
+         "cb80ef67a8a1edeb38bf9b087cf8d0317ca2fa0f0ee6b85b6e07c614fe063ca1")
 TREE = WORK / "openwrt"
 
 
@@ -74,7 +72,7 @@ def stage_lan_speed():
     recipe = (source / "Makefile").read_text()
     if "PKG_RELEASE:=5\n" not in recipe or "include ../../lang/golang/golang-package.mk" not in recipe:
         raise RuntimeError("unexpected native librespeed-go recipe")
-    (board / "Makefile").write_text(recipe.replace("PKG_RELEASE:=5\n", "PKG_RELEASE:=6\n")
+    (board / "Makefile").write_text(recipe.replace("PKG_RELEASE:=5\n", "PKG_RELEASE:=7\n")
                                     .replace("include ../../lang/golang/", "include $(TOPDIR)/feeds/packages/lang/golang/"))
     (board / "patches").mkdir(exist_ok=True)
     shutil.copyfile(HERE / "target/librespeed-lan-abort.patch", board / "patches/980-rg500l-abort.patch")
@@ -90,27 +88,25 @@ def stage_terminal():
 
 
 def stage_themes():
-    for name, (owner, revision, digest) in THEMES.items():
-        fetch(name, revision, digest, owner)
-        source = WORK / name
-        dest = TREE / "package" / name
-        dest.mkdir(exist_ok=True)
-        for file in ("Makefile", "LICENSE"):
-            shutil.copyfile(source / file, dest / file)
-        for directory in ("htdocs", "less", "po", "root", "ucode"):
-            if (source / directory).is_dir():
-                shutil.copytree(source / directory, dest / directory, dirs_exist_ok=True)
+    # Remove the retired recipe from previously prepared OpenWrt trees.
+    glass = TREE / "package/luci-theme-glass"
+    if glass.is_dir():
+        shutil.rmtree(glass)
+    name = "luci-theme-argon"
+    fetch(name, *ARGON, owner="jerrykuku")
+    source = WORK / name
+    dest = TREE / "package" / name
+    dest.mkdir(exist_ok=True)
+    for file in ("Makefile", "LICENSE"):
+        shutil.copyfile(source / file, dest / file)
+    for directory in ("htdocs", "less", "po", "root", "ucode"):
+        if (source / directory).is_dir():
+            shutil.copytree(source / directory, dest / directory, dirs_exist_ok=True)
     bootstrap = board_package(WORK / "luci/themes/luci-theme-bootstrap", "luci")
     for theme in (bootstrap, TREE / "package/luci-theme-argon"):
         subprocess.run(["patch", "-s", "-p1", "--batch", "--fuzz=0",
                         "-i", HERE / "target" / (theme.name + "-home.patch")],
                        cwd=theme, check=True)
-    glass = TREE / "package/luci-theme-glass"
-    # Keep the board's existing package trust and pin the separate translation.
-    for path in ("root/etc/apk/keys/glass-apk.rsa.pub", "root/etc/opkg/keys/ef97c468af77cea1"):
-        (glass / path).unlink(missing_ok=True)
-    recipe = glass / "Makefile"
-    recipe.write_text(recipe.read_text().replace("PKG_RELEASE:=1\n", "PKG_RELEASE:=1\nPKG_PO_VERSION:=1.2.0-r1\n"))
 
 
 def prepare():
@@ -120,17 +116,33 @@ def prepare():
         raise RuntimeError("OpenWrt needs a build path without spaces")
     for name, pair in SOURCES.items():
         fetch(name, *pair)
+    fetch("OpenWrt-nikki", *NIKKI, owner="nikkinikki-org")
     feeds = "".join(f"src-link {name} {WORK/name}\n" for name in ("packages", "luci"))
-    (TREE / "feeds.conf").write_text(feeds)
+    (TREE / "feeds.conf").write_text(feeds + f"src-link nikki {WORK/'OpenWrt-nikki'}\n")
     subprocess.run(["bash", HERE/"board.sh"], check=True)
     for args in (("update", "-a"), ("install", "-a", "-p", "luci"),
-                 ("install", "cgi-io", "librespeed-cli", "librespeed-go", "ttyd", "wget", "coreutils")):
+                 ("install", "cgi-io", "librespeed-cli", "librespeed-go", "netbird", "ttyd", "wget", "coreutils", "curl", "yq"),
+                 ("install", "-p", "nikki", "mihomo-meta", "nikki", "luci-app-nikki")):
         subprocess.run(["./scripts/feeds", *args], cwd=TREE, check=True)
+    # feeds installs both providers of mihomo; their upstream conflicts are reciprocal.
+    if (TREE / "package/feeds/nikki/mihomo-alpha").is_symlink():
+        subprocess.run(["./scripts/feeds", "uninstall", "mihomo-alpha"], cwd=TREE, check=True)
     stage_lan_speed()
     stage_terminal()
     stage_themes()
+    config_path = TREE / ".config"
+    # Supply newly available packages to existing build trees, preserving explicit choices.
+    selections = config_path.read_text().splitlines()
+    board_config = (HERE / "config").read_text().splitlines()
+    for package in ("netbird", "mihomo-meta", "nikki", "luci-app-nikki", "luci-i18n-nikki-zh-cn"):
+        key = "CONFIG_PACKAGE_" + package
+        if not any(line.startswith(key + "=") or line == f"# {key} is not set" for line in selections):
+            selections.append(next(line for line in board_config if line.startswith(key + "=")))
+    if "CONFIG_PACKAGE_luci-theme-argon=m" in selections:
+        selections[selections.index("CONFIG_PACKAGE_luci-theme-argon=m")] = "CONFIG_PACKAGE_luci-theme-argon=y"
+    config_path.write_text("\n".join(selections) + "\n")
     subprocess.run(["make", "-j1", "defconfig"], cwd=TREE, check=True)
-    config = (TREE / ".config").read_text().splitlines()
+    config = config_path.read_text().splitlines()
     for setting in ('CONFIG_TARGET_PROFILE="DEVICE_quectel_rg500l-eu"',
                     'CONFIG_TARGET_ARCH_PACKAGES="aarch64_cortex-a53"',
                     'CONFIG_TARGET_ROOTFS_INITRAMFS=y', 'CONFIG_PACKAGE_luci-ssl=y',

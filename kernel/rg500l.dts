@@ -70,14 +70,19 @@
 &{/usb@11201000} {
     dr_mode = "peripheral";
     maximum-speed = "high-speed";
-    phys = <0x64 3>;
+    phys = <&{/usb-phy@11e30000/usb2-phy0@11e30000} 3>;
+    mediatek,u3p-dis-msk = <1>;
     power-domains = <&rg_power 11>;
+    // MTU3 initializes the host before registering its role switch in OTG mode.
+    // Keep this connector in the peripheral-only probe path until VBUS is known.
+    /delete-property/ gpios;
+    /delete-property/ ql,gpio-names;
     /delete-property/ usb-role-switch;
     /delete-property/ mediatek,usb3-drd;
     /delete-property/ pinctrl-0;
     /delete-property/ pinctrl-names;
     /delete-node/ port;
-    /delete-node/ xhci0@11200000;
+    xhci0@11200000 { status = "disabled"; };
 };
 &{/usb-phy@11e30000/usb2-phy0@11e30000} {
     /delete-property/ nvmem-cells;

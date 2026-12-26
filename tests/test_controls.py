@@ -68,10 +68,23 @@ config_get() {
         helper.write_text(source)
         helper.chmod(0o700)
         (self.base / "options").mkdir()
-        for name in ("ubus", "reboot", "crond"):
+        for name in ("reboot", "crond"):
             p = self.base / name
             p.write_text('#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >>"$PANEL/actions"\n')
             p.chmod(0o700)
+        ubus = self.base / "ubus"
+        ubus.write_text('#!/bin/sh\ncase "$*" in *"network.interface.wan status"*) '
+                        'echo "{}"; exit 0;; esac\n'
+                        'printf "%s %s\\n" "${0##*/}" "$*" >>"$PANEL/actions"\n')
+        ubus.chmod(0o700)
+        json = self.base / "jsonfilter"
+        json.write_text('#!/bin/sh\n[ -f "$PANEL/wan-up" ] && cat "$PANEL/wan-up" || echo false\n')
+        json.chmod(0o700)
+        uci = self.base / "uci"
+        uci.write_text('#!/bin/sh\n[ "$1" = -q ] && shift\n'
+                       '[ "$1" = get ] || exit 1\n'
+                       'f="$PANEL/options/$2"\n[ -f "$f" ] || f="$PANEL/options/$2.$3"\n[ -f "$f" ] && cat "$f" && exit 0\nexit 1\n')
+        uci.chmod(0o700)
         date = self.base / "date"
         date.write_text('#!/bin/sh\ncase "$1" in -r) echo 1000;; +%s) cat "$PANEL/epoch";; +%H:%M) cat "$PANEL/time";; esac\n')
         date.chmod(0o700)
@@ -122,6 +135,11 @@ config_get() {
             (led(name) / "max_brightness").write_text("1\n")
             (led(name) / "brightness").write_text(("1" if name == "sim" else "0") + "\n")
             (led(name) / "trigger").write_text("[none] timer\n")
+        for name in ("air_plane", "net_status", "system"):
+            led(name).mkdir(parents=True)
+            (led(name) / "max_brightness").write_text("255\n")
+            (led(name) / "brightness").write_text("0\n")
+            (led(name) / "trigger").write_text("[none] timer\n")
         (self.base / "epoch").write_text("1100\n")
         (self.base / "time").write_text("23:30\n")
         cron = self.base / "cron/root"
@@ -157,7 +175,55 @@ config_get() {
         self.assertEqual(levels()[-1], "1")
         run("stop")
         self.assertEqual(levels(), ["1","0","0","0"])
+        self.assertEqual([(led(n)/"brightness").read_text().strip()
+                          for n in ("air_plane","net_status","system")], ["0","0","0"])
         self.assertEqual(cron.read_text(), original)
+        level = lambda name: (led(name) / "brightness").read_text().strip()
+        # PMIC lamps use the full 255-step range; system defaults on,
+        # air_plane follows the committed flight mode, net_status is native.
+        option("rg500l.radio.flight_mode", "1")
+        run("reload")
+        self.assertEqual([level(n) for n in ("air_plane","net_status","system")], ["255","0","255"])
+        option("rg500l.radio.flight_mode", "0")
+        run("reload")
+        self.assertEqual(level("air_plane"), "0")
+        (led("system") / "trigger").write_text("none [heartbeat]\n")
+        run("reload")
+        self.assertEqual(level("system"), "255")
+        (led("system") / "trigger").write_text("[none] timer\n")
+        option("system.mode", "off")
+        run("reload")
+        self.assertEqual(level("system"), "0")
+        option("system.mode", "native")
+        run("reload")
+        self.assertEqual(level("system"), "255")
+        # Returning net_status to native rereads the live WAN state; a
+        # change while on/off owned it must not be lost to the old snapshot.
+        (self.base / "wan-up").write_text("true\n")
+        run("reload")
+        self.assertEqual(level("net_status"), "255")
+        option("net_status.mode", "off")
+        run("reload")
+        self.assertEqual(level("net_status"), "0")
+        (self.base / "wan-up").write_text("false\n")
+        option("net_status.mode", "native")
+        run("reload")
+        self.assertEqual(level("net_status"), "0")
+        # Stop restores the pre-takeover net_status level, not live WAN.
+        (self.base / "wan-up").write_text("true\n")
+        option("net_status.mode", "native")
+        run("reload")
+        self.assertEqual(level("net_status"), "255")
+        option("net_status.mode", "off")
+        run("reload")
+        self.assertEqual(level("net_status"), "0")
+        (self.base / "wan-up").write_text("false\n")
+        run("stop")
+        self.assertEqual(level("net_status"), "255")
+        (self.base / "state/led-net_status").unlink(missing_ok=True)
+        (led("net_status") / "brightness").write_text("77\n")
+        run("stop")
+        self.assertEqual(level("net_status"), "77")
 
     def test_supply(self):
         import shutil
@@ -183,7 +249,9 @@ config_get() {
         self.assertEqual((self.base / "state/supply.usb").read_text(), "offline\n")
 
     def test_led(self):
-        (self.base / "cat").symlink_to("/bin/cat")
+        import shutil
+        for tool in ("cat", "flock", "mkdir", "rm"):
+            (self.base / tool).symlink_to(shutil.which(tool))
         def send(action, interface="wan"):
             self.event("hotplug.d/iface/90-rg-controls", ACTION=action, INTERFACE=interface)
         send("ifup")
@@ -191,6 +259,7 @@ config_get() {
         led.mkdir()
         brightness = led / "brightness"
         brightness.write_text("0\n")
+        (led / "max_brightness").write_text("255\n")
         trigger = led / "trigger"
         trigger.write_text("none [timer]")
         send("ifup")
@@ -203,6 +272,17 @@ config_get() {
             self.assertIn(f"5g_evb_{name} unregistered", report)
         self.assertEqual(brightness.read_text(), "0\n")
         send("ifup")
-        self.assertEqual(brightness.read_text(), "1\n")
+        self.assertEqual(brightness.read_text(), "255\n")
         send("ifdown")
         self.assertEqual(brightness.read_text(), "0\n")
+        uci = self.base / "uci"
+        uci.write_text('#!/bin/sh\n[ "$1" = -q ] && shift\n'
+                       '[ "$1" = get ] && [ "$2" = rg_panel.net_status.mode ] && '
+                       'cat "' + str(self.base / "net-status-mode") + '"\n')
+        uci.chmod(0o755)
+        (self.base / "net-status-mode").write_text("off\n")
+        send("ifup")
+        self.assertEqual(brightness.read_text(), "0\n")
+        (self.base / "net-status-mode").write_text("native\n")
+        send("ifup")
+        self.assertEqual(brightness.read_text(), "255\n")

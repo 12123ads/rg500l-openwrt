@@ -14,7 +14,7 @@ NAME = "rg500l-linux-6.18.67"
 DOCUMENTS = (
     ".gitignore", "COPYING", "Makefile", "AGENTS.md", "README.md", "ROADMAP.md", "DESIGN.md",
     "firmware/COMPARISON.md", "firmware/EL2_FAILURE.md", "firmware/INSTALL.md",
-    "firmware/RECOVERY.md",
+    "firmware/RECOVERY.md", ".githooks/pre-commit",
 )
 SOURCE_PATTERNS = {
     "LICENSES": "*",
@@ -23,10 +23,10 @@ SOURCE_PATTERNS = {
         clock/*.[ch] patches/*.patch src/**/*.[ch] src/**/Kconfig src/**/Makefile
     """,
     "firmware": """
-        *.py *.sh config adb/*.sh full/spflash.py
-        experiments/med-pit-credit.patch
+        *.py *.sh config adb/*.sh full/spflash.py history/*.md
+        experiments/med-pit-credit.patch experiments/med-rails.patch experiments/med_peer.py experiments/med_peer_kernel.py
         pmif/*.[ch] pmif/*.py pmif/*.init pmif/Makefile
-        nand/*.[ch] nand/01_rg500l_ab
+        nand/*.[ch] nand/01_rg500l_ab nand/01_rg500l_peer nand/persistboot-peer.patch nand/persistboot-med.patch
         sim/*.py sim/*.[ch] sim/*.sh sim/*-check sim/cycle-cache.patch
         target/*.mk target/*.sh target/*.diff target/*.patch target/config-6.18
         target/base-files/etc/board.d/02_network
@@ -38,12 +38,12 @@ SOURCE_PATTERNS = {
         etc/rc.button/power etc/rc.button/reset etc/rc.button/wps etc/rg-led-status
         etc/uci-defaults/98-rg500l etc/uci-defaults/99-rg500l-ppe etc/uci-defaults/99-rg500l-upnp
         etc/uci-defaults/99-rg500l-webui lib/preinit/05_set_preinit_iface
-        lib/rg500l/download-check lib/rg500l/config.sh lib/upgrade/platform.sh
+        lib/rg500l/download-check lib/rg500l/config.sh lib/rg500l/usb-management-only lib/upgrade/platform.sh
         etc/hotplug.d/ntp/91-rg-schedule etc/init.d/rg-schedule usr/libexec/rg-schedule
         usr/libexec/rg-usb-at usr/libexec/rpcd/rgusb usr/libexec/rg-panel usr/sbin/rg-ports
     """,
     "firmware/packages": """
-        */Makefile */*.c */files/etc/config/rg500l
+        */Makefile */*.c rg500l-modem/telemetry.h */files/etc/config/rg500l
         */files/etc/init.d/rg-history */files/etc/init.d/rg-modem
         */files/lib/netifd/proto/*.sh */files/lib/upgrade/keep.d/rg500l
         */files/usr/share/luci/menu.d/*.json */files/usr/share/rpcd/acl.d/*.json
@@ -59,6 +59,7 @@ SOURCE_PATTERNS = {
     "firmware/packages/luci-app-rg500l/files/usr/libexec/rpcd": "rgslots rgmodule",
     "firmware/packages/rg500l-webui": """
         API.md LICENSE* NOTICE* home-index.uc legacy-index.sh
+        files/usr/share/rg500l-webui/uhttpd.json
         files/usr/share/ucode/luci/controller/*.uc files/usr/share/ucode/rg500l/*.uc
         frontend/LICENSE* frontend/NOTICE* frontend/*.md frontend/*.json frontend/*.ts frontend/*.html
         frontend/src/**/* frontend/public/**/* frontend/scripts/* frontend/licenses/**/* frontend/tests/*.ts

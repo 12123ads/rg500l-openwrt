@@ -1,23 +1,59 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * PMIC glue for MT6890 CCCI bring-up on mainline 6.12.
- *
- * On stock firmware these VModem1 buck helpers come from MediaTek's MT6330
- * PMIC driver stack (MFD + pmic_wrap, not part of this port). The upstream
- * vendor tree ships exactly these __weak no-op stubs as a fallback (see the
- * commented block in md_sys1_platform.c); the rail is left in the state the
- * bootloader (LK/SCP) configured it, which is powered for the modem.
- * Replace this file if/when the MT6330 PMIC stack is ported.
- */
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/regulator/consumer.h>
 
-#include <linux/printk.h>
+#include "mtk_pmic_api_buck.h"
 
-void __weak vmd1_pmic_setting_on(void)
+static struct regulator_bulk_data md_supplies[] = {
+	{ .supply = "vmd11" },
+	{ .supply = "vsram_md" },
+	{ .supply = "vrfdig" },
+};
+static const int startup_uV[] = { 825000, 825000, 700000 };
+static_assert(ARRAY_SIZE(md_supplies) == ARRAY_SIZE(startup_uV));
+
+int vmd1_pmic_init(struct device *dev)
 {
-	pr_notice("ccci: vmd1_pmic_setting_on: PMIC stack not ported, no-op\n");
+	return devm_regulator_bulk_get(dev, ARRAY_SIZE(md_supplies), md_supplies);
 }
 
-void __weak vmd1_pmic_setting_off(void)
+int vmd1_pmic_setting_on(void)
 {
-	pr_notice("ccci: vmd1_pmic_setting_off: PMIC stack not ported, no-op\n");
+	size_t i;
+	int ret;
+
+	/* Stock programs the selectors while the MD domain is off. */
+	for (i = 0; i < ARRAY_SIZE(md_supplies); i++) {
+		struct regulator *reg = md_supplies[i].consumer;
+
+		ret = regulator_set_voltage(reg, startup_uV[i], startup_uV[i]);
+		if (ret)
+			goto error;
+		/* Firmware can change the rail while the consumer vote is cached. */
+		ret = regulator_sync_voltage(reg);
+		if (ret)
+			goto error;
+		ret = regulator_get_voltage(reg);
+		if (ret < 0)
+			goto error;
+		if (ret != startup_uV[i]) {
+			pr_err("ccci: %s selector reads %d uV, expected %d uV\n",
+			       md_supplies[i].supply, ret, startup_uV[i]);
+			return -EIO;
+		}
+		pr_info("ccci: %s startup selector = %d uV\n", md_supplies[i].supply, ret);
+	}
+
+	return 0;
+
+error:
+	pr_err("ccci: restoring %s to %d uV failed: %d\n",
+	       md_supplies[i].supply, startup_uV[i], ret);
+	return ret;
+}
+
+void vmd1_pmic_setting_off(void)
+{
+	/* Leave the modem rails at their current settings on domain power-off. */
 }

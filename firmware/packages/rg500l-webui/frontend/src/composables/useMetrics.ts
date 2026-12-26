@@ -3,10 +3,10 @@ import { metricsView } from '../data/metrics'
 import { useLiveSource } from '../native/live'
 import { cellularMetrics } from '../native/telemetry'
 
-export function useMetrics() {
-  const { sample, registration } = useLiveSource('radio')
+export function useMetrics(sections?: () => string) {
+  const { sample, registration, context, extras } = useLiveSource('radio', undefined, sections)
   const hasSnapshot = ref(false)
-  watch(sample, data => { if (data) hasSnapshot.value = true })
-  const view = computed(() => metricsView(cellularMetrics(sample.value, registration.value)))
-  return { hasSnapshot, view, connected: computed(() => sample.value !== null) }
+  watch([sample, extras], ([data, topics]) => { if (data || Object.keys(topics).length) hasSnapshot.value = true })
+  const view = computed(() => metricsView(cellularMetrics(sample.value, registration.value, context.value, extras.value)))
+  return { hasSnapshot, view, connected: computed(() => sample.value !== null || Object.keys(extras.value).length > 0) }
 }

@@ -56,7 +56,6 @@ def _boot(folder, slot, volume, serial, batch):
     key = fullimage.sha(kernel)
     pre = fullimage.sha(upgrade.read(folder / "preinit", 32768))
     tree = image.release_tree(key, volume, slot, serial=serial, batch=batch, preinit=pre)
-    image.nand_tree(tree)
     image.check_adb(kernel, tree)
     boot = image.sign(kernel, tree)
     require(image.validated(boot, tree) == kernel, "release boot signature mismatch")
@@ -120,7 +119,6 @@ def inspect(bundle, public, expected, desc, pins, extra=None):
     serial = int(number)
     tree = image.release_tree(desc["kernel"], volume, slot, serial=serial, batch=batch,
                               preinit=desc["preinit"])
-    image.nand_tree(tree)
     kernel = image.validated(bundle.boot, tree)
     key = fullimage.sha(kernel)
     require(key == desc["kernel"], "kernel differs from receipt")
@@ -169,6 +167,9 @@ def release_initramfs(tmp, squash, volume, slot, *, serial):
                f'#define RG_RELEASE {json.dumps(release.decode("ascii"))}\n')
     source = tmp / "persistboot.c"
     source.write_bytes(defines.encode() + (NAND / "persistboot.c").read_bytes())
+    if image.med_resident(serial):
+        subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch",
+                        "-p1", "-i", NAND / "persistboot-med.patch"], cwd=tmp, check=True)
     digest = _compile(tmp, source, mask, volume)
     hook = upgrade.read(NAND / "01_rg500l_ab", 16384)
     hook = hook.replace(b"@SLOT@", slot.encode()).replace(b"@ACTION@", action.encode())

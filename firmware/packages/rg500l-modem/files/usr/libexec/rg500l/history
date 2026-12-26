@@ -134,9 +134,10 @@ sample_once() {
 	fi
 	source=/dev/null
 	[ ! -s state ] || source=state
+	# awk -v interprets JSON backslash escapes before the program sees them.
+	RG_HISTORY_CELLS="$cells" RG_HISTORY_CARRIERS="$carriers" \
 	awk -v action=sample -v saved="$saved" -v persistent="$persistent" \
 		-v wall="$wall" -v day="$day" -v billing="$billing" \
-		-v cells="$cells" -v carriers="$carriers" \
 		-v now="$now" -v stamp="$stamp" -v csq="$csq" -v rat="$rat" \
 		-v cpu="$cpu" -v soc="$soc" -v md="$md" \
 		-v device="$device" -v idx="$idx" -v up="$up" -v rx="$rx" -v tx="$tx" \

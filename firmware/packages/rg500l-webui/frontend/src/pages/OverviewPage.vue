@@ -50,9 +50,9 @@ const uptime = computed(() => {
         </header>
         <dl class="signal-grid"><div v-for="(label, i) in ['SINR', 'RSRQ', 'RSSI', 'RSRP']" :key="label"><dt>{{ t(label) }}</dt><dd><AnimatedNumber :value="view.signal[i]" :decimals="1" /></dd></div></dl>
         <dl v-show="qosVisible" class="subscription-grid">
-          <div><dt><AppIcon name="download" :size="12" />{{ t('签约下行') }}</dt><dd><AnimatedNumber :value="view.ambrDown" :decimals="2" /><span>Mbps</span></dd></div>
-          <div><dt><AppIcon name="upload" :size="12" />{{ t('签约上行') }}</dt><dd><AnimatedNumber :value="view.ambrUp" :decimals="2" /><span>Mbps</span></dd></div>
-          <div><dt>QCI</dt><dd>{{ display(view.qci) }}</dd></div>
+          <div><dt><AppIcon name="download" :size="12" />{{ t('AMBR 下行') }}</dt><dd><AnimatedNumber :value="view.ambrDown" :decimals="2" /><span>Mbps</span></dd></div>
+          <div><dt><AppIcon name="upload" :size="12" />{{ t('AMBR 上行') }}</dt><dd><AnimatedNumber :value="view.ambrUp" :decimals="2" /><span>Mbps</span></dd></div>
+          <div><dt>{{ t(view.qciLabel) }}</dt><dd>{{ display(view.qci) }}</dd></div>
         </dl>
         <dl class="address-list"><div><dt>IPv4</dt><dd>{{ view.ipv4 }}</dd></div><div><dt>IPv6</dt><dd>{{ view.ipv6 }}</dd></div></dl>
         <CellularUsage :quota="view.quota" />
@@ -66,7 +66,7 @@ const uptime = computed(() => {
           </div>
           <span class="uplink-badge">{{ t(view.uplink) }}</span>
         </header>
-        <div class="traffic-canvas"><TrafficChart :down="view.down" :up="view.up" :network="view.trafficInterface" :boot="view.trafficBoot" /></div>
+        <div class="traffic-canvas"><TrafficChart :down="view.down" :up="view.up" :network="view.trafficInterface" :boot="view.trafficBoot" :uptime="view.trafficUptime" /></div>
       </section>
     </div>
 

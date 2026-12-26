@@ -5,6 +5,9 @@
 
 #include "dpmaif_drv.h"
 #include "ccci_hif_dpmaif.h"
+#ifdef _DPMAIF_MED_SUPPORT_
+#include <linux/rg500l_med_link.h>
+#endif
 
 #define TAG "dpmaif"
 /* =======================================================
@@ -430,6 +433,82 @@ unsigned int  drv_dpmaif_dl_get_wridx(unsigned char q_num)
 	return widx;
 }
 
+#if defined(_DPMAIF_MED_SUPPORT_)
+unsigned int drv_dpmaif_dl_get_med_wridx(unsigned char q_num)
+{
+	unsigned int widx;
+
+	widx = (DPMA_READ_MED_SSR1(MEDHW_SSR1_DST_RB1_WIDX) & 0x3ffff);
+
+	return widx;
+}
+
+/* Serialize the doorbell write with IPI 14. Its completion can be polled
+ * without the link lock, including when the IRQ arrives after submission. */
+static int dpmaif_med_post_credit(struct rg_med_link *link, void __iomem *reg, u32 cmd)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&link->lock, flags);
+	if (link->state == RG_MED_FAULT) {
+		ret = -ESHUTDOWN;
+	} else {
+		dma_wmb();
+		dpmaif_write32(reg, 0, cmd);
+	}
+	spin_unlock_irqrestore(&link->lock, flags);
+	return ret;
+}
+
+int drv_dpmaif_med_return_host(struct rg_med_link *link)
+{
+	return dpmaif_med_post_credit(link, dpmaif_ctrl->dpmaif_naddr_medhw_ssr1_base +
+				      MEDHW_SSR1_HNAT_HOST_DEC, BIT(31) | 1);
+}
+
+int drv_dpamif_med_bat_recycle_cmd(struct rg_med_link *link, bool frag,
+				  unsigned int buf_idx, unsigned int len)
+{
+	/* FIFO2 returns mapped AP slots to the MED BAT bitmap (destination 1).
+	 * Stock splits commands at 1023 slots and wraps at the 8192-slot BAT. */
+	while (len) {
+		unsigned int count = min(len, 0x3ffU);
+		u32 cmd = BIT(31) | BIT(28) | ((u32)frag << 27) | (count << 16) | buf_idx;
+		unsigned int poll;
+		int ret;
+
+		ret = dpmaif_med_post_credit(link, dpmaif_ctrl->dpmaif_naddr_medhw_bmp_base +
+					     MEDHW_BMP_FIFO2_SW_PUSH, cmd);
+		if (ret)
+			return ret;
+		for (poll = 0; poll < 1600000; poll++)
+			if (!(DPMA_READ_MED_BMP(MEDHW_BMP_FIFO2_SW_PUSH) & BIT(31)))
+				break;
+		if (poll == 1600000)
+			return HW_REG_TIME_OUT;
+		buf_idx = (buf_idx + count) % DPMAIF_DL_BAT_ENTRY_SIZE;
+		len -= count;
+	}
+	return 0;
+}
+
+int drv_dpamif_med_dl_pit_nat_release(struct rg_med_link *link, unsigned int pit_num)
+{
+	unsigned int poll;
+	int ret;
+
+	ret = dpmaif_med_post_credit(link, dpmaif_ctrl->dpmaif_naddr_medhw_ssr1_base +
+				     MEDHW_SSR1_DST_RB1_DEC, BIT(31) | pit_num);
+	if (ret)
+		return ret;
+	for (poll = 0; poll < 1600000; poll++)
+		if (!(DPMA_READ_MED_SSR1(MEDHW_SSR1_DST_RB1_DEC) & BIT(31)))
+			return 0;
+	return HW_REG_TIME_OUT;
+}
+#endif
+
 #ifdef _E1_SB_SW_WORKAROUND_
 unsigned int drv_dpmaif_dl_get_pit_ridx(unsigned char q_num)
 {
@@ -716,10 +795,14 @@ unsigned int drv_dpmaif_ul_get_ridx(unsigned char q_num)
 	return ridx;
 }
 
-int drv_dpmaif_ul_add_wcnt(unsigned char q_num, unsigned short drb_wcnt)
+int drv_dpmaif_ul_add_wcnt(unsigned char q_num, unsigned short drb_wcnt,
+			  struct rg_med_link *link)
 {
 	unsigned int ul_update;
 	int count = 0;
+#ifdef _DPMAIF_MED_SUPPORT_
+	unsigned long flags;
+#endif
 
 	ul_update = (drb_wcnt & 0x0000ffff);
 	ul_update |= DPMAIF_UL_ADD_UPDATE;
@@ -727,10 +810,26 @@ int drv_dpmaif_ul_add_wcnt(unsigned char q_num, unsigned short drb_wcnt)
 	while (1) {
 		if ((DPMA_READ_PD_UL(DPMAIF_ULQ_ADD_DESC_CH_n(q_num)) &
 			DPMAIF_UL_ADD_NOT_READY) == 0) {
+#ifdef _DPMAIF_MED_SUPPORT_
+			/* The queue lock excludes another producer. The link lock
+			 * orders this one write against freeze and the fault IRQ. */
+			spin_lock_irqsave(&link->lock, flags);
+			if (link->state != RG_MED_UP) {
+				spin_unlock_irqrestore(&link->lock, flags);
+				return -ENODEV;
+			}
+#endif
 			DPMA_WRITE_PD_UL(DPMAIF_ULQ_ADD_DESC_CH_n(q_num),
 				ul_update);
+#ifdef _DPMAIF_MED_SUPPORT_
+			spin_unlock_irqrestore(&link->lock, flags);
+#endif
 			break;
 		}
+#ifdef _DPMAIF_MED_SUPPORT_
+		if (READ_ONCE(link->state) != RG_MED_UP)
+			return -ENODEV;
+#endif
 		if (++count >= 1600000) {
 			CCCI_ERROR_LOG(0, TAG, "drb_add rdy poll fail: 0x%x\n",
 				DPMA_READ_PD_UL(DPMAIF_PD_UL_DBG_STA2));
@@ -812,7 +911,7 @@ int drv_dpmaif_dl_bat_init_done(unsigned char q_num, bool frg_en)
 	return 0;
 }
 
-void drv_dpmaif_dl_pit_init_done(unsigned char q_num)
+int drv_dpmaif_dl_pit_init_done(unsigned char q_num)
 {
 	unsigned int dl_pit_init = 0;
 	int count = 0;
@@ -831,7 +930,7 @@ void drv_dpmaif_dl_pit_init_done(unsigned char q_num)
 				"%s 1st fail\n", __func__);
 			dpmaif_ctrl->ops->dump_status(
 				DPMAIF_HIF_ID, DUMP_FLAG_REG, NULL, -1);
-			return;
+			return HW_REG_TIME_OUT;
 		}
 	}
 
@@ -843,9 +942,10 @@ void drv_dpmaif_dl_pit_init_done(unsigned char q_num)
 				"%s 2nd fail\n", __func__);
 			dpmaif_ctrl->ops->dump_status(
 				DPMAIF_HIF_ID, DUMP_FLAG_REG, NULL, -1);
-			return;
+			return HW_REG_TIME_OUT;
 		}
 	}
+	return 0;
 }
 
 void drv_dpmaif_dl_set_bat_base_addr(unsigned char q_num,
@@ -1562,6 +1662,9 @@ unsigned int drv_dpmaif_ul_idle_check(void)
 int drv_dpmaif_intr_hw_init(void)
 {
 	int count = 0;
+#if defined(_DPMAIF_MED_SUPPORT_)
+	unsigned int sts;
+#endif
 #if defined(MT6297) || defined(_DPMAIF_GEN98_CODA_)
 
 	/* UL/TX interrupt init */
@@ -1606,11 +1709,24 @@ int drv_dpmaif_intr_hw_init(void)
 		}
 	}
 
+#if defined(_DPMAIF_MED_SUPPORT_)
+	/*MED dsiable DL interrupt*/
+	sts = DPMA_READ_AO_UL(NRL2_DPMAIF_AO_UL_AP_L1TIMR0);
+	sts |= AP_L1TIMR0_DL_TOP_INTM;
+	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_L1TIMR0,sts);
+
+	/* Set AP IP busy */
+	/* 1. clear dummy sts*/
+	DPMA_WRITE_PD_MISC(DPMAIF_PD_AP_IP_BUSY, 0xFFFFFFFF);
+	/* 2. mask DL/UL busy*/
+	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_DL_UL_IP_BUSY_MASK, AP_UL_IP_BUSY_MASK);
+#else
 	/* Set AP IP busy */
 	/* 1. clear dummy sts*/
 	DPMA_WRITE_PD_MISC(DPMAIF_PD_AP_IP_BUSY, 0xFFFFFFFF);
 	/* 2. set IP busy unmask*/
 	DPMA_WRITE_AO_UL(NRL2_DPMAIF_AO_UL_AP_DL_UL_IP_BUSY_MASK, 0);
+#endif
 
 #else
 	/* UL/TX interrupt init */

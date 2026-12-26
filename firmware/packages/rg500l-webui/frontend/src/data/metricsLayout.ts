@@ -16,7 +16,7 @@ export function connectionLayout(fields: MetricField[]) {
     groups: [
       group(fields, 'network', '网络标识', ['mcc', 'mnc', 'roaming']),
       group(fields, 'protocol', '协议状态', ['rrc_state', 'access', 'core', 'endc', 'dcnr']),
-      group(fields, 'qos', '签约速率', ['qci', 'ambr_dl', 'ambr_ul', 'ims_dl', 'ims_ul']),
+      { key: 'qos', title: 'QoS 与 AMBR', fields: fields.filter(field => field.key.startsWith('qos:') || field.key.startsWith('ambr:') || field.key === 'ims_dl' || field.key === 'ims_ul') },
     ],
   }
 }
@@ -25,7 +25,7 @@ export function carrierLayout(carrier: Carrier) {
   const summary = pick(carrier.fields, ['rsrp', 'rsrq', 'sinr', 'dl_bandwidth'])
   const pairs = [
     ['bandwidth', '带宽'], ['bwp_bandwidth', 'BWP 带宽'], ['modulation', '调制'],
-    ['mcs', 'MCS'], ['mimo', 'MIMO 层数'], ['rb', 'RB'], ['tm', '传输模式'], ['tput', '吞吐量'],
+    ['mcs', 'MCS'], ['mimo', 'MIMO'], ['rb', 'RB'], ['tm', '传输模式'], ['tput', '吞吐量'],
   ].flatMap(([key, label]) => {
     const prefix = key === 'tm' ? 'lte_' : ''
     const downlink = carrier.fields.find(field => field.key === `${prefix}dl_${key}`)

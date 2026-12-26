@@ -3,6 +3,7 @@ config MTK_ECCCI_DRIVER
 	depends on MTK_CCCI_DEVICES
 	default n
 	select MTK_NET_CCMNI
+	select REGULATOR
 	help
 	  This option enables ECCCI device driver support, if yes,
 	  then modem1 is using eccci driver, if no,

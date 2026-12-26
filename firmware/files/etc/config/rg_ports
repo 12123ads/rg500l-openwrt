@@ -1,4 +1,4 @@
 config ports 'usb'
 	option mode 'ecm'
 	option adb '1'
-	option at '0'
+	option at '1'

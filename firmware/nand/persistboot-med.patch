@@ -1,0 +1,91 @@
+--- a/persistboot.c
++++ b/persistboot.c
+@@ -21,6 +21,7 @@
+ #include <sys/reboot.h>
+ #include <sys/stat.h>
+ #include <sys/statvfs.h>
++#include <sys/wait.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -975,9 +976,55 @@
+     check_ecc();
+ }
+ 
++#define MED_CHOSEN "/proc/device-tree/chosen/rg500l,"
++#define MED_NAND "/proc/device-tree/nfi@11005000/nand@0/rg500l,"
++
++static void check_med_profile(void)
++{
++    static const char *const lab[] = {
++        MED_CHOSEN "med-trial", MED_CHOSEN "med-peer", MED_CHOSEN "med-ram",
++        MED_NAND "med-trial", MED_NAND "med-peer", MED_NAND "med-ram",
++    };
++    char value[sizeof(RG_ACTION) + 1];
++    int fd = open(MED_CHOSEN "action", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++
++    CHECK(fd >= 0 && read(fd, value, sizeof(value)) == sizeof(RG_ACTION) &&
++          !memcmp(value, RG_ACTION, sizeof(RG_ACTION)));
++    CHECK(!close(fd));
++    fd = open(MED_CHOSEN "med-resident", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    CHECK(fd >= 0 && read(fd, value, 1) == 0);
++    CHECK(!close(fd));
++    for (size_t i = 0; i < sizeof(lab) / sizeof(lab[0]); i++)
++        CHECK(access(lab[i], F_OK) < 0 && errno == ENOENT);
++}
++
++static void verify_med_root(void)
++{
++    static const char digest[] = ROOT_DIGEST "  /dev/ubi0_0\n";
++    int status, fd = open("/data/root.sha256", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0400);
++
++    CHECK(fd >= 0 && write(fd, digest, sizeof(digest) - 1) == sizeof(digest) - 1);
++    CHECK(!close(fd));
++    pid_t child = fork();
++    CHECK(child >= 0);
++    if (!child) {
++        execl("/bin/busybox", "busybox", "sha256sum", "-c", "/data/root.sha256", (char *)NULL);
++        _exit(127);
++    }
++    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
++    CHECK(!unlink("/data/root.sha256"));
++}
++
++static void admit_med(void)
++{
++    int fd = open("/sys/kernel/rg500l_med_start", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
++
++    CHECK(fd >= 0 && write(fd, "1", 1) == 1);
++    CHECK(!close(fd));
++}
++
+ int main(void)
+ {
+-    char action[32];
+     int control;
+ 
+     if (getpid() != 1)
+@@ -991,8 +1038,7 @@
+     CHECK(!mount("proc", "/proc", "proc", 0, NULL));
+     CHECK(!mount("sysfs", "/sys", "sysfs", 0, NULL));
+ 
+-    text("/proc/device-tree/chosen/rg500l,action", action, sizeof(action));
+-    CHECK(!strcmp(action, RG_ACTION));
++    check_med_profile();
+     expect("/proc/device-tree/chosen/rg500l,root-sha256", ROOT_DIGEST);
+     expect_number("/proc/device-tree/chosen/rg500l,root-lebs", ROOT_LEBS);
+     expect_number("/proc/device-tree/chosen/rg500l,data-lebs", DATA_LEBS);
+@@ -1013,10 +1059,13 @@
+     keepalive();
+ 
+     mount_root_volume();
++    verify_med_root();
+     check_root_files();
+     bind_resident_preinit();
+     check_ecc();
+     keepalive();
++    admit_med();
++    keepalive();
+     handoff();
+ }
+ 

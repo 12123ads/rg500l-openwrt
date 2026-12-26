@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { t, errorText } from '../i18n'
+import { t } from '../i18n'
 import { provideTrafficChart } from '../composables/useTrafficChart'
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -8,7 +8,7 @@ import { installDeviceCapabilities } from '../composables/useDeviceCapabilities'
 import AppHeader from './AppHeader.vue'
 import { installWifi } from '../composables/useWifi'
 import { installToolbox } from '../composables/useToolbox'
-import { navigationIssue, retryNavigation, retryingNavigation } from '../composables/navigationRecovery'
+import { navigationIssue } from '../composables/navigationRecovery'
 import { authState, enterPanel } from '../composables/useAuth'
 import { installCalls, incomingCall } from '../composables/useCalls'
 import CallControls from './CallControls.vue'
@@ -51,8 +51,9 @@ watch(() => route.fullPath, async (_to, from) => {
   <Transition name="call"><aside v-if="incomingCall && route.name !== 'calls'" class="call-notice" :aria-label="t('来电')" role="status"><div><p>{{ t('来电') }}</p><strong>{{ incomingCall.number || t('未知号码') }}</strong></div><CallControls :call="incomingCall" /><RouterLink to="/calls">{{ t('查看通话') }}</RouterLink></aside></Transition>
   <div class="sr-only" aria-live="polite">{{ t(announcement) }}</div>
   <div v-if="navigationIssue" class="navigation-notice" role="alert">
-    <span>{{ errorText(navigationIssue.message) }}</span>
-    <button v-if="navigationIssue.canReload" type="button" class="app-button app-button--secondary" :disabled="retryingNavigation" @click="retryNavigation">{{ retryingNavigation ? t('正在重试…') : t('重新打开') }}</button>
+    <span>{{ t(navigationIssue.otherTab ? '当前页面将保留' : '页面加载失败') }}</span>
+    <a v-if="navigationIssue.otherTab" class="app-button app-button--secondary" :href="navigationIssue.otherTab" target="_blank" rel="noopener">{{ t('在新标签页打开') }}</a>
+    <button v-else-if="navigationIssue.retry" type="button" class="app-button app-button--secondary" :disabled="navigationIssue.checking" @click="navigationIssue.retry()">{{ navigationIssue.checking ? t('正在重试…') : t('重新打开') }}</button>
     <button type="button" class="app-button app-button--secondary" @click="navigationIssue = undefined">{{ t('关闭窗口') }}</button>
   </div>
 </template>

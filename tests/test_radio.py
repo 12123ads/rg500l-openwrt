@@ -75,7 +75,8 @@ int ql_nw_set_plmn_info(const uint8_t *request, void (*cb)(const int32_t *)) {
         src = ROOT / "firmware/packages/rg500l-modem/ril.c"
         source = cls.path / "ril.c"
         source.write_text(src.read_text().replace('"/usr/lib/libqlril.so"', json.dumps(str(lib))))
-        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-o", cls.path / "ril", source, "-ldl"], check=True)
+        subprocess.run(["cc", "-I", str(src.parent), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                        "-o", cls.path / "ril", source, "-ldl"], check=True)
 
     def call(self, command, data="", timeout=3, **values):
         env = dict(os.environ, LTE="0", NR="1", ENDC="1", DCNR="0", E_RC="0", SET_RC="0",

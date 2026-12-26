@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rg500l-webui
 PKG_VERSION:=1.0
-PKG_RELEASE:=9
+PKG_RELEASE:=17
 PKG_LICENSE:=GPL-2.0-only MIT BSD-2-Clause
 PKG_FILE_DEPENDS:=$(CURDIR)/frontend/src $(wildcard $(CURDIR)/frontend/public $(CURDIR)/frontend/scripts $(CURDIR)/frontend/*.json $(CURDIR)/frontend/*.ts $(CURDIR)/frontend/*.html)
 
@@ -14,7 +14,7 @@ define Package/rg500l-webui
   CATEGORY:=Network
   TITLE:=RG500L standalone management homepage
   DEPENDS:=@TARGET_mediatek_mt6890 +luci-app-rg500l +rg500l-modem +uhttpd-mod-ubus +@BUSYBOX_CONFIG_FSYNC +@BUSYBOX_CONFIG_SHA256SUM
-  EXTRA_DEPENDS:=rg500l-modem (>=1.0-r7), libuci20250120 (>=2026.03.12~74f6277a-r2)
+  EXTRA_DEPENDS:=rg500l-modem (>=1.0-r13), libuci20250120 (>=2026.03.12~74f6277a-r2)
   DEFAULT:=y if TARGET_mediatek_mt6890
   PKGARCH:=all
 endef

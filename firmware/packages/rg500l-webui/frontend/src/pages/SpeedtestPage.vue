@@ -81,7 +81,7 @@ onBeforeUnmount(()=>{nodeDialogClosed();cancelAnimationFrame(alignFrame);window.
       <div v-if="state==='idle'" class="speed-idle">
         <button class="speed-go" type="button" :disabled="!info?.available" @click="startTest()">{{ t('开始测速') }}</button>
       </div>
-      <progress v-if="busy" class="speed-progress" :value="progress" max="1" :aria-label="t('当前步骤进度')" />
+      <progress v-if="busy" class="speed-progress" :value="progress ?? undefined" max="1" :aria-label="t('当前步骤进度')" />
     <section v-if="busy||curve.length" class="speed-inline-chart" :aria-label="t('流速曲线')">
       <SpeedCurve :samples="curve" :seconds="info?.seconds || 8"/>
     </section>

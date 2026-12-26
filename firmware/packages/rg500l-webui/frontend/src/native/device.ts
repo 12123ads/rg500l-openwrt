@@ -33,7 +33,7 @@ export function deviceApi() {
     if((await identity()).board_name!==boardId) return unavailable('此板的 USB 控制')
     const [runtime,ports,fw]=await Promise.all([native('rgusb','status'),section('rg_ports','usb'),section('firewall','usb_wan')])
     if(fw['.type']!=='forwarding' || fw.src!=='usb' || fw.dest!=='wan') return unavailable('USB 到 WAN 转发')
-    const shared=fw.enabled!=='0', mode=ports.mode ?? 'ecm', adb=(ports.adb ?? '1')==='1', at=ports.at==='1'
+    const shared=fw.enabled!=='0', mode=ports.mode ?? 'ecm', adb=(ports.adb ?? '1')==='1', at=(ports.at ?? '1')==='1'
     if(method==='usb.get') return {schema_version:1,board_id:boardId,mode:runtime.active,adb_enabled:runtime.adb,at_enabled:runtime.at,
       tethering_enabled:shared,busy:false,applied:mode===runtime.active && adb===runtime.adb && at===runtime.at}
     if(method!=='usb.set') return unavailable(method)

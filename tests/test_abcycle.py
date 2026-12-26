@@ -5,7 +5,7 @@ import struct
 import tempfile
 import unittest
 
-from firmware import WORK, mtdpolicy, ubi
+from firmware import WORK, check, mtdpolicy, ubi
 from firmware.sim import abpreloader, abcycle as lab
 
 
@@ -63,3 +63,11 @@ class CycleHost(unittest.TestCase):
         self.assertEqual(part.read(ubi.PEB), b"\xff"*ubi.PEB)
         with self.assertRaises(ValueError):
             part.read(ubi.ROOT_LIMIT)
+
+    def test_qemu_lan_subnet(self):
+        cmd, _, ssh, https = check.qemu_command(Path("Image"), lan_ip="192.168.78.1")
+        netdev = cmd[cmd.index("-netdev") + 1]
+        self.assertIn("net=192.168.78.0/24", netdev)
+        self.assertIn("host=192.168.78.2", netdev)
+        self.assertIn(f"hostfwd=tcp:127.0.0.1:{ssh}-192.168.78.1:22", netdev)
+        self.assertIn(f"hostfwd=tcp:127.0.0.1:{https}-192.168.78.1:443", netdev)

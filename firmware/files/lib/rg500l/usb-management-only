@@ -1,0 +1,15 @@
+#!/bin/sh
+. /lib/functions.sh
+
+config_load firewall || exit 1
+config_get enabled usb_wan enabled
+case "$enabled" in 0|off|false|no) ;; *) exit 1 ;; esac
+config_get type usb_wan TYPE
+config_get src usb_wan src
+config_get dest usb_wan dest
+[ "$type:$src:$dest" = forwarding:usb:wan ] || exit 1
+
+config_load dhcp || exit 1
+config_get type usb TYPE
+config_get net usb interface
+[ "$type:$net" = dhcp:usb ]
