@@ -8,11 +8,11 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
-import zlib
 
 from kernel import mtk, pack
 from kernel.mtk import require
 from . import HERE, TOP, WORK
+from .abboot import check_release_tree, release_ramdisk
 
 TREE = WORK / "openwrt"
 TARGET = "target-aarch64_cortex-a53_musl"
@@ -92,15 +92,25 @@ def check_adb(kernel, tree):
             "expected built-in FunctionFS without the old diagnostic profile")
 
 
-def nand_tree(tree, *, serial=None, slot=None, med=None):
-    from . import abrelease, mtdpolicy, upgrade
-
+def _nand_profile(tree):
     require(not any(tag in tree for tag in (USB3_LAB, ADB_LAB, SIM_LAB, RESTART_LAB, FORWARD_LAB,
                                              b"rg500l,ppe-learn-lab", b"rg500l,radio-thermal-lab",
                                              *MED_LAB_DT)), "RAM trial device tree not allowed on NAND")
+
+
+def nand_tree(tree, *, serial=None, slot=None, med=None):
     if serial is None and slot is None and not any(tag in tree for tag in
             (b"rg500l,release", MED_RESIDENT_DT, b"rg500l,ab-a", b"rg500l,ab-b")):
+        _nand_profile(tree)
         return tree  # Native board, before adding signed per-slot bindings.
+    release_tree_mode(tree, serial=serial, slot=slot, med=med)
+    return tree
+
+
+def release_tree_mode(tree, *, serial=None, slot=None, med=None):
+    from . import abrelease, mtdpolicy, upgrade
+
+    _nand_profile(tree)
     with upgrade.memory(tree) as fd:
         def get(*args):
             result = subprocess.run(["fdtget", upgrade.proc(fd), *args], pass_fds=(fd,), capture_output=True)
@@ -126,7 +136,6 @@ def nand_tree(tree, *, serial=None, slot=None, med=None):
         resident = MED_RESIDENT_DT in chosen
         check_med_mode(number, resident)
         require((med is None or med == resident) and
-                (MED_RESIDENT_DT in tree) == resident and
                 chosen.count(MED_RESIDENT_DT) == int(resident) and
                 (not resident or not prop("/chosen", MED_RESIDENT_DT)), "invalid chosen MED resident marker")
         keys = {b"rg500l," + name for name in (b"action", b"kernel-sha256", b"root-sha256",
@@ -137,10 +146,21 @@ def nand_tree(tree, *, serial=None, slot=None, med=None):
         require(set(actual) == keys and len(actual) == len(keys), "unexpected chosen release properties")
         require(get("/", "compatible")[0] == b"cyber,rg500l-eu-aa" and
                 PPE_PROPERTY.encode() in get("-p", "/ethernet@15100000"), "wrong production board")
+        # dtc lists actual properties and drops unused strings left behind by fdtput.
+        if MED_RESIDENT_DT in tree:
+            dts = subprocess.check_output(["dtc", "-q", "-I", "dtb", "-O", "dts", upgrade.proc(fd)],
+                                          pass_fds=(fd,))
+            require(len(re.findall(rb"^\s*rg500l,med-resident\s*[;=]", dts, re.M)) == int(resident),
+                    "misplaced MED resident marker")
+        cmdline = prop("/chosen", "bootargs")
+        require(cmdline.endswith(b"\0") and cmdline.count(0) == 1, "bad production bootargs")
+        args = cmdline[:-1].split()
+        forbidden = (b"ubi.", b"rgtest=", b"mtdparts=", b"init=", b"rdinit=", b"bootslot=")
+        require(not any(arg.startswith(forbidden) for arg in args), "unexpected production bootargs")
         if resident:
-            panic = [arg for arg in get("-t", "s", "/chosen", "bootargs") if arg.startswith(b"panic=")]
+            panic = [arg for arg in args if arg.startswith(b"panic=")]
             require(panic == [b"panic=8"], "wrong resident panic timeout")
-    return tree
+    return resident
 
 
 def image_config(data):
@@ -262,68 +282,6 @@ def _board_tree(chosen, parts, serial, slot):
             require(get(*(arg for node in nodes for arg in (PARTITIONS_PATH + "/" + node, prop))) == expected,
                     "changed native AB256 partition " + prop)
         return nand_tree(dt.read_bytes(), serial=serial, slot=slot)
-
-
-def check_release_tree(tree, key, volume, slot, *, serial, batch, preinit):
-    """Check signed slot bindings without the current build's board template."""
-    from . import abrelease, mtdpolicy, upgrade, ubi
-
-    require(len(volume) % ubi.LEB == 0 and 24 <= len(volume) // ubi.LEB <= 32,
-            "invalid signed root size")
-    nand_tree(tree, serial=serial, slot=slot)
-    expected = {"action": "ab-" + slot, "kernel-sha256": key,
-                "root-sha256": hashlib.sha256(volume).hexdigest(),
-                "root-lebs": str(len(volume) // ubi.LEB),
-                "data-lebs": str(940 - len(volume) // ubi.LEB),
-                "release": abrelease.marker(serial, batch, slot).decode(), "preinit-sha256": preinit}
-    with upgrade.memory(tree) as fd:
-        def get(*args):
-            return subprocess.check_output(["fdtget", upgrade.proc(fd), *args], pass_fds=(fd,)).split()
-
-        parts = mtdpolicy.release_policy(slot, serial=serial)
-        nodes = get("-l", PARTITIONS_PATH)
-        require(nodes == [f"partition@{start:x}".encode() for _, start, _, _ in parts],
-                "unexpected signed partition order")
-        paths = [PARTITIONS_PATH + "/" + node.decode() for node in nodes]
-        for prop, values in (("label", [name.encode() for name, *_ in parts]),
-                             ("reg", [str(n).encode() for _, start, size, _ in parts for n in (start, size)])):
-            require(get("-t", "s" if prop == "label" else "u",
-                        *(arg for path in paths for arg in (path, prop))) == values,
-                    "changed signed partition " + prop)
-        for path, (_, _, _, writable) in zip(paths, parts, strict=True):
-            properties = get("-p", path)
-            require(set(properties) == ({b"label", b"reg"} if writable else {b"label", b"reg", b"read-only"}) and
-                    len(properties) == (2 if writable else 3) and
-                    (writable or not get("-t", "bx", path, "read-only")), "changed signed partition permissions")
-        for name, value in expected.items():
-            raw = subprocess.check_output(["fdtget", "-t", "bx", upgrade.proc(fd),
-                                           "/chosen", "rg500l," + name], pass_fds=(fd,))
-            require(bytes(int(v, 16) for v in raw.split()) == value.encode() + b"\0",
-                    "wrong signed slot binding: " + name)
-    return MED_RESIDENT_DT in tree
-
-
-def release_ramdisk(kernel):
-    """Find the unique bounded gzip/newc archive in an authenticated Image."""
-    from . import adb
-
-    found = []
-    for match in re.finditer(b"\x1f\x8b\x08", kernel):
-        start = match.start()
-        stream = zlib.decompressobj(31)
-        try:
-            raw = stream.decompress(memoryview(kernel)[start:], (32 << 20) + 1)
-        except zlib.error:
-            continue
-        if not raw.startswith(b"070701"):
-            continue
-        require(stream.eof and len(raw) <= 32 << 20, "invalid embedded initramfs gzip")
-        files = adb.members(raw, ("init", "resident-preinit"))
-        require(files.keys() == {"init", "resident-preinit"}, "incomplete embedded initramfs")
-        end = len(kernel) - len(stream.unused_data)
-        found.append(kernel[start:end])
-    require(len(found) == 1, "expected one embedded release initramfs")
-    return found[0]
 
 
 def _initramfs_config(linux):

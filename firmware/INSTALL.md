@@ -4,11 +4,14 @@
 
 ## 在电脑上准备升级包
 
-本页所在 `main` 分支默认构建序号 40，使用 direct/PPE，不启用 MED；`med` 分支默认启用 MED。两分支的新校验器均接受序号 40 起的两种已签名模式，并交叉核对设备树、内核与 PID1，不再按序号猜测模式。序号 39 保留原 MED 身份，main 禁止新建 39。此源码修复没有更新已部署 MED39 的旧校验器：从该旧系统首次切到 direct 仍须另行完成匹配校验器迁移，不使用强制升级。本轮未签发或部署新固件，下段仅为既有 MED39 的交付身份。
+本分支默认构建 direct/PPE 序号 41，`med` 分支默认启用常驻 MED。序号 39 保持原 MED 身份。从 40 起，电脑和设备端都核对已签名设备树、内核和 PID 1 的模式，并核对两槽一致。仍在运行旧版 MED39 的设备，按 **MED39 → MED40 → direct41** 分两次标准升级：MED40 携带新版原生校验器。每一步都用源系统的 ROM 平台钩子，保留配置，预检后提交一次。升级下一步前，核对新启动 ID、实际根 MTD、批次和 `confirmed / complete / verified` 同步回执。序号 39 的签发材料和早期迁移记录见[历史发行](history/releases.md#序号-39)。
 
-当前序号 **39**，已部署批次 `053da744384527379eb2f9b9bd8f265b`，启用常驻 MED。交付容器为 [`dist/rg500l-eu-med39-sysupgrade.bin`](../dist/rg500l-eu-med39-sysupgrade.bin)，大小 29,724,413 字节，SHA-256 为 `ab564b325b5ce328759c2a35d5decc4d71dbe48cf7b8b010eb2cfb6bfd49037a`；内层清单 SHA-256 为 `facc42c74509b69417d7ca32abbea6709e1994d52fe982bd7a167f21ae51ff11`。两槽各占 32/32 个根卷 LEB，数据卷各 908 LEB，沿用 ROM 维护公钥 `669e40fae849403c`。板型参数为 `RG_PCIE_PORT=1 RG_SERIAL=39`。发行构建和复验使用 `--clone-from "$SOURCE_OTA" f211df9cced88ef25fb913623329be3c8183024fcf7f8899bbe63467769ffbd5`，其中 `SOURCE_OTA` 是已部署的序号 38 内层包。内层包和验收回执位于 `log/med-daily39-mmfuez_z/`，旧 38 归档和配套软件说明保留在[序号 38](history/releases.md#序号-38)。
+本机这条升级路径使用下列配对发行。每份交付容器旁的 `.sha256` 对应整包。内层包与清单回执在 `work/firmware/delivery-native-upgrade41-VYZPzkRk/{med40,direct41}/`。两份均使用 P1 板型和 ROM 维护公钥指纹 `669e40fae849403c`。MED40 使用本次校验器源码和 `med` 提交 `4978c072` 的板级内核配置。
 
-**首次从 38 迁移到 39：** 旧 ROM 校验器不识别新版 MED 板型标记，不能直接用旧入口强制升级。本机已使用与签名 39 两槽只读根内逐字节一致的新版校验器，经固定摘要的临时平台入口完成一次标准 sysupgrade；设备身份、签名、16 分区清单、几何与控制检查全部保留。该迁移入口只适用于当次核对的源系统，不重放旧安装任务。新 39 已恢复原生 ROM 升级入口，实机 `sysupgrade -T` 通过，后续按下文正常预检、提交与验收。迁移校验记录为 `log/med-daily39-mmfuez_z/updater-in-release.json`，原生预检为 `log/med-daily39-mmfuez_z/resident-upgrade-check.json`。
+| 镜像 | 独立清单 SHA-256 | 构建及离线复验的 `--clone-from` 来源 |
+| --- | --- | --- |
+| [MED40 过渡包](../dist/rg500l-eu-med40-sysupgrade.bin) | `3952e40f6823e8b6ec28aac69b6f1c0710ea92de1131e9ba572963ce197846c9` | 已部署 MED39，摘要见[序号 39](history/releases.md#序号-39) |
+| [direct41 日用包](../dist/rg500l-eu-direct41-sysupgrade.bin) | `46dd2c83ac4a4d049f718c1e1def4aa21476c2c94838f2ae79700756642744be` | 上一行 MED40 内层包及其清单摘要 |
 
 从仓库根目录构建，先备齐[构建说明](../README.md#在电脑上构建)所列缓存、同机固件材料和签名输入；保留序号、批次、`PUBLIC_KEY` 和独立留存的 `MANIFEST_SHA256`，新产物用尚不存在的路径，私钥只在本机使用。
 
@@ -19,7 +22,7 @@
 | `IMAGE`（`sysupgrade.bin`） | 供标准 LuCI 和 `/sbin/sysupgrade` 使用的外层容器，含板型元数据及原样内层发行包。传输时核对整包 SHA-256。 |
 | boot、根签名、根卷三件套 | 分别与指定槽位绑定；标准升级页使用完整容器。原厂整包、RAM 镜像、源码压缩包均不能代用。 |
 
-新发行在电脑设置配套维护私钥路径 `SECRET`、与构建匹配的序号 `SERIAL`（main 新发行从 40 起，39 在 med 分支构建）和空闲输出路径。下列命令从当前原生内核和 `root-mediatek` 签发，输出 `RELEASE_PIN` 及旁边的 `.pin`。
+新发行在电脑设置配套维护私钥路径 `SECRET`、与构建匹配的序号 `SERIAL`（本分支当前默认 41，MED39 使用 med 分支配置）和空闲输出路径。下列命令从当前原生内核和 `root-mediatek` 签发，输出 `RELEASE_PIN` 及旁边的 `.pin`。
 
 ```sh
 RG_PCIE_PORT=1 RG_SERIAL="$SERIAL" make firmware-build FW_JOBS=8
@@ -28,10 +31,10 @@ python3 -B -m firmware.abrelease build "$BACKUP" "$PUBLIC_KEY" "$SECRET" "$OTA" 
 
 构建可选 `RG_USB_MAXIMUM_SPEED=high-speed|super-speed`，未指定时默认 `high-speed`。`super-speed` 追加 `mt6890-usb3.dtsi`，启用两条 USB PHY 并把 LK 本机 trim 接到 Linux T-PHY；缺 trim 时回落 HS。该选项只改变设备侧协商上限，需用 USB3 线缆和端口实测，不表示 USB host、OTG 或 VBUS 供电可用。
 
-电脑核对签名、同机备份、分区映射、两槽启动与根卷后，封装或复核交付物：
+电脑使用构建时相同的来源包 `SOURCE_OTA` 与独立摘要 `SOURCE_PIN` 核对两槽。直接以原始同机快照作为来源时省略 `--clone-from`。
 
 ```sh
-python3 -B -m firmware.abrelease verify "$OTA" "$PUBLIC_KEY" "$MANIFEST_SHA256" --backup "$BACKUP"
+python3 -B -m firmware.abrelease verify "$OTA" "$PUBLIC_KEY" "$MANIFEST_SHA256" --backup "$BACKUP" --clone-from "$SOURCE_OTA" "$SOURCE_PIN"
 python3 -B -m firmware.absysupgrade wrap "$OTA" "$IMAGE"
 python3 -B -m firmware.absysupgrade verify "$IMAGE"
 tar -xOf "$IMAGE" sysupgrade-quectel_rg500l-eu/ab256.ota | cmp - "$OTA"
@@ -80,6 +83,8 @@ sha256sum "$RUN/config-backup.tar.gz"
 
 本版 `sysupgrade` 在创建备份（`-b` 及正式提交时的自动备份）时自行使用私有 umask；设备命令仍显式设置，兼容未含此修复的旧系统。确认最后的摘要与 `config-device.sha256` 第一列相同，清单包含需要保留的配置。归档含私有设置，只留在本机。LuCI 也可在「系统 → 备份/升级」下载配置归档；配置备份只能恢复列出的文件，整机恢复另需同机材料。
 
+**保留正在累计的用量。** 计量服务每六小时或正常停止时才把新样本写入 `/etc/rgstats`。要带走截至本次升级的最后样本，在设备原生 `sysupgrade -T` 通过后，按[最后计量检查点](#独立启动已镜像的同发行槽)停止计量、等待原进程退出，并核对 RAM 状态的 `action=persist` 输出与 `/etc/rgstats` 一致。随后用标准 `sysupgrade -b` 保存最终配置，拉回主机核对整包及归档内的 `etc/rgstats`。使用已核对的归档时，在设备运行 `/sbin/sysupgrade -f "$CONFIG_BACKUP" /tmp/rg-sysupgrade.bin`；小写 `-f` 指定保留配置的备份文件。若取消提交，在原系统恢复计量服务。
+
 ## 网页或命令行提交
 
 **网页**：在标准 LuCI「系统 → 备份/升级」上传已核对的 `IMAGE`。核对确认页的板型、验证结果与整包 SHA-256，选择是否保留配置，提交一次。保持供电并记录断开时间；管理连接消失或提交成功都不能证明目标槽已启动。
@@ -125,7 +130,7 @@ adb -s "$ADB_SERIAL" shell dmesg > "$RUN/dmesg-after.txt"
 
 ## 手动 P1 试口
 
-序号 36 至 39 均只开放 P1 的平台设备。main 板型使用 `RG_PCIE_PORT=1 RG_SERIAL=40 make firmware-build`。未指定 `RG_PCIE_PORT` 时板树保留四口禁用。日常启动只有可选域的 SPM 状态检查会运行，MAC 和专用 PHY 模块存放在签名 ROM 的 `/usr/lib/rg500l-pcie/`，不随启动或热插拔装载。
+序号 36 至 39 均只开放 P1 的平台设备。main 板型使用 `RG_PCIE_PORT=1 RG_SERIAL=41 make firmware-build`。未指定 `RG_PCIE_PORT` 时板树保留四口禁用。日常启动只有可选域的 SPM 状态检查会运行，MAC 和专用 PHY 模块存放在签名 ROM 的 `/usr/lib/rg500l-pcie/`，不随启动或热插拔装载。
 
 管理在线、升级已确认后，需要主动测试时在**设备**执行一次 `/rom/usr/sbin/rg-pcie-trial 1`。入口要求 `rg-ab status` 为 `confirmed / complete`、PHY18 与 MAC2 空闲且无 override、两个 PCIe 驱动与平台驱动均不存在、两个域为 `off-0`、PCI 总线为空且 `drivers_autoprobe=1`，每次启动只允许一次尝试。随后临时关闭自动绑定，按 PHY → RC 绑定并采集已枚举设备身份，退出时卸载模块、清除 override、恢复自动绑定并把域等回 `off-0`；后台 25 秒清理期限到达会请求一次正常重启。
 
@@ -133,7 +138,7 @@ adb -s "$ADB_SERIAL" shell dmesg > "$RUN/dmesg-after.txt"
 
 ## 安装分层发行的配套软件
 
-序号 38、37、36 及更早版本的归档、SHA-256 和批次专用步骤见[历史发行包与配套软件](history/releases.md)。
+direct41 使用[本批配套软件仓](../dist/rg500l-eu-direct41-sysupgrade.bin.packages.tar.gz)。旧版归档、SHA-256 和批次专用步骤见[历史发行包与配套软件](history/releases.md)。
 
 ### 设备端安装
 
@@ -235,13 +240,4 @@ sync
 
 ## 在电脑上做双向 QEMU 验收
 
-`make firmware-qemu FW_JOBS=8` 用本地回环检查 SSH、LuCI 登录、UCI 和无效镜像拒绝；虚拟 NAND 另需 qemu-arm、qemu-aarch64、qemu-system-aarch64、Clang、LLD 和 fdtput。离线单元校验用 `make test`（[tests/](../tests/)）。
-
-准备两个不同批次、序号递增的 v2 文件，设置 OLD_OTA、OTA 与独立保存的 OLD_PIN、PIN；源版本非系统分区须对应同机快照。PRELOADER 指向同机 AB256 的 228500 字节 GFH 程序，脚本核对摘要后只在用户态 QEMU 运行选槽逻辑。路径用无符号链接的绝对路径，LAB 须是 `work/firmware/` 下尚不存在的目录。
-
-```sh
-make firmware-sim OLD_OTA="$OLD_OTA" OLD_PIN="$OLD_PIN" OTA="$OTA" PIN="$PIN" \
-    PUBLIC="$PUBLIC_KEY" BACKUP="$BACKUP" PRELOADER="$PRELOADER" LAB="$LAB" FW_JOBS=8
-```
-
-首次运行会在 `work/firmware/sim/ab256` 构建模拟内核（换内核用 SIM_KERNEL 指向 `work/firmware/` 内新目录）。检查 LAB 的 `result.json` 和 from-a、from-b 启动回执：每个方向须通过原生 sysupgrade 验包和保留配置升级，核对目标槽主机名、S99 镜像、16 分区内容及四份控制记录。模拟不验证物理 NAND、上电时序、USB 枚举或移动网络。
+见[双向 QEMU 验收说明](QEMU.md)。

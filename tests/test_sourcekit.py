@@ -23,7 +23,7 @@ class SourceArchive(unittest.TestCase):
             name: b"source\n" for name in (
                 ".gitignore", "COPYING", "Makefile", "AGENTS.md", "README.md", "ROADMAP.md", "DESIGN.md",
                 "firmware/COMPARISON.md", "firmware/EL2_FAILURE.md", "firmware/INSTALL.md",
-                "firmware/RECOVERY.md", ".githooks/pre-commit",
+                "firmware/RECOVERY.md", "firmware/QEMU.md", ".githooks/pre-commit",
                 "firmware/history/field-sample.md", "firmware/history/med-bringup.md",
                 "firmware/history/vendor-reference.md", "firmware/history/releases.md",
                 "LICENSES/GPL-2.0", "LICENSES/Apache-2.0", "tests/test_board.py", "kernel/ab256.dtsi",

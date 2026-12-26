@@ -10,7 +10,7 @@ slot=${RG_SLOT:-a}
 case "$slot" in a|b) ;; *) echo "RG_SLOT must be a or b" >&2; exit 2;; esac
 pcie_port=${RG_PCIE_PORT:-}
 case "$pcie_port" in ''|[0-3]) ;; *) echo "RG_PCIE_PORT must be empty or a single port 0-3" >&2; exit 2;; esac
-serial=${RG_SERIAL:-40}
+serial=${RG_SERIAL:-41}
 case "$serial" in ''|0*|*[!0-9]*) echo "RG_SERIAL must be a v2 serial" >&2; exit 2;; esac
 if [[ $serial == 39 ]] && ! grep -qx 'CONFIG_RG500L_MED_RESIDENT=y' firmware/target/config-6.18; then
     echo "Release 39 is MED-only; build it on the med branch" >&2

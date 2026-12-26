@@ -1,4 +1,5 @@
 """Run the device verifier against the project MTK test certificate profiles."""
+import gzip
 import hashlib
 import os
 import struct
@@ -50,13 +51,35 @@ int main(int argc, char **argv)
     for (unsigned i = 12; i <= 14; i++)
         if (lseek(files.fd[slot][i], 0, SEEK_CUR) != s->regions[i].length)
             return 2;
-    return rc == 0 ? 0 : rc == -1 ? 1 : 2;
+    return rc >= 0 ? 0 : rc == -1 ? 1 : 2;
 }
 """
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def profile(folder, med, *, pid_med=None):
+    init = bytearray(64)
+    init[:7] = b"\x7fELF\x02\x01\x01"
+    init[18] = 0xb7
+    init += b"RG-OVERLAY verified resident\n\0"
+    if pid_med is None:
+        pid_med = med
+    if pid_med:
+        init += b"/sys/kernel/rg500l_med_start\0/proc/device-tree/chosen/rg500l,med-resident\0"
+    (folder / "init").write_bytes(init)
+    (folder / "init").chmod(0o755)
+    archive = subprocess.check_output(["cpio", "--quiet", "-o", "-H", "newc", "--owner=0:0"],
+                                      cwd=folder, input=b"init\n")
+    config = b"CONFIG_ARM64=y\n"
+    if med:
+        config += b"CONFIG_RG500L_MED=y\nCONFIG_RG500L_MED_RESIDENT=y\nCONFIG_MTK_TINYSYS_MEDMCU_SUPPORT=y\n"
+    kernel = bytes(56) + b"ARM\x64" + bytes(4) + b"IKCFG_ST" + gzip.compress(config) + b"IKCFG_ED"
+    if med:
+        kernel += b"RG-MED resident transport\0rg500l_med_start\0"
+    return kernel + gzip.compress(archive)
 
 
 class Inner(unittest.TestCase):
@@ -73,12 +96,13 @@ class Inner(unittest.TestCase):
         cls.exe = cls.tmp / "inner"
         subprocess.run([cc, "-O2", "-static", "-Wall", "-Werror",
                         "-I", nand, "-I", usr / "include", "-I", fdt,
-                        nand / "abinner.c", fdt / "fdt.c", fdt / "fdt_ro.c",
+                        nand / "abinner.c", nand / "abprofile.c", fdt / "fdt.c", fdt / "fdt_ro.c",
                         fdt / "fdt_check.c", "-x", "c", "-", "-x", "none",
                         usr / "lib/libmbedcrypto.a", usr / "lib/libz.a", "-o", cls.exe],
                        input=HARNESS.encode(), check=True,
                        env=dict(os.environ, STAGING_DIR=str(staging), TMPDIR=str(cls.tmp)))
-        cls.kernel = b"arm64 test image" * 8192
+        cls.kernel = profile(cls.tmp, False)
+        cls.med_kernel = profile(cls.tmp, True)
         cls.key = sha(cls.kernel)
         squash = bytearray(4096)
         squash[:4] = b"hsqs"
@@ -147,21 +171,23 @@ class Inner(unittest.TestCase):
                                 (41, False), (41, True)):
                 with self.subTest(slot=active, serial=serial, med=med):
                     binding = dict(BINDING, serial=serial)
-                    tree = image.release_tree(self.key, self.volume, active, med=med, **binding)
-                    self.verify(0, slot=slot, binding=binding, boot=image.sign(self.kernel, tree))
+                    kernel = self.med_kernel if med else self.kernel
+                    key = sha(kernel)
+                    tree = image.release_tree(key, self.volume, active, med=med, **binding)
+                    self.verify(0, slot=slot, key=key, binding=binding, boot=image.sign(kernel, tree))
                     if serial <= 39:
                         path.write_bytes(tree)
                         option = "-d" if med else "-p"
                         subprocess.run(["fdtput", option, path, "/chosen", "rg500l,med-resident"],
                                        check=True)
                         self.verify(1, slot=slot, binding=binding,
-                                    boot=image.sign(self.kernel, path.read_bytes()))
+                                    key=key, boot=image.sign(kernel, path.read_bytes()))
 
     def test_signed_invalid_med_properties(self):
         path = self.tmp / "med-properties.dtb"
         for slot, serial in ((0, 39), (1, 39), (1, 41)):
             binding = dict(BINDING, serial=serial)
-            tree = image.release_tree(self.key, self.volume, "ab"[slot], med=True, **binding)
+            tree = image.release_tree(sha(self.med_kernel), self.volume, "ab"[slot], med=True, **binding)
             for options, prop, values in ((["-t", "s"], "rg500l,med-resident", ["enabled"]),
                                           ([], "rg500l,med-trial", []),
                                           ([], "rg500l,med-peer", []),
@@ -170,19 +196,64 @@ class Inner(unittest.TestCase):
                     path.write_bytes(tree)
                     subprocess.run(["fdtput", *options, path, "/chosen", prop, *values], check=True)
                     self.verify(1, slot=slot, binding=binding,
-                                boot=image.sign(self.kernel, path.read_bytes()))
+                                key=sha(self.med_kernel), boot=image.sign(self.med_kernel, path.read_bytes()))
         path.write_bytes(self.tree)
         subprocess.run(["fdtput", path, "/chosen", "rg500l,med-resident"], check=True)
         self.verify(1, boot=image.sign(self.kernel, path.read_bytes()))
 
+    def test_pid1_bootargs(self):
+        path = self.tmp / "bootargs.dtb"
+        binding = dict(BINDING, serial=40)
+        for med, kernel in ((False, self.kernel), (True, self.med_kernel)):
+            key = sha(kernel)
+            tree = image.release_tree(key, self.volume, "a", med=med, **binding)
+            for args in ("panic=8 ubi.mtd=28", "panic=8 rdinit=/init", "panic=8 bootslot=a"):
+                with self.subTest(med=med, args=args):
+                    path.write_bytes(tree)
+                    subprocess.run(["fdtput", "-t", "s", path, "/chosen", "bootargs", args], check=True)
+                    self.verify(1, key=key, binding=binding, boot=image.sign(kernel, path.read_bytes()))
+
     def test_duplicate_signed_med_marker(self):
         binding = dict(BINDING, serial=40)
         path = self.tmp / "duplicate-marker.dtb"
-        path.write_bytes(image.release_tree(self.key, self.volume, "a", med=True, **binding))
+        path.write_bytes(image.release_tree(sha(self.med_kernel), self.volume, "a", med=True, **binding))
         # fdtput replaces existing keys. Rename a second, equal-length key in the string table.
         subprocess.run(["fdtput", path, "/chosen", "second-med-resident"], check=True)
         duplicate = path.read_bytes().replace(b"second-med-resident\0", b"rg500l,med-resident\0", 1)
-        self.verify(1, binding=binding, boot=image.sign(self.kernel, duplicate))
+        self.verify(1, binding=binding, key=sha(self.med_kernel), boot=image.sign(self.med_kernel, duplicate))
+
+    def test_pair_compares_verified_modes(self):
+        # Exercise the same pair gate as both the ROM manager and offline target tool.
+        src = r"""
+#include "abinner.h"
+#include <assert.h>
+static int modes[2];
+int ab_check_payloads(const struct ab_slot *s, const struct ab_payloads *f, unsigned i)
+{ (void)s; (void)f; (void)i; return 0; }
+int ab_inner(const struct ab_release *r, const struct ab_payloads *f, unsigned i)
+{ (void)r; (void)f; return modes[i]; }
+int main(void) {
+    struct ab_release r = {0};
+    struct ab_payloads f = {0};
+    for (int a=-1; a<=1; a++) for (int b=-1; b<=1; b++) {
+        modes[0]=a; modes[1]=b;
+        assert((ab_inner_pair(&r,&f)==0) == (a>=0 && a==b));
+    }
+    return 0;
+}
+"""
+        program = self.tmp / "pair"
+        cc, env = image.toolchain()
+        subprocess.run([cc, "-static", "-Werror", "-I", TOP / "firmware/nand", "-x", "c",
+                        "-", "-o", program], env=env, input=src.encode(), check=True)
+        subprocess.run(["qemu-aarch64", program], check=True)
+
+    def test_transport_disagreement(self):
+        binding = dict(BINDING, serial=40)
+        for mode in (False, True):
+            for kernel in (profile(self.tmp, not mode), profile(self.tmp, mode, pid_med=not mode)):
+                tree = image.release_tree(sha(kernel), self.volume, "a", med=mode, **binding)
+                self.verify(1, binding=binding, key=sha(kernel), boot=image.sign(kernel, tree))
 
     def test_manifest_binding(self):
         for field, value in (("serial", 9), ("batch", "ef"*16), ("preinit", "ac"*32)):

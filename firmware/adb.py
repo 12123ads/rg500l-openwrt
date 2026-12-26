@@ -23,7 +23,7 @@ SCRIPTS = {INIT: HERE / "files" / INIT, GADGET: HERE / "adb/gadget.sh"}
 USB = "etc/config/usb"
 USB_CONFIG = b"config usb 'adb'\n\toption service_adb_enable '1'\n"
 PATHS = (*FACTORY, *SCRIPTS, USB)
-INITRD_EXEC = ("init", "bin/busybox", DAEMON, *SCRIPTS)
+INITRD_EXEC = ("init", "bin/busybox", "lib/libc.so", DAEMON, *SCRIPTS)
 OBSOLETE = ("usr/libexec/rg-adbd", "etc/uci-defaults/99-rg-adb")
 
 
@@ -77,11 +77,13 @@ def check_initrd(kernel):
     verify(members(gzip.decompress(rd), (*PATHS, *OBSOLETE)))
 
 
-def members(raw, wanted):
+def members(raw, wanted, *, links=None):
     """Read only selected regular members. Never extract the archive onto disk."""
     pos = 0
     found = {}
-    paths = {p.encode() for p in wanted}
+    links = links or {}
+    checked_links = set()
+    paths = {p.encode() for p in (*wanted, *links)}
     while True:
         hdr = raw[pos:pos + 110]
         require(len(hdr) == 110 and hdr.startswith(b"070701"), "invalid initramfs")
@@ -98,11 +100,17 @@ def members(raw, wanted):
             break
         if name in paths:
             path = name.decode("ascii")
+            if path in links:
+                require(path not in checked_links and stat.S_ISLNK(mode) and not uid and not gid and
+                        nlink == 1 and raw[start:start+length].removesuffix(b"\0") == links[path], "wrong initramfs link: " + path)
+                checked_links.add(path)
+                continue
             require(path not in found and stat.S_ISREG(mode) and not uid and not gid and
                     nlink == 1 and not mode & 0o022 and
                     (path not in INITRD_EXEC or mode & 0o100),
                     "unsafe initramfs member " + path)
             found[path] = raw[start:start+length]
+    require(checked_links == links.keys(), "missing initramfs loader link")
     return found
 
 

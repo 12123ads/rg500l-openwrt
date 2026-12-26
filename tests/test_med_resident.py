@@ -171,6 +171,20 @@ class ResidentImages(unittest.TestCase):
                     with self.subTest(serial=serial, med=med, mutation=args), self.assertRaises(ValueError):
                         image.nand_tree(dt.read_bytes())
 
+    def test_direct_after_property_removal_and_bootargs(self):
+        dt = self.folder / "edited.dtb"
+        fields = dict(serial=40, batch="b" * 32, preinit="c" * 64)
+        dt.write_bytes(image.release_tree("a" * 64, self.volume, "a", med=True, **fields))
+        subprocess.run(["fdtput", "-d", dt, "/chosen", "rg500l,med-resident"], check=True)
+        self.assertFalse(image.check_release_tree(dt.read_bytes(), "a" * 64, self.volume, "a", **fields))
+        for mode in (True, False):
+            for arg in ("ubi.mtd=28", "ubi.block=0,0", "bootslot=b", "rdinit=/init"):
+                with self.subTest(mode=mode, arg=arg):
+                    dt.write_bytes(image.release_tree("a" * 64, self.volume, "a", med=mode, **fields))
+                    subprocess.run(["fdtput", "-t", "s", dt, "/chosen", "bootargs", "panic=8 " + arg], check=True)
+                    with self.assertRaisesRegex(ValueError, "production bootargs"):
+                        image.nand_tree(dt.read_bytes())
+
     def test_signed_bindings_do_not_use_current_board(self):
         dt = self.folder / "bound.dtb"
         for med in (False, True):

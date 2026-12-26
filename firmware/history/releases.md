@@ -1,6 +1,12 @@
 # 历史发行包与配套软件
 
-本文记录序号 38 至 34 的发行包、配套仓及当时的设备端安装结果。`log/…` 指仓库 `work/firmware/log/…` 下的本机归档和回执。安装前先核对批次、摘要和内核 ABI，再按[设备端安装](../INSTALL.md#设备端安装)核验签名并预演。
+本文记录序号 39 至 34 的发行包、配套仓及当时的设备端安装结果。`log/…` 指仓库 `work/firmware/log/…` 下的本机归档和回执。安装前先核对批次、摘要和内核 ABI，再按[设备端安装](../INSTALL.md#设备端安装)核验签名并预演。
+
+## 序号 39
+
+历史发行 **39**，已部署批次 `053da744384527379eb2f9b9bd8f265b`，启用常驻 MED。交付容器为 [`dist/rg500l-eu-med39-sysupgrade.bin`](../../dist/rg500l-eu-med39-sysupgrade.bin)，大小 29,724,413 字节，SHA-256 为 `ab564b325b5ce328759c2a35d5decc4d71dbe48cf7b8b010eb2cfb6bfd49037a`；内层清单 SHA-256 为 `facc42c74509b69417d7ca32abbea6709e1994d52fe982bd7a167f21ae51ff11`。两槽各占 32/32 个根卷 LEB，数据卷各 908 LEB，沿用 ROM 维护公钥 `669e40fae849403c`。板型参数为 `RG_PCIE_PORT=1 RG_SERIAL=39`。发行构建和复验使用 `--clone-from "$SOURCE_OTA" f211df9cced88ef25fb913623329be3c8183024fcf7f8899bbe63467769ffbd5`，其中 `SOURCE_OTA` 是已部署的序号 38 内层包。内层包和验收回执位于 `log/med-daily39-mmfuez_z/`，旧 38 归档和配套软件说明保留在[序号 38](#序号-38)。
+
+**首次从 38 迁移到 39：** 旧 ROM 校验器不识别新版 MED 板型标记，不能直接用旧入口强制升级。当时本机使用与签名 39 两槽只读根内逐字节一致的新版校验器，经固定摘要的临时平台入口完成一次标准 sysupgrade；设备身份、签名、16 分区清单、几何与控制检查全部保留。该迁移入口只适用于当次核对的源系统，不重放旧安装任务。新 39 已恢复原生 ROM 升级入口，实机 `sysupgrade -T` 通过，后续按下文正常预检、提交与验收。迁移校验记录为 `log/med-daily39-mmfuez_z/updater-in-release.json`，原生预检为 `log/med-daily39-mmfuez_z/resident-upgrade-check.json`。
 
 ## 序号 38
 

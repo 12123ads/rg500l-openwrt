@@ -10,6 +10,33 @@ from firmware import HERE, TOP, PRIVATE, WORK, adb, disk, upgrade
 
 
 class ADB(unittest.TestCase):
+    def test_initramfs_loader(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as name:
+            folder = Path(name)
+            libc = folder / "lib/libc.so"
+            upgrade.put(libc, b"library", 0o755)
+            loader = libc.with_name("ld-musl-aarch64.so.1")
+
+            def inspect():
+                names = ["lib/libc.so"]
+                if loader.is_symlink():
+                    names.append("lib/" + loader.name)
+                buf = subprocess.check_output(["cpio", "--quiet", "-o", "-H", "newc", "--owner=0:0"],
+                                              cwd=folder, input=("\n".join(names) + "\n").encode())
+                return adb.members(buf, ["lib/libc.so"], links={"lib/" + loader.name: b"libc.so"})
+
+            with self.assertRaisesRegex(ValueError, "missing initramfs loader"):
+                inspect()
+            loader.symlink_to("other.so")
+            with self.assertRaisesRegex(ValueError, "wrong initramfs link"):
+                inspect()
+            loader.unlink()
+            loader.symlink_to("libc.so")
+            self.assertEqual(inspect()["lib/libc.so"], b"library")
+            libc.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "unsafe initramfs member"):
+                inspect()
+
     def test_initramfs_program_modes(self):
         names = ("init", "bin/busybox", "resident-preinit")
         with tempfile.TemporaryDirectory(dir=WORK) as name:

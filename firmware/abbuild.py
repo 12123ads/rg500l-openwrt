@@ -64,7 +64,7 @@ def _boot(folder, slot, volume, serial, batch):
 
 def manager(folder, main, *, flags=(), sources=()):
     fdt, = (image.TREE / "build_dir/host").glob("u-boot-*/scripts/dtc/libfdt")
-    parts = (main, "abmanifest.c", "abinner.c", "abmedia.c", *sources,
+    parts = (main, "abmanifest.c", "abinner.c", "abprofile.c", "abmedia.c", *sources,
              fdt / "fdt.c", fdt / "fdt_ro.c", fdt / "fdt_check.c")
     return program(folder, "rg-ab", parts, flags=("-I", fdt, *flags), libs=("-lz",))
 
@@ -128,7 +128,8 @@ def inspect(bundle, public, expected, desc, pins, extra=None):
     rd = image.release_ramdisk(kernel)
     image.check_release_kernel(kernel, rd, slot, serial=serial, ppe=True, med=med)
     dependencies = ("bin/busybox", "lib/libc.so", "lib/libgcc_s.so.1")
-    members = adb.members(gzip.decompress(rd), ("init", "resident-preinit", *dependencies))
+    members = adb.members(gzip.decompress(rd), ("init", "resident-preinit", *dependencies),
+                          links={"lib/ld-musl-aarch64.so.1": b"libc.so"})
     pre = fullimage.sha(members["resident-preinit"])
     abtools.arm64(members["init"])
     require(desc["root_sha256"].encode() in members["init"] and expected + b"\0" in members["init"],
@@ -142,7 +143,7 @@ def inspect(bundle, public, expected, desc, pins, extra=None):
             require(name in members and len(members[name]) == size and
                     members[name] == root.read_file(fd, name, size), "changed early userspace dependency: " + name)
             abtools.arm64(members[name])
-    item = ar.Candidate(bundle, key, pre, volume)
+    item = ar.Candidate(bundle, key, pre, volume, med)
     require(item.description(pins, extra) == desc, "wrong signed component descriptions")
     return item, shadow
 
@@ -156,7 +157,6 @@ def release_initramfs(tmp, squash, volume, slot, *, serial, med=None):
     if med is None:
         med = image.med_resident(serial)
     image.check_med_mode(serial, med)
-    action = mtdpolicy.release_action(slot)
     require(24 * ubi.LEB <= len(volume) <= 32 * ubi.LEB and not len(volume) % ubi.LEB
             and volume.startswith(squash) and len(ubi.payload(volume)) <= len(squash),
             "invalid release root")
@@ -170,10 +170,19 @@ def release_initramfs(tmp, squash, volume, slot, *, serial, med=None):
         release_serial, batch, _ = release.decode("ascii").splitlines()
         require(release == ar.marker(int(release_serial), batch, slot), "wrong release marker")
     require(int(release_serial) == serial, "release serial differs from the signed marker")
+    tmp = tmp.resolve()
+    source, mask = persistboot_source(tmp, slot, serial, med, release)
+    digest = _compile(tmp, source, mask, volume)
+    hook = upgrade.read(NAND / "01_rg500l_ab", 16384)
+    hook = hook.replace(b"@SLOT@", slot.encode()).replace(b"@ACTION@", mtdpolicy.release_action(slot).encode())
+    return _archive(tmp, squash, digest, hook + b"\n" + original)
+
+
+def persistboot_source(tmp, slot, serial, med, release):
+    action = mtdpolicy.release_action(slot)
     parts = mtdpolicy.release_policy(slot, serial=serial)
     mask = mtdpolicy.mask(parts)
 
-    tmp = tmp.resolve()
     table = ",".join(f'{{"{name}",{start},{size}}}' for name, start, size, _ in parts)
     defines = (f'#define RG_SLOT "{slot}"\n#define RG_SLOT_B {int(slot == "b")}\n'
                f'#define RG_ACTION "{action}"\n'
@@ -184,10 +193,7 @@ def release_initramfs(tmp, squash, volume, slot, *, serial, med=None):
     if med:
         subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch",
                         "-p1", "-i", NAND / "persistboot-med.patch"], cwd=tmp, check=True)
-    digest = _compile(tmp, source, mask, volume)
-    hook = upgrade.read(NAND / "01_rg500l_ab", 16384)
-    hook = hook.replace(b"@SLOT@", slot.encode()).replace(b"@ACTION@", action.encode())
-    return _archive(tmp, squash, digest, hook + b"\n" + original)
+    return source, mask
 
 
 def _compile(tmp, source, mask, volume):

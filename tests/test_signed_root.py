@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from firmware import WORK, abrelease, adb, disk, root, upgrade
+from firmware import WORK, abrelease, abtools, adb, disk, root, upgrade
 
 
 SCRIPT = b"#!/bin/sh\n# archived release\nexit 37\n"
@@ -26,6 +26,9 @@ class SignedRoot(unittest.TestCase):
         self.expected = abrelease.marker(38, "ab" * 16, "a")
         files = dict.fromkeys((*disk.REQUIRED, *disk.STOCK, "etc/init.d/rg-ab",
                                "lib/rg500l/download-check", adb.INIT, adb.GADGET), (SCRIPT, 0o755))
+        for name in abtools.PROGRAMS:
+            files[f"{abtools.PREFIX}/bin/{name}"] = (ARM64, 0o755)
+        files["lib/preinit/02_default_set_state"] = (SCRIPT, 0o644)
         files.update({
             "etc/rg500l/model": (abrelease.MODEL, 0o600),
             "etc/rg500l/release": (self.expected, 0o444),
@@ -106,6 +109,13 @@ class SignedRoot(unittest.TestCase):
                 self.check()
             path.unlink()
             path.symlink_to(target)
+        for name in ("lib/preinit/02_default_set_state", *(f"{abtools.PREFIX}/bin/{p}" for p in abtools.PROGRAMS)):
+            path = self.tree / name
+            data, mode = path.read_bytes(), path.stat().st_mode & 0o777
+            path.unlink()
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing " + name):
+                self.check()
+            upgrade.put(path, data, mode)
         (self.tree / "usr/sbin/dropbear").unlink()
         with self.assertRaisesRegex(ValueError, "missing usr/sbin/dropbear"):
             self.check()

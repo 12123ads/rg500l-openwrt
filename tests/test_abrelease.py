@@ -174,7 +174,7 @@ class Release(unittest.TestCase):
                 self.assertTrue(all(m.isreg() for m in members))
                 self.assertEqual(tar.extractfile("vendor_info").read(), self.vendor)
             compressed = ota.read_bytes()
-            with (patch.object(ar, "OTA_LIMIT", len(compressed) + 1),
+            with (patch("firmware.abwire.OTA_LIMIT", len(compressed) + 1),
                   self.assertRaisesRegex(ValueError, "expanded OTA archive too large")):
                 ar.authenticate(ota, pub, pin)
             good = gzip.decompress(compressed)

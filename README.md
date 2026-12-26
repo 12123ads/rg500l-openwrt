@@ -9,7 +9,7 @@
 | 处理失联、拒写或配置损坏，找同机备份 | [故障与恢复](firmware/RECOVERY.md) |
 | 判断功能是否在对应硬件上通过 | [能力对照](firmware/COMPARISON.md) · [待验证项](ROADMAP.md) |
 
-本分支 `main` 不启用 MED，使用 direct/PPE，默认构建序号 40；`med` 保存启用常驻 MED 的序号 39 版本。两者保留持久 UBIFS 和标准 A/B 升级。main 默认构建 direct，med 默认构建 MED；序号 40 起，两分支使用相同验包规则，从已签名设备树读取模式并核对内核和 PID1。旧 MED39 保持原身份，main 禁止新建 39；PMIF-P 供电修正继续保留。分支切换不改变设备，当前主线 40 尚未签发或实机验收。当前槽位与实测结果只在[实机状态](firmware/EL2_FAILURE.md#当前状态)维护，历史过程从该页索引按需查阅；未完成的验收集中在 [ROADMAP](ROADMAP.md)。
+本分支默认构建序号 41，使用 direct/PPE。`med` 分支保存常驻 MED 配置。两种模式均使用持久 UBIFS、标准 sysupgrade 和 S99 启动确认。序号 39 固定为 MED；从 40 起，验包按两槽已签名设备树的实际属性核对内核和 PID 1。原生 MED39 可先升到含新校验器的 MED40，再用标准入口升级到 direct41。两步都要分别等待新启动与同步回执。当前实机结果见[实机状态](firmware/EL2_FAILURE.md#当前状态)，未验收项见[规划](ROADMAP.md)。
 
 ## 目录与修改入口
 
@@ -33,7 +33,7 @@
 ```sh
 make help
 make test
-RG_PCIE_PORT=1 RG_SERIAL=40 make firmware-build FW_JOBS=8
+RG_PCIE_PORT=1 RG_SERIAL=41 make firmware-build FW_JOBS=8
 ```
 
 构建生成 `work/firmware/openwrt/`，不要直接修改生成树。改动后运行对应模块及调用方的定向测试；`make test` 是完整离线测试入口。

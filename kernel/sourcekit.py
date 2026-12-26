@@ -14,7 +14,7 @@ NAME = "rg500l-linux-6.18.67"
 DOCUMENTS = (
     ".gitignore", "COPYING", "Makefile", "AGENTS.md", "README.md", "ROADMAP.md", "DESIGN.md",
     "firmware/COMPARISON.md", "firmware/EL2_FAILURE.md", "firmware/INSTALL.md",
-    "firmware/RECOVERY.md", ".githooks/pre-commit",
+    "firmware/RECOVERY.md", "firmware/QEMU.md", ".githooks/pre-commit",
 )
 SOURCE_PATTERNS = {
     "LICENSES": "*",

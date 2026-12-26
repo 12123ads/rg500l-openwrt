@@ -120,7 +120,9 @@ def check_signed_root(fd, public, expected):
 
 def _check_root(fd, files, *, current_scripts):
     adb.check_root(fd, current_scripts=current_scripts)
-    entries = root.entries(fd, {*STOCK, *AB_SCRIPTS, *MODULE_PATHS, *files, *LINKS,
+    helpers = tuple(f"{abtools.PREFIX}/bin/{program}" for program in abtools.PROGRAMS)
+    hook = "lib/preinit/02_default_set_state"
+    entries = root.entries(fd, {hook, *helpers, *STOCK, *AB_SCRIPTS, *MODULE_PATHS, *files, *LINKS,
                                 *REQUIRED, *FORBIDDEN, *TOOL_DIRS, "etc/shadow"})
     require(all(name not in entries for name in FORBIDDEN), "local identity or trial code in release")
     for name, target in LINKS.items():
@@ -128,6 +130,9 @@ def _check_root(fd, files, *, current_scripts):
     for name in REQUIRED:
         root.regular_file(entries, name, minimum=2)
     require(entries["usr/sbin/rg-ab"][0] == "-rwx------", "wrong manager permissions")
+    root.regular_file(entries, hook)
+    for name in helpers:
+        root.regular_file(entries, name, executable=True)
     for name in TOOL_DIRS:
         require(name in entries and entries[name][0] == "drwxr-xr-x",
                 "wrong tool directory permissions: " + name)

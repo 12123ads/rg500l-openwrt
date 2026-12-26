@@ -13,9 +13,7 @@ int main(int argc, char **argv)
     /* Offline verifier under qemu-aarch64. No write mode or MTD access. */
     if (argc != 4 || ab_verify_open(argv[1], argv[3], &r, &inputs))
         return 1;
-    int error = strcmp(argv[2], r.manifest_sha256);
-    for (unsigned slot = 0; slot < 2 && !error; slot++)
-        error = ab_check_payloads(&r.slots[slot], &inputs, slot) || ab_inner(&r, &inputs, slot);
+    int error = strcmp(argv[2], r.manifest_sha256) || ab_inner_pair(&r, &inputs);
     ab_close_payloads(&inputs);
     if (error)
         return 1;

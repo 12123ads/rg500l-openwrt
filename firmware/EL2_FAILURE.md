@@ -4,18 +4,24 @@
 
 ## 当前状态
 
-**2026-12-26，序号 39 常驻 MED 日用发行已实际刷入，正常整机重启与配置持久性通过。** 当前 B39 boot `7e572f2e-308f-4bfd-8ef0-0205e577e523`、根 MTD42、批次 `053da744384527379eb2f9b9bd8f265b`，状态为 `confirmed / complete / verified`，控制 `0e0001000f000100`。安装走标准 sysupgrade，正常 S99 服务完成确认与 A 槽同步；A39 尚未独立启动，不把同步回执算作 A 启动验收。镜像、构建、独立验签及实机回执汇总于 `log/med-daily39-mmfuez_z/completion.json`。
+**2026-12-26 18:38（北京时间），RG500L-EU 已运行 direct/PPE 41。** 当前为 B 槽、根 MTD42、启动 ID `2af5213e-564d-4816-88aa-7b4b7d938c41`、批次 `9fa97df9d51521871c9abb03fdcc596e`。S99 已完成向 A 槽同步，B41 为 `confirmed / complete / verified`，控制记录 `0e0001000f000100`。A41 的独立启动仍待验收。本轮独立验包和实机证据存于 `log/native-upgrade41-VYZPzkRk/`，完整验收摘要见其中的 `completion.json`。
 
-本版采用生产常驻 MED 和持久 UBIFS，不再使用隔离 B 的 RAM upper；正常看门狗与启动确认保留。首次日用 B boot `09367c4c-fe0d-4345-a742-bf6e2a1207e7` 后，仅发一次标准整机软件重启，没有拔电。返回仍为 B39，持久目录测试文件摘要一致；27 项标准 UCI 配置中 26 项与升级前一致，唯一差异为 uhttpd 正常迁移新增首页 JSON 脚本设置。计量服务运行、累计量未回退，MED `logger-done / fault=none`、MD READY、WAN 在线、watchdog active；七个相关 MTD 的 ECC、纠正位和坏块计数为零，所采 dmesg 未见严重内核错误。`log/med-daily39-mmfuez_z/daily-reboot-arrival.json` · `log/med-daily39-mmfuez_z/post-reboot-runtime.json` · `log/med-daily39-mmfuez_z/uhttpd-config-migration.txt`
+| 本次标准 sysupgrade | 新启动与根分区 | 本机 S99 完成后的控制记录 |
+| --- | --- | --- |
+| B39 → A40，常驻 MED | `26d3be3d-d724-42f4-ba31-46c6915c9d89`，MTD29，批次 `a324d16cd2687b1e010761fbefa08f13` | `0f0001000e000100`，MED `logger-done / none`。见 `med40-arrival.json` |
+| A40 → B41，direct/PPE | MTD42，设备树内核、根卷和 preinit 摘要逐项匹配签名 B41。运行内核与设备树均为 direct | `0e0001000f000100`。见 `direct41-first-observed.json`、`direct41-arrival.json` |
 
-重启后设备 IPv4/IPv6 HTTPS 正文各 17,143 字节，有线电脑首页及双栈 HTTPS 均返回 200，TLS 校验通过。Orca 浏览器实际登录管理首页，蜂窝与系统数据正常显示，桌面截图无内容重叠或裁切，控制台无错误。新系统原生 `sysupgrade -T` 通过，未再次写固件；临时迁移入口已消失，持久性测试文件和暂存升级镜像已清理。`log/med-daily39-mmfuez_z/post-reboot-network.json` · `log/med-daily39-mmfuez_z/management-page.json` · `log/med-daily39-mmfuez_z/resident-upgrade-check.json` · `log/med-daily39-mmfuez_z/cleanup.json`
+两次预检和提交均使用各自源系统原有的 ROM 校验器、原厂 LK 和标准保留配置流程。B41 的原生 `sysupgrade -T` 再次通过，本次上传的暂存镜像及配置归档已清理。**27 项 UCI 配置逐文件摘要一致，126 个已安装软件包名称一致**。升级前后的标准备份中，49 个稳定成员逐项一致，4 个原有 PIO 前缀均保留。见 `direct41-preflight.json`、`direct41-final-runtime.json`、`completion.json`。
 
-本轮证明日用集成、正常启动/重启、配置持久、联网和升级预检，不证明长稳、持续吞吐收益、MD/MED 硬件异常恢复或运行中最终 DMA 回收。旧隔离候选的收发、重拨与基带恢复记录仍只覆盖各自镜像和现场；以下记录保留为历史，不代表当前仍运行 A38 或隔离 B。
+**计量差异与接续。** 第一次升级的标准备份保存了 B39 当天 15:05:07 的磁盘检查点。B39 当天 18:16:16 的实测累计比该点多下行 1,788,563,967 字节、上行 134,486,235 字节。A40 完成同步后正常停止计量服务并保存最终检查点，按当天和实际账期合并上述差额与 A40 的实测增量。交付 B41 的标准配置归档共 53 项，仅 `etc/rgstats` 内容变化。B41 的 applied 回执和持久计量摘要均与该归档匹配，恢复的下行累计为 12,415,605,845 字节，上行为 8,383,426,253 字节，随后采样已增长。B39 在 18:16:16 后至 18:21 提交升级及停机前的流量缺少最终样本，保留为未核定区间。原备份和接续归档分别保留于同机私有目录。见 `med40-baseline.json`、`direct41-usage.json`、`direct41-first-observed.json`。
+
+**联网与管理验收。** B41 蜂窝就绪，WAN 和双栈出口均为拨号返回的 `ccmni1`。设备经 IPv4 和 IPv6 各取得 17,143 字节 HTTPS 正文，有线电脑双栈 HTTPS 均返回 200，TLS 校验通过。有线 SSH 和 LuCI 登录成功，首页入口 JS/CSS 摘要与 ROM 一致，系统和无线实时接口返回本次启动的有效样本。看门狗 active，七个相关 MTD 的 ECC 失败、纠正位与坏块计数均为零，所采 dmesg 未见严重内核错误。见 `direct41-arrival-clients.json`、`direct41-final-runtime.json`。本轮覆盖两次升级启动、配置接续和短时联网，断电、异常回退、持续吞吐与长稳仍待独立验收。
 
 ## 历史现场记录
 
 | 历史主题 | 原始记录 |
 | --- | --- |
+| 常驻 MED39 日用验收 | [B39 正常重启、配置持久及联网](history/field-releases.md#常驻-med39-日用验收) |
 | 隔离 B 整机重启 | [重启失联、时间线更正与修正后返回 A38](history/field-med-reboot.md#整机软件重启) · [内建 VUSB 镜像与冷返回](history/field-med-reboot.md#内建-vusb-镜像) |
 | 基带重复停启 | [PMIF-P 供电修正与 VUSB](history/field-med-modem-restart.md#pmif-p-供电与-vusb) · [原生 MED 与普通 A38 的 HS1 失败对照](history/field-med-modem-restart.md#hs1-失败对照) |
 | 移植与原厂 A 对照 | [6.18.55 移植 A 的收包与基带停启](history/field-stock-comparison.md#移植-a-的基带停启) · [原厂 A 启动观察与 A38 六区恢复](history/field-stock-comparison.md#原厂-a-六区对照) |

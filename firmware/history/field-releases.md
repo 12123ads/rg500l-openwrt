@@ -2,6 +2,16 @@
 
 本文为历史现场记录。设备当前状态见[实机状态](../EL2_FAILURE.md)。文中 `log/…` 均指仓库根目录下的 `work/firmware/log/…`。
 
+## 常驻 MED39 日用验收
+
+**2026-12-26，序号 39 常驻 MED 日用发行已实际刷入，正常整机重启与配置持久性通过。** 当时 B39 boot `7e572f2e-308f-4bfd-8ef0-0205e577e523`、根 MTD42、批次 `053da744384527379eb2f9b9bd8f265b`，状态为 `confirmed / complete / verified`，控制 `0e0001000f000100`。安装走标准 sysupgrade，正常 S99 服务完成确认与 A 槽同步；A39 尚未独立启动，不把同步回执算作 A 启动验收。镜像、构建、独立验签及实机回执汇总于 `log/med-daily39-mmfuez_z/completion.json`。
+
+本版采用生产常驻 MED 和持久 UBIFS，不再使用隔离 B 的 RAM upper；正常看门狗与启动确认保留。首次日用 B boot `09367c4c-fe0d-4345-a742-bf6e2a1207e7` 后，仅发一次标准整机软件重启，没有拔电。返回仍为 B39，持久目录测试文件摘要一致；27 项标准 UCI 配置中 26 项与升级前一致，唯一差异为 uhttpd 正常迁移新增首页 JSON 脚本设置。计量服务运行、累计量未回退，MED `logger-done / fault=none`、MD READY、WAN 在线、watchdog active；七个相关 MTD 的 ECC、纠正位和坏块计数为零，所采 dmesg 未见严重内核错误。`log/med-daily39-mmfuez_z/daily-reboot-arrival.json` · `log/med-daily39-mmfuez_z/post-reboot-runtime.json` · `log/med-daily39-mmfuez_z/uhttpd-config-migration.txt`
+
+重启后设备 IPv4/IPv6 HTTPS 正文各 17,143 字节，有线电脑首页及双栈 HTTPS 均返回 200，TLS 校验通过。Orca 浏览器实际登录管理首页，蜂窝与系统数据正常显示，桌面截图无内容重叠或裁切，控制台无错误。新系统原生 `sysupgrade -T` 通过，未再次写固件；临时迁移入口已消失，持久性测试文件和暂存升级镜像已清理。`log/med-daily39-mmfuez_z/post-reboot-network.json` · `log/med-daily39-mmfuez_z/management-page.json` · `log/med-daily39-mmfuez_z/resident-upgrade-check.json` · `log/med-daily39-mmfuez_z/cleanup.json`
+
+本轮证明日用集成、正常启动/重启、配置持久、联网和升级预检，不证明长稳、持续吞吐收益、MD/MED 硬件异常恢复或运行中最终 DMA 回收。旧隔离候选的收发、重拨与基带恢复记录仍只覆盖各自镜像和现场；以下记录保留为历史，不代表当前仍运行 A38 或隔离 B。
+
 ## 本次隔离 B 槽试验前的 A38
 
 **2026-12-25，用户确认完整断电后，设备已返回 A38 日常 direct。** 新启动 ID `6c565df2-be49-431c-ab7b-fe2f1f282aa3`，Linux 6.18.67，A 槽根 MTD29，`confirmed / complete`，控制字仍为 `0f0001000e000100`。166 个包的清单与断电前逐项一致，modem r13、WebUI r17，9 项稳定文件摘要全部一致。计量服务已启动，磁盘账本与断电前检查点摘要相同。WAN 使用 `ccmni1`，A/AAAA 解析成功，绑定该接口的 IPv4 和 IPv6 HTTPS 请求均返回 200。设备本地首页返回 200。`log/med-cold-AueL2eVo/physical-return-check.json` · `log/med-cold-AueL2eVo/recovery-system-accounting.json` · `log/med-cold-AueL2eVo/recovery-network.json`

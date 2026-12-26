@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #define _POSIX_C_SOURCE 200809L
 #include "abinner.h"
+#include "abprofile.h"
 #include <libfdt.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/rsa.h>
@@ -110,32 +111,22 @@ out:
     return ok;
 }
 
-static int kernel_ok(byte *stream, unsigned n, const char *expected)
+static int kernel_ok(byte *stream, unsigned n, const char *expected, int med)
 {
-    z_stream z = { .next_in = stream, .avail_in = n };
-    if (inflateInit2(&z, 31) != Z_OK)
-        return 0;
-    byte buf[32768], hash[32];
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
+    if (n < 18) return 0;
+    unsigned size = le32(stream+n-4);
+    if (!size || size > (40u<<20)) return 0;
+    byte *image = malloc(size);
+    if (!image) return 0;
+    z_stream z = {.next_in = stream, .avail_in = n, .next_out = image, .avail_out = size};
     int ok = 0;
-    if (mbedtls_sha256_starts(&ctx, 0))
-        goto out;
-    for (;;) {
-        z.next_out = buf;
-        z.avail_out = sizeof(buf);
-        int rc = inflate(&z, Z_NO_FLUSH);
-        if ((rc != Z_OK && rc != Z_STREAM_END) || z.total_out > (40u<<20) ||
-            mbedtls_sha256_update(&ctx, buf, sizeof(buf)-z.avail_out))
-            goto out;
-        if (rc == Z_STREAM_END)
-            break;
+    if (inflateInit2(&z, 31) == Z_OK) {
+        ok = inflate(&z, Z_FINISH) == Z_STREAM_END && !z.avail_in && !z.avail_out;
+        ok = inflateEnd(&z) == Z_OK && ok && digest(image, size, expected) &&
+             ab_boot_profile(image, size, med);
     }
-    ok = z.total_out && !z.avail_in && !mbedtls_sha256_finish(&ctx, hash) &&
-         matches(hash, expected);
-out:
-    mbedtls_sha256_free(&ctx);
-    return inflateEnd(&z) == Z_OK && ok;
+    free(image);
+    return ok;
 }
 
 static int properties(const void *dt, int node, const char **keys,
@@ -222,7 +213,35 @@ static int partitions_ok(const void *dt, int nand, unsigned slot)
         "ec5c509c8636e6071b7d9d1c8cc4c8815e3fb845ff4e121b11dc24674ed40499");
 }
 
-static int tree_ok(const void *dt, unsigned size, const struct ab_release *release, unsigned slot)
+/* LK provides the slot. Early PID 1 owns UBI attachment and the boot handoff. */
+static int bootargs_ok(const void *dt, int chosen, int med)
+{
+    int len;
+    const char *arg = fdt_getprop(dt, chosen, "bootargs", &len);
+    if (!arg || len < 1 || memchr(arg, 0, len) != arg + len - 1)
+        return 0;
+    unsigned panic = 0;
+    while (*arg) {
+        arg += strspn(arg, " \t");
+        size_t n = strcspn(arg, " \t");
+        static const char *const forbidden[] = {
+            "ubi.", "rgtest=", "mtdparts=", "init=", "rdinit=", "bootslot="
+        };
+        for (unsigned i = 0; i < sizeof(forbidden)/sizeof(*forbidden); i++) {
+            size_t prefix = strlen(forbidden[i]);
+            if (n >= prefix && !memcmp(arg, forbidden[i], prefix))
+                return 0;
+        }
+        if (med && n >= 6 && !memcmp(arg, "panic=", 6)) {
+            if (panic++ || n != 7 || arg[6] != '8')
+                return 0;
+        }
+        arg += n;
+    }
+    return !med || panic == 1;
+}
+
+static int tree_ok(const void *dt, unsigned size, const struct ab_release *release, unsigned slot, int *transport)
 {
     const struct ab_slot *s = &release->slots[slot];
     if (size < sizeof(struct fdt_header) || fdt_check_full(dt, size) ||
@@ -248,12 +267,13 @@ static int tree_ok(const void *dt, unsigned size, const struct ab_release *relea
     /* Signed releases through 39 have fixed transport profiles. */
     if (release->serial <= 39 && med != (release->serial == 39))
         return 0;
-    return properties(dt, chosen, keys, values, med ? 8 : 7) &&
+    *transport = med;
+    return bootargs_ok(dt, chosen, med) && properties(dt, chosen, keys, values, med ? 8 : 7) &&
         properties(dt, nand, &selector, &empty, 1) && partitions_ok(dt, nand, slot);
 }
 
 /* Recreate kernel.pack.unsigned on the little-endian ARM64 target. */
-static int boot_ok(byte *boot, unsigned size, const struct ab_release *release, unsigned slot)
+static int boot_ok(byte *boot, unsigned size, const struct ab_release *release, unsigned slot, int *transport)
 {
     const struct ab_slot *s = &release->slots[slot];
     unsigned k = le32(boot+8), t = le32(boot+1648);
@@ -287,7 +307,7 @@ static int boot_ok(byte *boot, unsigned size, const struct ab_release *release, 
         mbedtls_sha1_finish(&ctx, header+576);
     mbedtls_sha1_free(&ctx);
     return !rc && !memcmp(header, boot, sizeof(header)) &&
-        kernel_ok(stream, k, s->kernel) && tree_ok(table+64, t-64, release, slot);
+        tree_ok(table+64, t-64, release, slot, transport) && kernel_ok(stream, k, s->kernel, *transport);
 }
 
 int ab_inner(const struct ab_release *release, const struct ab_payloads *files, unsigned slot)
@@ -311,8 +331,9 @@ int ab_inner(const struct ab_release *release, const struct ab_payloads *files, 
     byte *boot = malloc(size);
     if (!boot)
         return -1;
+    int med = 0;
     int ok = pread(fd[12], boot, size, 0) == (ssize_t)size &&
-        digest(boot, size, s->regions[12].sha256) && boot_ok(boot, size, release, slot);
+        digest(boot, size, s->regions[12].sha256) && boot_ok(boot, size, release, slot, &med);
     free(boot);
-    return ok ? 0 : -1;
+    return ok ? med : -1;
 }

@@ -10,7 +10,8 @@ import subprocess
 import time
 
 from kernel.mtk import require, boot_tree
-from firmware import HERE, TOP, abbuild, abmedia, abseed, abrelease as ar, check, fullimage, image, mtdpolicy, ubi, upgrade
+from firmware import root
+from firmware import HERE, TOP, abbuild, adb, abmedia, abseed, abrelease as ar, check, fullimage, image, mtdpolicy, ubi, upgrade
 from firmware.sim import abpreloader
 
 SRC = HERE / "sim"
@@ -136,18 +137,15 @@ def scanner(folder, candidate, serial):
     b = candidate.bundle
     tmp = folder / ("scanner-" + b.slot)
     tmp.mkdir()
-    abbuild.release_initramfs(tmp, ubi.payload(candidate.volume), candidate.volume, b.slot,
-                             serial=serial, med=image.MED_RESIDENT_DT in boot_tree(b.boot))
-    # The physical boot hook includes OpenWrt's original set_state definition.
-    # Keep it in the guest too, after adapting only the early ROM path and I/O.
-    prefix = (abbuild.NAND / "01_rg500l_ab").read_bytes()
-    mode = mtdpolicy.release_action(b.slot)
-    prefix = prefix.replace(b"@SLOT@", b.slot.encode()).replace(b"@ACTION@", mode.encode())
-    script = (tmp / "preinit").read_bytes()
-    require(script.startswith(prefix + b"\n") and b"set_state" in script[len(prefix):],
-            "incomplete OpenWrt preinit")
-    with (folder / "hook").open("ab") as out:
-        out.write(script[len(prefix):])
+    tree = boot_tree(b.boot)
+    kernel = image.validated(b.boot, tree)
+    rd = image.release_ramdisk(kernel)
+    script = adb.members(gzip.decompress(rd), ("resident-preinit",))["resident-preinit"]
+    require(fullimage.sha(script) == candidate.preinit, "wrong simulated preinit")
+    (folder / "hook").write_bytes(script.replace(b"< /etc/rg500l/release", b"< /rom/etc/rg500l/release"))
+    with upgrade.memory(ubi.payload(candidate.volume)) as fd:
+        release = root.read_file(fd, "etc/rg500l/release", 128)
+    abbuild.persistboot_source(tmp, b.slot, serial, candidate.med, release)
     src = folder / ("scan-" + b.slot + ".c")
     src.write_text(f"""#define RESIDENT
 #define RESIDENT_WRITABLE_MASK RG_EXPECTED_MASK

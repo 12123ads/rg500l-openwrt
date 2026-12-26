@@ -54,11 +54,10 @@ static int cleanup(const char *path)
 static int verified(const char *path,struct ab_package *p)
 {
     if (ab_verify_open(path,AB_KEY,&p->r,&p->f)) return -1;
-    for (unsigned i=0;i<2;i++)
-        if (ab_check_payloads(&p->r.slots[i],&p->f,i) || ab_inner(&p->r,&p->f,i)) {
-            ab_close_payloads(&p->f);
-            return -1;
-        }
+    if (ab_inner_pair(&p->r,&p->f)) {
+        ab_close_payloads(&p->f);
+        return -1;
+    }
     p->source=path;
     return 0;
 }
