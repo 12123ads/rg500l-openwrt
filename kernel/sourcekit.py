@@ -60,6 +60,7 @@ SOURCE_PATTERNS = {
     "firmware/packages/rg500l-webui": """
         API.md LICENSE* NOTICE* home-index.uc legacy-index.sh
         files/www/cgi-bin/rg500l-hostname files/usr/share/rg500l-webui/uhttpd.json
+        files/etc/config/rg_ap_status files/usr/libexec/ap-status-receive files/usr/share/rpcd/ucode/luci.apstatus
         files/usr/share/ucode/luci/controller/*.uc files/usr/share/ucode/rg500l/*.uc
         frontend/LICENSE* frontend/NOTICE* frontend/*.md frontend/*.json frontend/*.ts frontend/*.html
         frontend/src/**/* frontend/public/**/* frontend/scripts/* frontend/licenses/**/* frontend/tests/*.ts

@@ -1,0 +1,25 @@
+'use strict';
+
+import { readfile } from 'fs';
+import { address, directory, uptime } from 'rg500l.apstatus';
+
+return {
+	'luci.apstatus': {
+		get_status: {
+			call: function() {
+				const peer = address();
+				const empty = { address: peer, available: false, stale: true };
+				const raw = peer && readfile(directory + '/status.json');
+				if (!raw) return empty;
+				try {
+					const report = json(raw);
+					if (report.address !== peer || type(report.radios) !== 'array' ||
+					    type(report.received_uptime) !== 'int') return empty;
+					const age = uptime() - report.received_uptime;
+					return { address: peer, available: true, stale: age < 0 || age > 45,
+					         updated_at: report.updated_at, radios: report.radios };
+				} catch (error) { return empty; }
+			}
+		}
+	}
+};

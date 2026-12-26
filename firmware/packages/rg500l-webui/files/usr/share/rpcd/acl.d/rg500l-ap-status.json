@@ -1,0 +1,6 @@
+{
+  "rg500l-ap-status": {
+    "description": "Read wireless stations reported by the external access point",
+    "read": { "ubus": { "luci.apstatus": ["get_status"] } }
+  }
+}

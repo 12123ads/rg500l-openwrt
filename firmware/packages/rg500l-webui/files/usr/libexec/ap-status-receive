@@ -1,0 +1,62 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { mkdir, lstat, open, readlink, rename, stdin, unlink } from 'fs';
+import { address, directory, uptime } from 'rg500l.apstatus';
+
+const peer = address();
+if (!peer || split(getenv('SSH_CONNECTION') || '', ' ')[0] !== peer ||
+    getenv('SSH_ORIGINAL_COMMAND') !== 'ap-status-push')
+	die('AP source or command rejected\n');
+
+const payload = stdin.read(65537);
+if (!payload || length(payload) > 65536)
+	die('AP payload size rejected\n');
+
+const report = json(payload);
+if (report?.schema !== 1 || type(report.radios) !== 'array' || length(report.radios) > 8)
+	die('AP schema rejected\n');
+
+let radios = [];
+for (let radio in report.radios) {
+	if (type(radio?.device) !== 'string' || !length(radio.device) || length(radio.device) > 32 ||
+	    type(radio.ssid) !== 'string' || length(radio.ssid) > 128 ||
+	    type(radio.channel) !== 'int' || type(radio.frequency) !== 'int' ||
+	    type(radio.stations) !== 'array' || length(radio.stations) > 256)
+		die('AP radio rejected\n');
+
+	let stations = [];
+	for (let station in radio.stations) {
+		if (type(station?.mac) !== 'string' || !match(station.mac, /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/))
+			die('AP station rejected\n');
+		let row = { mac: uc(station.mac) };
+		for (let field in ['signal', 'noise', 'connected_seconds', 'rx_kbps', 'tx_kbps']) {
+			const value = station[field];
+			if (value != null && type(value) !== 'int' && type(value) !== 'double')
+				die('AP station metric rejected\n');
+			row[field] = value;
+		}
+		push(stations, row);
+	}
+	push(radios, { device: radio.device, ssid: radio.ssid, channel: radio.channel, frequency: radio.frequency, stations });
+}
+
+for (let path in ['/tmp/rg500l', directory]) {
+	mkdir(path, 0700);
+	const info = lstat(path);
+	if (info?.type !== 'directory' || info.uid !== 0 || (info.mode & 0022))
+		die('AP cache directory is unsafe\n');
+}
+
+const encoded = sprintf('%J\n', { address: peer, updated_at: time(), received_uptime: uptime(), radios });
+const pending = directory + '/incoming.' + readlink('/proc/self');
+const out = open(pending, 'wx', 0600);
+if (!out)
+	die('AP cache open failed\n');
+const written = out.write(encoded);
+const closed = out.close();
+if (written !== length(encoded) || !closed || !rename(pending, directory + '/status.json')) {
+	unlink(pending);
+	die('AP cache write failed\n');
+}
+print('accepted\n');

@@ -1,0 +1,2 @@
+config receiver 'ap'
+	option address ''

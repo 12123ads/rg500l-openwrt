@@ -79,3 +79,9 @@ UCI 使用 `uci.get({config,section?})` 返回的 `values`，只把用户更改�
 r7 的实机验收覆盖签包内容与 HTTPS 首页。网页终端保留原页，现场 ttyd 关闭，跨端口内嵌连接未接通。完整互联网和局域网测速、终端交互、固件提交、收费短信下发及本轮实机射频和配额写入未验。按版本区分的本机验收记录见 `work/firmware/log/webui-original-r7/result.json`。
 
 字段、允许值与写入读回顺序可直接参考板型消费者：[蜂窝与短信](../luci-app-rg500l/files/www/luci-static/resources/view/rg500l/)、[定时锁](../luci-app-rg500l/files/www/luci-static/resources/rg500l/cell-schedule.js)、[APN](../luci-app-rg500l/files/www/luci-static/resources/protocol/rg500l.js)、[限速](../rg500l-ratelimit/files/www/luci-static/resources/view/rg500l/ratelimit.js)、[RPC 方法](../rg500l-modem/files/usr/libexec/rpcd/rg500l.mobile)。
+
+## 外接 AP 的 Wi-Fi 页面
+
+RG500L 的 `/#/wifi` 使用当前 LuCI 会话调用只读的 `luci.apstatus.get_status`。页面每 15 秒刷新，超过 45 秒的上报显示为上次记录。设备关联来自 AP 的 iwinfo，主路由的 `luci-rpc.getHostHints` 仅补充名称和地址。AP 使用原有 `ap-status-export` 和 `ap-status-send` 推送 schema 1 的 JSON。
+
+部署时在 `/etc/config/rg_ap_status` 的 `ap.address` 设置 AP 实际上报源地址。在主路由 Dropbear 的 authorized_keys 中为该 AP **专用公钥**单独配置 `restrict,command="/usr/libexec/ap-status-receive"`。AP 向主路由发送的 SSH 命令为 `ap-status-push`，并使用其 known_hosts 中核对过的主路由主机公钥。接收端校验来源、命令、64 KiB 大小上限和字段格式，原子替换 `/tmp/rg500l/ap-status/status.json`。重启后等待下一次上报。

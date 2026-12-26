@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rg500l-webui
 PKG_VERSION:=1.0
-PKG_RELEASE:=21
+PKG_RELEASE:=22
 PKG_LICENSE:=GPL-2.0-only MIT BSD-2-Clause
 PKG_FILE_DEPENDS:=$(CURDIR)/frontend/src $(wildcard $(CURDIR)/frontend/public $(CURDIR)/frontend/scripts $(CURDIR)/frontend/*.json $(CURDIR)/frontend/*.ts $(CURDIR)/frontend/*.html)
 
@@ -13,7 +13,7 @@ define Package/rg500l-webui
   SECTION:=net
   CATEGORY:=Network
   TITLE:=RG500L standalone management homepage
-  DEPENDS:=@TARGET_mediatek_mt6890 +luci-app-rg500l +rg500l-modem +uhttpd-mod-ubus +@BUSYBOX_CONFIG_FSYNC +@BUSYBOX_CONFIG_SHA256SUM
+  DEPENDS:=@TARGET_mediatek_mt6890 +luci-app-rg500l +rg500l-modem +uhttpd-mod-ubus +rpcd-mod-ucode +@BUSYBOX_CONFIG_FSYNC +@BUSYBOX_CONFIG_SHA256SUM
   EXTRA_DEPENDS:=rg500l-modem (>=1.0-r13), libuci20250120 (>=2026.03.12~74f6277a-r2)
   DEFAULT:=y if TARGET_mediatek_mt6890
   PKGARCH:=all
@@ -27,6 +27,10 @@ endef
 define Build/Compile
 	cd $(PKG_BUILD_DIR) && export npm_config_cache="$(DL_DIR)/rg500l-webui-npm" && \
 		npm ci --prefer-offline --no-audit --no-fund && npm run build
+endef
+
+define Package/rg500l-webui/conffiles
+/etc/config/rg_ap_status
 endef
 
 define Package/rg500l-webui/install
@@ -52,6 +56,7 @@ define Package/rg500l-webui/postinst
 helper=/usr/libexec/rg500l-webui
 "$$helper/legacy-index" /www/index.html "$$helper/luci-index.html" || exit 1
 "$$helper/home-index" install || exit 1
+if /etc/init.d/rpcd running; then /etc/init.d/rpcd reload || exit 1; fi
 if /etc/init.d/uhttpd running; then /etc/init.d/uhttpd reload; fi
 endef
 

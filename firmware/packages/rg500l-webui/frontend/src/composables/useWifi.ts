@@ -115,7 +115,7 @@ const deviceCapabilities = useDeviceCapabilities()
 export const wifiNavigation = computed(() => baseNavigation.flatMap(item => {
   if (item.id === 'system') return [{ ...item, children: item.children?.filter(id => id === 'auxiliary' ? !!deviceCapabilities.auxiliary.value : id === 'usb' ? !!deviceCapabilities.usb.value : true) }]
   if (item.id !== 'wifi') return [item]
-  if (import.meta.env.MODE === 'wired' || !index.value?.available) return []
+  if (import.meta.env.MODE === 'wired' || !index.value?.available) return [item]
   if (index.value.mode === 'unified') return [item]
   if (index.value.mode === 'mlo') return [{ ...item, page: undefined, children: ['wifi-mode', ...index.value.bands.filter(b => !b.primary || !index.value?.members?.includes(b.primary)).map(b => 'wifi-' + b.id)] }]
   return [{ ...item, page: undefined, children: [...index.value.bands.map(b => 'wifi-' + b.id), 'wifi-mode'] }]

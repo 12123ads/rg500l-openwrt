@@ -1,5 +1,6 @@
 import { computed, ref, watch } from 'vue'
 import { messages } from './messages'
+import { apStatusMessages } from './apStatus'
 import { isPreference, languageStorageKey, negotiateLanguage, type LanguagePreference } from './locale'
 
 function savedPreference(): LanguagePreference {
@@ -20,7 +21,7 @@ export const locale = computed(() => languagePreference.value === 'auto' ? negot
 // labels at their presentation boundary, never SMS text, SSIDs or device data.
 export function t(source: unknown, values: Record<string, string | number> = {}): string {
   const key = source == null ? '' : String(source)
-  const message = messages[key]
+  const message = messages[key] ?? apStatusMessages[key]
   const text = locale.value === 'zh-CN' ? key : message?.[locale.value] ?? key
   return text.replace(/\{(\w+)\}/g, (token, name: string) => Object.hasOwn(values, name) ? String(values[name]) : token)
 }

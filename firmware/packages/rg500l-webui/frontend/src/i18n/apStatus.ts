@@ -1,0 +1,17 @@
+export const apStatusMessages: Record<string, { en: string; ja: string }> = {
+  'AP 无线客户端': { en: 'AP wireless clients', ja: 'AP の無線クライアント' },
+  '读取 AP 状态失败': { en: 'Could not read AP status', ja: 'AP の状態を取得できません' },
+  '尚未设置 AP 上报地址': { en: 'AP reporting address is not configured', ja: 'AP の送信元アドレスが設定されていません' },
+  '等待 AP 首次上报': { en: 'Waiting for the first AP report', ja: 'AP からの初回報告を待っています' },
+  'AP 数据已过期，以下为上次记录': { en: 'AP report expired. Showing the last report.', ja: 'AP の報告が途絶えています。以下は前回の記録です' },
+  'AP 上报正常': { en: 'AP reports are current', ja: 'AP の報告は最新です' },
+  '上次上报': { en: 'Last report', ja: '最終報告' },
+  'AP 未报告无线接口': { en: 'The AP reported no wireless interfaces', ja: 'AP から無線インターフェースの報告はありません' },
+  '信道 {channel}': { en: 'Channel {channel}', ja: 'チャンネル {channel}' },
+  '{count} 台关联设备': { en: 'Associated devices: {count}', ja: '接続端末 {count} 台' },
+  '没有关联的无线客户端': { en: 'No associated wireless clients', ja: '接続中の無線クライアントはありません' },
+  '信号': { en: 'Signal', ja: '信号強度' },
+  'AP 接收 / 发送协商速率': { en: 'AP receive / transmit link rate', ja: 'AP 受信 / 送信リンク速度' },
+  '连接时长': { en: 'Connected for', ja: '接続時間' },
+  '{count} 分钟': { en: '{count} min', ja: '{count} 分' },
+}
