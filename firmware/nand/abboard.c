@@ -256,7 +256,7 @@ static void selectors(const char *path,const char *allowed,unsigned serial)
             found++;
         } else if (!strcmp(key,"med-resident")) {
             char file[PATH_MAX];
-            CHECK(serial>=39 && !med++);
+            CHECK(serial==39 && !med++);
             int n=snprintf(file,sizeof(file),"%s%s",path,e->d_name);
             CHECK(n>0 && (size_t)n<sizeof(file));
             expect(file,"",0);
@@ -266,7 +266,7 @@ static void selectors(const char *path,const char *allowed,unsigned serial)
                   !strcmp(key,"root-sha256") || !strcmp(key,"root-lebs") || !strcmp(key,"data-lebs"));
         }
     }
-    CHECK(!closedir(d) && found==(allowed!=NULL) && med==(!allowed && serial>=39));
+    CHECK(!closedir(d) && found==(allowed!=NULL) && med==(!allowed && serial==39));
 }
 
 static void live_read(struct ab_live *l)

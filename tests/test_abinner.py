@@ -163,6 +163,17 @@ class Inner(unittest.TestCase):
         subprocess.run(["fdtput", "-p", path, "/chosen", "rg500l,med-resident"], check=True)
         self.verify(1, boot=image.sign(self.kernel, path.read_bytes()))
 
+    def test_main_direct_profile(self):
+        path = self.tmp / "direct-profile.dtb"
+        for slot in (0, 1):
+            binding = dict(BINDING, serial=40)
+            tree = image.release_tree(self.key, self.volume, "ab"[slot], **binding)
+            self.verify(0, slot=slot, binding=binding, boot=image.sign(self.kernel, tree))
+            path.write_bytes(tree)
+            subprocess.run(["fdtput", "-p", path, "/chosen", "rg500l,med-resident"], check=True)
+            self.verify(1, slot=slot, binding=binding,
+                        boot=image.sign(self.kernel, path.read_bytes()))
+
     def test_manifest_binding(self):
         for field, value in (("serial", 9), ("batch", "ef"*16), ("preinit", "ac"*32)):
             with self.subTest(field=field):

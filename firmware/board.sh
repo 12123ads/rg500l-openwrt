@@ -10,8 +10,12 @@ slot=${RG_SLOT:-a}
 case "$slot" in a|b) ;; *) echo "RG_SLOT must be a or b" >&2; exit 2;; esac
 pcie_port=${RG_PCIE_PORT:-}
 case "$pcie_port" in ''|[0-3]) ;; *) echo "RG_PCIE_PORT must be empty or a single port 0-3" >&2; exit 2;; esac
-serial=${RG_SERIAL:-39}
+serial=${RG_SERIAL:-40}
 case "$serial" in ''|0*|*[!0-9]*) echo "RG_SERIAL must be a v2 serial" >&2; exit 2;; esac
+if [[ $serial == 39 ]]; then
+    echo "Release 39 is MED-only; build it on the med branch" >&2
+    exit 2
+fi
 usb_speed=${RG_USB_MAXIMUM_SPEED:-high-speed}
 case "$usb_speed" in high-speed|super-speed) ;; *) echo "RG_USB_MAXIMUM_SPEED must be high-speed or super-speed" >&2; exit 2;; esac
 tree=$PWD/work/firmware/openwrt

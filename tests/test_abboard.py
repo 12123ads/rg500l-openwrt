@@ -48,10 +48,12 @@ int main(void)
     assert(!mkdir("chosen",0700));
     check_selectors(38,1);
     check_selectors(39,0);
+    check_selectors(40,1);
     int marker=open("chosen/rg500l,med-resident",O_WRONLY|O_CREAT|O_EXCL,0600);
     assert(marker>=0 && !close(marker));
     check_selectors(39,1);
     check_selectors(38,0);
+    check_selectors(40,0);
     marker=open("chosen/rg500l,med-trial",O_WRONLY|O_CREAT|O_EXCL,0600);
     assert(marker>=0 && !close(marker));
     check_selectors(39,0);

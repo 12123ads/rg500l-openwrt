@@ -653,6 +653,7 @@ def build(backup, public, secret, directory, serial, *, payloads=(), previous=No
           vendor_info=None):
     _profile()
     require(serial >= OTA_SERIAL, "only v2 OTA releases are built")
+    require(serial != 39, "Release 39 is MED-only; build it on the med branch")
     batch = secrets.token_hex(16)
     marker(serial, batch, "a")
     release_password()

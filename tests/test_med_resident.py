@@ -1,12 +1,13 @@
-"""Production MED release profiles, including the actual compiled PID 1 archive."""
+"""Main direct releases and deployed MED39 compatibility, including compiled PID 1."""
 import gzip
+import os
 from pathlib import Path
 import struct
 import subprocess
 import unittest
 from unittest.mock import patch
 
-from firmware import abbuild, image, ubi
+from firmware import abbuild, abrelease, image, ubi
 from tests import test_abearly
 
 
@@ -50,7 +51,7 @@ class ResidentImages(unittest.TestCase):
         subprocess.run(["cc", (image.kernel_dir() / tool).with_suffix(".c"), "-o", generator], check=True)
         cls.ramdisk = {}
         with patch.object(image, "kernel_dir", return_value=cls.folder):
-            for serial in (38, 39):
+            for serial in (38, 39, 40):
                 fixture.tmp = cls.folder / str(serial)
                 fixture.tmp.mkdir()
                 squash = fixture.squash("a", serial=serial)
@@ -63,12 +64,26 @@ class ResidentImages(unittest.TestCase):
     def check(self, serial, rd, config, transport):
         image.check_release_kernel(kernel(rd, config, transport), rd, "a", serial=serial, ppe=True)
 
+    def test_main_rejects_med39_build_before_touching_inputs(self):
+        with self.assertRaisesRegex(ValueError, "med branch"):
+            abrelease.build(None, None, None, None, 39)
+        env = dict(os.environ, RG_SERIAL="39")
+        result = subprocess.run(["bash", "firmware/board.sh"], env=env,
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("med branch", result.stderr)
+
     def test_kernel_and_pid1_profiles(self):
         old, new = self.ramdisk[38], self.ramdisk[39]
         self.check(38, old, BASE_CONFIG, b"")
         self.check(39, new, BASE_CONFIG | MED_CONFIG, TRANSPORT)
+        direct = self.ramdisk[40]
+        self.check(40, direct, BASE_CONFIG | {"CONFIG_REGULATOR=y"}, b"")
         for serial, rd, config, tag in [
             (38, old, BASE_CONFIG | MED_CONFIG, TRANSPORT),
+            (40, direct, BASE_CONFIG | MED_CONFIG, TRANSPORT),
+            (40, new, BASE_CONFIG | {"CONFIG_REGULATOR=y"}, b""),
+            (39, direct, BASE_CONFIG | MED_CONFIG, TRANSPORT),
             (38, new, BASE_CONFIG, b""),
             (39, old, BASE_CONFIG | MED_CONFIG, TRANSPORT),
             (39, new, BASE_CONFIG, b""),
@@ -81,7 +96,8 @@ class ResidentImages(unittest.TestCase):
             with self.subTest(serial=serial, tag=tag, missing=MED_CONFIG - config), self.assertRaises(ValueError):
                 self.check(serial, rd, config, tag)
 
-        for serial, config, tag in ((38, BASE_CONFIG, b""), (39, BASE_CONFIG | MED_CONFIG, TRANSPORT)):
+        for serial, config, tag in ((38, BASE_CONFIG, b""), (39, BASE_CONFIG | MED_CONFIG, TRANSPORT),
+                                    (40, BASE_CONFIG | {"CONFIG_REGULATOR=y"}, b"")):
             for option in ("CONFIG_RG500L_MED_TRIAL=y", "CONFIG_RG500L_MED_PEER=m"):
                 with self.subTest(serial=serial, option=option), self.assertRaises(ValueError):
                     self.check(serial, self.ramdisk[serial], config | {option}, tag)
@@ -108,8 +124,8 @@ class ResidentImages(unittest.TestCase):
                 image.nand_tree(original, serial=serial + 1, slot=slot)
             dt.write_bytes(original)
             chosen = subprocess.check_output(["fdtget", "-p", dt, "/chosen"]).splitlines()
-            self.assertEqual(b"rg500l,med-resident" in chosen, serial >= 39)
-            if serial >= 39:
+            self.assertEqual(b"rg500l,med-resident" in chosen, serial == 39)
+            if serial == 39:
                 self.assertEqual(subprocess.check_output(
                     ["fdtget", "-t", "bx", dt, "/chosen", "rg500l,med-resident"]).strip(), b"")
             mutations = [
@@ -117,10 +133,10 @@ class ResidentImages(unittest.TestCase):
                 (["-t", "s"], "/chosen", "rg500l,action", "med-ram"),
                 ([], "/chosen", "rg500l,med-trial"), ([], image.NAND_PATH, "rg500l,med-peer"),
                 (["-t", "s"], "/chosen", "rg500l,med-resident", "yes"),
-                (["-d"] if serial >= 39 else [], "/chosen", "rg500l,med-resident"),
+                (["-d"] if serial == 39 else [], "/chosen", "rg500l,med-resident"),
                 (["-d"], image.NAND_PATH, "rg500l,ab-" + slot),
             ]
-            if serial >= 39:
+            if serial == 39:
                 mutations.append((["-t", "s"], "/chosen", "bootargs", "panic=0"))
             for options, *args in mutations:
                 dt.write_bytes(original)

@@ -8,7 +8,7 @@ FW_JOBS ?= 12
 SOURCE_OUT ?= dist
 ADDONS ?= $(IMAGE).packages
 FW_SLOT ?= a
-RG_SERIAL ?= 39
+RG_SERIAL ?= 40
 export RG_SERIAL
 SIM_KERNEL ?= $(CURDIR)/work/firmware/sim/ab256
 FW_TREE = work/firmware/openwrt

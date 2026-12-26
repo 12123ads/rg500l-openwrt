@@ -72,7 +72,8 @@ MED_LAB_KERNEL = (MED_TRIAL_MARKER, b"rg500l_med_peer_start\0",
 
 
 def med_resident(serial):
-    return serial >= MED_RESIDENT_SERIAL
+    # Keep the deployed MED39 verifiable; new main releases use direct/PPE.
+    return serial == MED_RESIDENT_SERIAL
 
 
 USB_FFS = {"CONFIG_USB_CONFIGFS_F_FS=y", "CONFIG_USB_F_FS=y", "CONFIG_DMA_SHARED_BUFFER=y"}
@@ -271,7 +272,8 @@ def kernel(folder, ramdisk, slot, serial, *, ppe):
         _initramfs_config(linux)
     mode = "-e" if med_resident(serial) else "-d"
     subprocess.run(["scripts/config", "-d", "RG500L_MED_TRIAL", "-d", "RG500L_MED_PEER",
-                    mode, "RG500L_MED", mode, "RG500L_MED_RESIDENT", mode, "REGULATOR",
+                    mode, "RG500L_MED", mode, "RG500L_MED_RESIDENT",
+                    "-e" if serial >= 39 else "-d", "REGULATOR",
                     mode, "MTK_TINYSYS_MEDMCU_SUPPORT"], cwd=linux, check=True)
     (linux / "drivers/mtd/nand/raw/rg500l-parts.h").write_text(mtdpolicy.parts_header(slot, serial))
     (linux / INITRD).write_bytes(ramdisk)

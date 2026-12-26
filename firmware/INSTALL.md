@@ -4,6 +4,8 @@
 
 ## 在电脑上准备升级包
 
+本页所在 `main` 分支默认构建序号 40，使用 direct/PPE，不启用 MED；尚未签发或实机验收 40。`med` 分支保留已验收的常驻 MED39。main 禁止新建 39，但仍识别其签名镜像和运行身份。旧 39 的升级校验器要求后续发行继续带 MED 标记，不能直接据此接受 main 的 direct40；跨分支部署须另行完成匹配校验器迁移与现场验收，不使用强制升级。下段为已部署 MED39 的历史交付身份，不是 main 新构建的产物。
+
 当前序号 **39**，已部署批次 `053da744384527379eb2f9b9bd8f265b`，启用常驻 MED。交付容器为 [`dist/rg500l-eu-med39-sysupgrade.bin`](../dist/rg500l-eu-med39-sysupgrade.bin)，大小 29,724,413 字节，SHA-256 为 `ab564b325b5ce328759c2a35d5decc4d71dbe48cf7b8b010eb2cfb6bfd49037a`；内层清单 SHA-256 为 `facc42c74509b69417d7ca32abbea6709e1994d52fe982bd7a167f21ae51ff11`。两槽各占 32/32 个根卷 LEB，数据卷各 908 LEB，沿用 ROM 维护公钥 `669e40fae849403c`。板型参数为 `RG_PCIE_PORT=1 RG_SERIAL=39`。发行构建和复验使用 `--clone-from "$SOURCE_OTA" f211df9cced88ef25fb913623329be3c8183024fcf7f8899bbe63467769ffbd5`，其中 `SOURCE_OTA` 是已部署的序号 38 内层包。内层包和验收回执位于 `log/med-daily39-mmfuez_z/`，旧 38 归档和配套软件说明保留在[序号 38](history/releases.md#序号-38)。
 
 **首次从 38 迁移到 39：** 旧 ROM 校验器不识别新版 MED 板型标记，不能直接用旧入口强制升级。本机已使用与签名 39 两槽只读根内逐字节一致的新版校验器，经固定摘要的临时平台入口完成一次标准 sysupgrade；设备身份、签名、16 分区清单、几何与控制检查全部保留。该迁移入口只适用于当次核对的源系统，不重放旧安装任务。新 39 已恢复原生 ROM 升级入口，实机 `sysupgrade -T` 通过，后续按下文正常预检、提交与验收。迁移校验记录为 `log/med-daily39-mmfuez_z/updater-in-release.json`，原生预检为 `log/med-daily39-mmfuez_z/resident-upgrade-check.json`。
@@ -17,7 +19,7 @@
 | `IMAGE`（`sysupgrade.bin`） | 供标准 LuCI 和 `/sbin/sysupgrade` 使用的外层容器，含板型元数据及原样内层发行包。传输时核对整包 SHA-256。 |
 | boot、根签名、根卷三件套 | 分别与指定槽位绑定；标准升级页使用完整容器。原厂整包、RAM 镜像、源码压缩包均不能代用。 |
 
-新发行在电脑设置配套维护私钥路径 `SECRET`、与构建匹配的序号 `SERIAL`（常驻 MED 从 39 起）和空闲输出路径。下列命令从当前原生内核和 `root-mediatek` 签发，输出 `RELEASE_PIN` 及旁边的 `.pin`。
+新发行在电脑设置配套维护私钥路径 `SECRET`、与构建匹配的序号 `SERIAL`（main 新发行从 40 起，39 在 med 分支构建）和空闲输出路径。下列命令从当前原生内核和 `root-mediatek` 签发，输出 `RELEASE_PIN` 及旁边的 `.pin`。
 
 ```sh
 RG_PCIE_PORT=1 RG_SERIAL="$SERIAL" make firmware-build FW_JOBS=8
@@ -121,7 +123,7 @@ adb -s "$ADB_SERIAL" shell dmesg > "$RUN/dmesg-after.txt"
 
 ## 手动 P1 试口
 
-序号 36 至 39 均只开放 P1 的平台设备。当前板型使用 `RG_PCIE_PORT=1 RG_SERIAL=39 make firmware-build`。未指定 `RG_PCIE_PORT` 时板树保留四口禁用。日常启动只有可选域的 SPM 状态检查会运行，MAC 和专用 PHY 模块存放在签名 ROM 的 `/usr/lib/rg500l-pcie/`，不随启动或热插拔装载。
+序号 36 至 39 均只开放 P1 的平台设备。main 板型使用 `RG_PCIE_PORT=1 RG_SERIAL=40 make firmware-build`。未指定 `RG_PCIE_PORT` 时板树保留四口禁用。日常启动只有可选域的 SPM 状态检查会运行，MAC 和专用 PHY 模块存放在签名 ROM 的 `/usr/lib/rg500l-pcie/`，不随启动或热插拔装载。
 
 管理在线、升级已确认后，需要主动测试时在**设备**执行一次 `/rom/usr/sbin/rg-pcie-trial 1`。入口要求 `rg-ab status` 为 `confirmed / complete`、PHY18 与 MAC2 空闲且无 override、两个 PCIe 驱动与平台驱动均不存在、两个域为 `off-0`、PCI 总线为空且 `drivers_autoprobe=1`，每次启动只允许一次尝试。随后临时关闭自动绑定，按 PHY → RC 绑定并采集已枚举设备身份，退出时卸载模块、清除 override、恢复自动绑定并把域等回 `off-0`；后台 25 秒清理期限到达会请求一次正常重启。
 

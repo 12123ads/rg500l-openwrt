@@ -23,7 +23,7 @@ boot() (
     action="ab-$slot"
     printf '%s\000' "$action" | cmp -s - /proc/device-tree/chosen/rg500l,action
     med=/proc/device-tree/chosen/rg500l,med-resident
-    if [ "$serial" -ge 39 ]; then
+    if [ "$serial" -eq 39 ]; then
         [ -f "$med" ] && [ ! -s "$med" ] || exit 1
     else
         [ ! -e "$med" ]
