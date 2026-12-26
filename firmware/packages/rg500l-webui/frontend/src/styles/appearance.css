@@ -48,7 +48,7 @@
   transition-duration: 420ms;
   transition-timing-function: ease;
 }
-:root[data-appearance-transition='fade'] :is(.auth-card, .login-info__capsule, .auth-header .popover-trigger, .auth-error) {
+:root[data-appearance-transition='fade'] :is(.auth-card, .auth-header .popover-trigger, .auth-error) {
   transition: background-color 420ms ease, border-color 420ms ease, color 420ms ease, box-shadow 420ms ease;
 }
 /* Browsers without typed custom properties transition the painted elements. */

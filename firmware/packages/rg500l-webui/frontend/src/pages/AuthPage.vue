@@ -7,7 +7,6 @@ import PasswordField from '../components/WifiPasswordField.vue'
 import AuthRiver from '../components/AuthRiver.vue'
 import AppearancePicker from '../components/AppearancePicker.vue'
 import LanguagePicker from '../components/LanguagePicker.vue'
-import LoginInfoCapsule from '../components/LoginInfoCapsule.vue'
 import AppIcon from '../components/AppIcon.vue'
 import Raw1Recovery from '../components/Raw1Recovery.vue'
 import InfoHint from '../components/InfoHint.vue'
@@ -211,7 +210,6 @@ onBeforeUnmount(() => { active=false;cancelButton();document.removeEventListener
         </section>
       </Transition>
     </main>
-    <LoginInfoCapsule v-if="!setup || phase==='login'" />
   </div>
 </template>
 

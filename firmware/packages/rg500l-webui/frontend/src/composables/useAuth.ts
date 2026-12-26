@@ -13,7 +13,6 @@ export interface AuthState {
 export type FactoryPartition='raw1'|'qraw'|'fh_data'
 export interface RecoveryState {size:number;state:'required'|'rebooting'|'blocked'}
 export interface Raw1Preview {token:string;partition?:FactoryPartition;sn_suffix?:string;mac?:string;size:number;sha256:string}
-export interface LoginInfo {sn:string;baseband:string;ipv4:string;ipv6:string}
 export interface ButtonAuthReply {waiting?:boolean;expired?:boolean;expires_in?:number;authenticated?:boolean}
 export const authState=ref<AuthState>(), authLoading=ref(true), authFailure=ref(''), sessionUser=ref('')
 export const raw1Busy=ref(false), raw1Reconnecting=ref(false), raw1ReconnectTimedOut=ref(false)
@@ -61,9 +60,6 @@ export async function changePassword(password:string,confirmation:string) {
   const result=await native('luci','setPassword',{username:session.username,password})
   if(result.result!==true) throw new Error('设备未确认修改密码')
   broadcast('change')
-}
-export async function readLoginInfo(_signal?:AbortSignal):Promise<LoginInfo> {
-  throw new RpcError(401,'设备详细信息需要登录')
 }
 export async function buttonAuth(_action:'start'|'poll'|'cancel',_challenge:string,_acceptCurrent?:()=>boolean):Promise<ButtonAuthReply> { return unavailable('按键登录') }
 export async function activateDevice(_code:string):Promise<void> {return unavailable('Air6 激活')}

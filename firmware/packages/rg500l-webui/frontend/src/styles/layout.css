@@ -84,16 +84,8 @@
 .workspace-shell .upnp-page .settings-list { padding-inline:0; }
 .auth-page .auth-header { max-width:var(--shell-width); padding-inline:var(--gutter); }
 .auth-page .auth-card { border-radius:var(--card-radius); padding:var(--card-inset); }
-.auth-page .login-info { padding-inline:var(--gutter); }
-.auth-page .login-info__capsule { width:100%; max-width:80rem; gap:2rem; padding:var(--card-inset); border-radius:var(--card-radius); }
-.auth-page .login-info__group { grid-template-columns:minmax(0,max-content) minmax(0,1fr); align-items:center; }
-.auth-page .login-info__group dd { text-align:center; font-size:var(--font-sm); }
-@media(max-width:60rem) { .auth-page .login-info__capsule { grid-template-columns:minmax(0,1fr); } }
 @media(max-width:42rem) {
   .auth-page .auth-card { padding:var(--card-inset); }
-  .auth-page .login-info__capsule { gap:1rem; padding:1rem; }
-  .auth-page .login-info__group { grid-template-columns:minmax(0,1fr); text-align:center; }
-  .auth-page .login-info__group dt:not(:first-child) { margin-top:.625rem; }
 }
 
 /* Reflow follows available content width, including enlarged text. */
