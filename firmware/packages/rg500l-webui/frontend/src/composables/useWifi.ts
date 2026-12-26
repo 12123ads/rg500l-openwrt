@@ -2,20 +2,23 @@ import type { WifiAccess } from './wifiAccess'
 import { useDeviceCapabilities } from './useDeviceCapabilities'
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { clearAllWifiDrafts } from './wifiDrafts'
+import type { ApView } from '../data/apWifi'
 import { navigation as baseNavigation } from '../navigation'
 export type WifiMode = 'independent' | 'unified' | 'mlo'
 export interface WifiOperation { id?: string; status: string; message?: string }
 export interface WifiIndex {
+  ap?: ApView
   hostapd?: Record<string, string>; available: boolean; bands: { id: string; label: string; interfaces: string[]; primary?: string; configurable: boolean }[]
   members?: string[]; mlo_eligible?: string[]; mode: WifiMode; unified_supported: boolean; mlo_supported: boolean; conflict: boolean
   country: string; country_consistent: boolean; revision: string; operation: WifiOperation
 }
 export interface WifiAccessTarget { interface: string; ssid: string; access?: WifiAccess }
 export interface WifiConfig extends WifiAccessTarget {
+  observed?: boolean
   compatibility?: boolean; restore_encryption?: 'sae' | 'sae-mixed'
-  band: string; enabled: boolean; ap_enabled: boolean; broadcast: boolean
-  encryption: string; has_password: boolean; password?: string; txpower: number; isolation: boolean; channel: string; country: string
-  channels: { channel: number; frequency: number; dfs: boolean }[]
+  band: string; enabled: boolean; ap_enabled: boolean; broadcast: boolean | null
+  encryption: string; has_password: boolean; password?: string; txpower: number | null; isolation: boolean | null; channel: string; country: string
+  channels: { channel: number; frequency: number; dfs?: boolean }[]
 }
 export interface WifiDetails { index: WifiIndex; configs: WifiConfig[]; additional?: WifiAccessTarget[]; countries: { id: string; label: string }[] }
 const index = ref<WifiIndex | null>(null), indexError = ref(''), busy = ref(false)
@@ -50,15 +53,18 @@ function accept(next: WifiIndex) {
   if (busy.value) busyPoll = setTimeout(() => { void refreshWifi(true) }, 1500)
 }
 export function refreshWifi(force = false): Promise<void> {
-  if (deviceCapabilities.snapshot.value?.capabilities.wired_only) {indexError.value='此设备没有本地无线 AP';return Promise.resolve()}
   if (indexRequest) return indexRequest
   if (!force && index.value && Date.now() - indexTime < 30000) return Promise.resolve()
   const started = generation
-  indexRequest = wifiRpc<WifiIndex>('wifi.index').then(next => { if (started === generation) accept(next) }).catch(error => { if (started === generation) indexError.value = String(error.message || error) }).finally(() => { if (started === generation) indexRequest = undefined })
+  indexRequest = wifiRpc<WifiIndex>('wifi.index').then(next => { if (started === generation) accept(next) }).catch(error => {
+    if (started !== generation) return
+    if (index.value?.ap) { index.value = null; cache.clear() }
+    indexError.value = String(error.message || error)
+  }).finally(() => { if (started === generation) indexRequest = undefined })
   return indexRequest
 }
 export function installWifi() {
-  if (import.meta.env.MODE === 'wired' || installed) return; installed = true
+  if (installed) return; installed = true
   void refreshWifi()
   const refresh = () => { if (!document.hidden) void refreshWifi() }
   document.addEventListener('visibilitychange', refresh)
@@ -88,7 +94,10 @@ export async function wifiDetails(scope: string, force = false): Promise<WifiDet
           }
         }
       }
-      if (started === generation) { accept(value.index); cache.set(scope, { value, time: Date.now() }) }
+      if (started === generation) {
+          if (!value.index.ap || !index.value) accept(value.index)
+          cache.set(scope, { value, time: Date.now() })
+        }
       return value
     }).finally(() => { if (started === generation) pending.delete(scope) })
     pending.set(scope, request)
@@ -115,7 +124,11 @@ const deviceCapabilities = useDeviceCapabilities()
 export const wifiNavigation = computed(() => baseNavigation.flatMap(item => {
   if (item.id === 'system') return [{ ...item, children: item.children?.filter(id => id === 'auxiliary' ? !!deviceCapabilities.auxiliary.value : id === 'usb' ? !!deviceCapabilities.usb.value : true) }]
   if (item.id !== 'wifi') return [item]
-  if (import.meta.env.MODE === 'wired' || !index.value?.available) return [item]
+  if (index.value?.ap) {
+    if (!index.value.available) return [item]
+    return [{ ...item, page: undefined, children: index.value.bands.map(b => 'wifi-' + b.id) }]
+  }
+  if (import.meta.env.MODE === 'wired' || !index.value?.available) return []
   if (index.value.mode === 'unified') return [item]
   if (index.value.mode === 'mlo') return [{ ...item, page: undefined, children: ['wifi-mode', ...index.value.bands.filter(b => !b.primary || !index.value?.members?.includes(b.primary)).map(b => 'wifi-' + b.id)] }]
   return [{ ...item, page: undefined, children: [...index.value.bands.map(b => 'wifi-' + b.id), 'wifi-mode'] }]

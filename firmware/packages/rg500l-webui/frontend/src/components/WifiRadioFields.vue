@@ -8,6 +8,10 @@ import type { WifiConfig } from '../composables/useWifi'
 const props = defineProps<{ config: WifiConfig; disabled: boolean; powerOnly?: boolean }>()
 const power = computed({ get: () => String(props.config.txpower), set: value => { props.config.txpower = Number(value) } })
 const powers = computed(() => {
+  if (props.config.observed) {
+    const dbm = props.config.txpower
+    return dbm == null ? [] : [{ id: String(dbm), label: dbm + ' dBm' }]
+  }
   const options = [{ id: '25', label: '低（25%）' }, { id: '50', label: '中（50%）' }, { id: '75', label: '高（75%）' }, { id: '100', label: '最大（100%）' }]
   if (!options.some(v => v.id === power.value)) options.unshift({ id: power.value, label: t('当前（{value}%）', { value: power.value }) })
   return options

@@ -82,6 +82,8 @@ r7 的实机验收覆盖签包内容与 HTTPS 首页。网页终端保留原页�
 
 ## 外接 AP 的 Wi-Fi 页面
 
-RG500L 的 `/#/wifi` 使用当前 LuCI 会话调用只读的 `luci.apstatus.get_status`。页面每 15 秒刷新，超过 45 秒的上报显示为上次记录。设备关联来自 AP 的 iwinfo，主路由的 `luci-rpc.getHostHints` 仅补充名称和地址。AP 使用原有 `ap-status-export` 和 `ap-status-send` 推送 schema 1 的 JSON。
+RG500L 的 `/api/wifi` 适配器将已认证的 `luci.apstatus.get_status` 快照映射为原版 `wifi.index` 和 `wifi.get`。主导航按实际可见频段进入原 `WifiPage.vue`。同频多接口沿用原选择器，SSID、广播、加密、隔离、信道和发射功率绑定原表单节点。外接 AP 的功率显示实测 dBm。客户端按接口归属，名称和地址由 `luci-rpc.getHostHints` 补全，在原运行状态文字内显示。页面按原轮询读取快照，上报超过 45 秒标记过期。外接字段只读，刷新和接口选择可用。适配器拒绝写入和读取无线密钥。
+
+`ap/ap-status-export` 是运行在 AP 上的只读采集器，仍通过原 `ap-status-send` 推送 schema 1。采集器按实际无线接口对应的 UCI 节读取允许展示的配置字段，将功率和信道从 iwinfo 取回。接收器按字段筛选，旧采集器缺少的设置在页面显示为空值。
 
 部署时在 `/etc/config/rg_ap_status` 的 `ap.address` 设置 AP 实际上报源地址。在主路由 Dropbear 的 authorized_keys 中为该 AP **专用公钥**单独配置 `restrict,command="/usr/libexec/ap-status-receive"`。AP 向主路由发送的 SSH 命令为 `ap-status-push`，并使用其 known_hosts 中核对过的主路由主机公钥。接收端校验来源、命令、64 KiB 大小上限和字段格式，原子替换 `/tmp/rg500l/ap-status/status.json`。重启后等待下一次上报。

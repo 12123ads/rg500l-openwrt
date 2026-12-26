@@ -17,6 +17,36 @@ const report = json(payload);
 if (report?.schema !== 1 || type(report.radios) !== 'array' || length(report.radios) > 8)
 	die('AP schema rejected\n');
 
+// Both generations use schema 1. Older reports contain no configuration fields.
+function observed(s) {
+	if (s == null) return null;
+	if (type(s) != 'object') die('Invalid AP settings\n');
+	let result = {};
+	for (let name in ['broadcast', 'isolation']) {
+		if (s[name] != null && type(s[name]) != 'bool') die('Invalid AP switch\n');
+		result[name] = s[name];
+	}
+	if (s.power_dbm != null && (type(s.power_dbm) != 'int' || s.power_dbm < -128 || s.power_dbm > 127))
+		die('Invalid AP power\n');
+	if (s.encryption != null && (type(s.encryption) != 'string' || !match(s.encryption, /^[a-zA-Z0-9+_-]{1,64}$/)))
+		die('Invalid AP encryption mode\n');
+	if (s.country != null && (type(s.country) != 'string' || !match(s.country, /^[A-Z0-9]{2}$/)))
+		die('Invalid AP country\n');
+	result.power_dbm = s.power_dbm;
+	result.encryption = s.encryption;
+	result.country = s.country;
+	if (s.filter != null) {
+		const f = s.filter;
+		if (index(['disable', 'allow', 'deny'], f.policy) < 0 || type(f.macs) != 'array' || length(f.macs) > 64)
+			die('Invalid AP access policy\n');
+		for (let mac in f.macs)
+			if (type(mac) != 'string' || !match(mac, /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/))
+				die('Invalid AP access address\n');
+		result.filter = { policy: f.policy, macs: map(f.macs, mac => uc(mac)) };
+	}
+	return result;
+}
+
 let radios = [];
 for (let radio in report.radios) {
 	if (type(radio?.device) !== 'string' || !length(radio.device) || length(radio.device) > 32 ||
@@ -38,7 +68,7 @@ for (let radio in report.radios) {
 		}
 		push(stations, row);
 	}
-	push(radios, { device: radio.device, ssid: radio.ssid, channel: radio.channel, frequency: radio.frequency, stations });
+	push(radios, { device: radio.device, ssid: radio.ssid, channel: radio.channel, frequency: radio.frequency, settings: observed(radio.settings), stations });
 }
 
 for (let path in ['/tmp/rg500l', directory]) {

@@ -7,10 +7,13 @@ import { cellularApi } from './cellular'
 import { limits } from './limits'
 import { smsApi } from './sms'
 import { history } from './history'
+import { apWifiApi } from './apWifi'
+import { boardId } from './telemetry'
 
 export interface Adapter {request(url:URL,request:Request):Promise<Response>;close():void}
 export function makeAdapter(user:string):Adapter {
   const device=deviceApi(),traffic=quotaApi(),services=serviceApi(user),cell=cellularApi(),sms=smsApi()
+  const apWifi=apWifiApi()
   const lifetime=new AbortController()
   let moduleInfo:Fields|undefined,imeiInfo:Fields|undefined,snInfo:Fields|undefined
   async function about(signal:AbortSignal){
@@ -64,6 +67,7 @@ export function makeAdapter(user:string):Adapter {
         if(m==='toolbox.list')return {schema_version:1,plugins:[],rejected:0,luci:Number(location.port)||(location.protocol==='https:'?443:80)}
         return unavailable('39Wrt 工具箱插件服务')
       case 'wifi':
+        if ((await device.identity()).board_name === boardId) return apWifi(m, p.scope, signal)
         if(m==='wifi.index'){
           const devices=await native('iwinfo','devices')
           if(Array.isArray(devices.devices) && !devices.devices.length)throw new Error('本机没有本地无线 AP')

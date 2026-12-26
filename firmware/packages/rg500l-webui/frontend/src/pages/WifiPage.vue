@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { t, errorText } from '../i18n'
+import { t, errorText, formatDate } from '../i18n'
+import { apStatusText } from '../data/apWifi'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { refreshWifi, saveWifi, useWifi, wifiDetails, type WifiAccessTarget, type WifiConfig, type WifiDetails, type WifiMode } from '../composables/useWifi'
@@ -21,7 +22,9 @@ const details = ref<WifiDetails>(), loading = ref(true), error = ref(''), select
 const mode = ref<WifiMode>('independent'), members = ref<string[]>([]), baseline = ref('')
 const band = computed(() => index.value?.bands.find(b => route.name === 'wifi-' + b.id))
 const radioStates = computed(() => (band.value?.interfaces || Object.keys(index.value?.hostapd || {})).map(name => index.value?.hostapd?.[name]))
-const radioStatus = computed(() => radioStates.value.includes('DFS') ? '雷达检测中（DFS）' : radioStates.value.some(s => s === 'ACS' || s === 'HT_SCAN') ? '自动选频中' : '')
+const radioStatus = computed(() => index.value?.ap
+  ? apStatusText(index.value.ap, selectedInterface.value, t, ms => formatDate(ms, { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+  : radioStates.value.includes('DFS') ? '雷达检测中（DFS）' : radioStates.value.some(s => s === 'ACS' || s === 'HT_SCAN') ? '自动选频中' : '')
 let radioTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => { radioTimer = setInterval(() => { if (!document.hidden) void refreshWifi(true) }, 5000) })
 onBeforeUnmount(() => clearInterval(radioTimer))
@@ -57,7 +60,8 @@ const combinations = computed(() => {
 })
 const combination = computed({get: () => members.value.join(','), set: value => { members.value = value.split(',') }})
 const disabled = computed(() => busy.value || loading.value)
-const dirty = computed(() => details.value && baseline.value !== signature())
+const settingsLocked = computed(() => disabled.value || !!index.value?.ap)
+const dirty = computed(() => !index.value?.ap && details.value && baseline.value !== signature())
 const modes = computed(() => {
   const options = [{ id: 'independent', label: '独立配置' }]
   if (index.value?.unified_supported && (!compatibleRadio.value || index.value.mode === 'unified')) {
@@ -154,6 +158,10 @@ async function load(force = false) {
     if (force) clearWifiDraft(pageKey)
     await refreshWifi(force)
     if (!index.value?.available) return
+    if (index.value.ap) {
+      if (!band.value) { await router.replace({ name: 'wifi-' + index.value.bands[0].id }); return }
+      if (!band.value.interfaces.includes(selectedInterface.value)) selectedInterface.value = band.value.interfaces[0]
+    }
     if (band.value && (index.value.mode === 'unified' || index.value.mode === 'mlo' && index.value.members?.includes(band.value.primary || ''))) { baseline.value = signature(); await router.replace('/wifi'); return }
     if (String(route.name).startsWith('wifi-') && route.name !== 'wifi-mode' && !band.value) throw new Error('此设备没有该频段')
     const draft = !force && readWifiDraft(pageKey)
@@ -172,8 +180,8 @@ async function load(force = false) {
   } catch (e) { error.value = (e as Error).message } finally { loading.value = false }
 }
 watch(mode, value => {
-  if (!current.value || value === 'independent' || !modePage.value) return
-  if (![25, 50, 75, 100].includes(current.value.txpower)) current.value.txpower = 100
+  if (index.value?.ap || !current.value || value === 'independent' || !modePage.value) return
+  if (current.value.txpower == null || ![25, 50, 75, 100].includes(current.value.txpower)) current.value.txpower = 100
   if (!encryptions.value.includes(current.value.encryption)) current.value.encryption = current.value.has_password ? 'sae' : 'owe'
 })
 async function apply() {
@@ -211,6 +219,9 @@ onBeforeRouteLeave(() => {
     saveWifiDraft(pageKey, { details: details.value, mode: mode.value, members: members.value, selectedInterface: selectedInterface.value, accessInterface: accessInterface.value, baseline: baseline.value })
   } else clearWifiDraft(pageKey)
 })
+watch(() => index.value?.revision, () => {
+  if (active && index.value?.ap && !loading.value) void load()
+})
 onMounted(() => { void load() })
 </script>
 <template>
@@ -222,27 +233,27 @@ onMounted(() => { void load() })
     <div v-else-if="!index?.available" class="wifi-empty">{{ t('未检测到 Wi-Fi 接口') }}</div>
     <template v-else-if="details">
       <SettingsGroup v-if="modePage">
-        <SettingsRow :label="t('工作模式')"><template #default="{ labelId }"><AppSelect v-model="mode" :options="modes" :labelledby="labelId" :disabled="disabled || index.conflict || accessChanged || !!secondary" /></template></SettingsRow>
-        <SettingsRow v-if="mode === 'mlo'" :label="t('MLO 频段组合')"><template #default="{ labelId }"><AppSelect v-model="combination" :options="combinations" :labelledby="labelId" :disabled="disabled || accessChanged || !!secondary" /></template></SettingsRow>
+        <SettingsRow :label="t('工作模式')"><template #default="{ labelId }"><AppSelect v-model="mode" :options="modes" :labelledby="labelId" :disabled="settingsLocked || index.conflict || accessChanged || !!secondary" /></template></SettingsRow>
+        <SettingsRow v-if="mode === 'mlo'" :label="t('MLO 频段组合')"><template #default="{ labelId }"><AppSelect v-model="combination" :options="combinations" :labelledby="labelId" :disabled="settingsLocked || accessChanged || !!secondary" /></template></SettingsRow>
       </SettingsGroup>
       <p v-if="modePage && compatibleRadio" class="wifi-runtime-status">{{ t('如需将 2.4 GHz 加入多频合一或 MLO，请先关闭兼容网络。') }}</p>
       <SettingsGroup v-if="!modePage && band && band.interfaces.length > 1">
         <SettingsRow :label="t('AP 接口')"><template #default="{ labelId }"><AppSelect :model-value="selectedInterface" :options="band.interfaces.map(id => ({ id, label: id }))" :labelledby="labelId" :disabled="disabled" @update:model-value="changeInterface" /></template></SettingsRow>
       </SettingsGroup>
       <Transition name="wifi-reveal"><div v-if="current && (!modePage || mode !== 'independent')" class="wifi-reveal"><div class="wifi-reveal__inner wifi-settings-grid">
-        <SettingsGroup :title="modePage ? t('统一网络') : t('网络配置')"><WifiNetworkFields :config="current" :ssid-state="ssidState" :revision="details.index.revision" :linked="modePage" :encryptions="encryptions"
-          :invalid-key="invalidCompatibilityKey" @compatibility="toggleCompatibility" :disabled="disabled || index.conflict && modePage || !!secondary" /></SettingsGroup>
+        <SettingsGroup :title="modePage ? t('统一网络') : t('网络配置')"><WifiNetworkFields :key="current.observed ? details.index.revision + current.interface : undefined" :config="current" :ssid-state="ssidState" :revision="details.index.revision" :linked="modePage" :encryptions="encryptions"
+          :invalid-key="invalidCompatibilityKey" @compatibility="toggleCompatibility" :disabled="settingsLocked || index.conflict && modePage || !!secondary" /></SettingsGroup>
         <SettingsGroup v-for="cfg in (modePage ? [current] : details.configs)" :key="cfg.interface" :title="t('射频设置')">
-          <WifiRadioFields :config="cfg" :power-only="modePage" :disabled="disabled || !!secondary" />
+          <WifiRadioFields :config="cfg" :power-only="modePage" :disabled="settingsLocked || !!secondary" />
         </SettingsGroup>
-        <WifiAccessCard v-if="access" :key="accessSource?.interface" :access="access" :disabled="disabled || index.conflict && modePage" :warning="mergeWarning">
+        <WifiAccessCard v-if="access" :key="accessSource?.interface" :access="access" :disabled="settingsLocked || index.conflict && modePage" :warning="mergeWarning">
           <SettingsRow v-if="extra.length" :label="t('管控网络')"><template #default="{ labelId }">
             <AppSelect v-model="accessInterface" :options="accessOptions" :labelledby="labelId" :disabled="disabled || !!dirty" />
           </template></SettingsRow>
         </WifiAccessCard>
       </div></div></Transition>
       <p v-if="incompatibleSecurity" class="auxiliary-error" role="alert">{{ t('兼容网络不支持当前加密方式。请重新选择加密方式，或关闭兼容网络。') }}</p>
-      <div class="wifi-actions"><AppButton :disabled="disabled || !dirty || invalidAccess || !onlyAccess && invalidNetwork || index.conflict && modePage" @click="requestApply">{{ t('应用设置') }}</AppButton></div>
+      <div class="wifi-actions"><AppButton :disabled="settingsLocked || !dirty || invalidAccess || !onlyAccess && invalidNetwork || index.conflict && modePage" @click="requestApply">{{ t('应用设置') }}</AppButton></div>
       <AppModal v-if="confirmAccess" :title="t('确认接入规则')" @close="confirmAccess = false">
         <p>{{ accessWarning }}</p>
         <template #footer>

@@ -10,8 +10,8 @@ import { readWifiPassword, type WifiConfig } from '../composables/useWifi'
 const props = defineProps<{ config: WifiConfig; ssidState: { valid: boolean; hint: string }; revision: string; encryptions: string[]; disabled: boolean; linked?: boolean; invalidKey?: boolean }>()
 const emit = defineEmits<{ compatibility: [enabled: boolean] }>()
 const labels: Record<string, string> = { none: 'Open', owe: 'OWE', psk2: 'WPA2-PSK', 'psk-mixed': 'WPA/WPA2-PSK', sae: 'WPA3-PSK', 'sae-mixed': 'WPA2/WPA3-PSK' }
-const options = computed(() => props.encryptions.map(id => ({ id, label: labels[id] || id })))
-const needsPassword = computed(() => !['none', 'owe'].includes(props.config.encryption))
+const options = computed(() => (props.config.observed ? [props.config.encryption].filter(Boolean) : props.encryptions).map(id => ({ id, label: labels[id] || id })))
+const needsPassword = computed(() => !!props.config.encryption && !['none', 'owe'].includes(props.config.encryption))
 </script>
 <template>
   <SettingsRow :label="t('SSID 名称')">
@@ -39,7 +39,7 @@ const needsPassword = computed(() => !['none', 'owe'].includes(props.config.encr
     <SettingsRow :label="t('Wi-Fi 密码')"><template #default="{ labelId }">
       <div class="wifi-key">
         <WifiPasswordField :invalid="invalidKey" :describedby="invalidKey ? labelId + '-key' : undefined" :key="config.interface + ':' + config.encryption" v-model="config.password" :labelledby="labelId"
-          :placeholder="config.has_password ? t('已设置') : t('8–63 字节')" :disabled="disabled" :context="config"
+          :placeholder="config.observed ? '—' : config.has_password ? t('已设置') : t('8–63 字节')" :disabled="disabled" :context="config"
           :saved-password="config.has_password ? () => readWifiPassword(config.interface, revision) : undefined" />
         <span v-if="invalidKey" :id="labelId + '-key'" class="wifi-key__hint is-invalid" role="status">{{ t('密码需为 8–63 字节；WPA2 也支持 64 位十六进制密钥') }}</span>
       </div>

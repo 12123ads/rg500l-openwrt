@@ -1,0 +1,61 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+
+const bus = connect();
+const wifi = cursor();
+const devices = bus.call('iwinfo', 'devices');
+if (type(devices?.devices) != 'array')
+	die('Wireless device enumeration failed\n');
+
+const sections = {};
+for (let phy, radio in bus.call('network.wireless', 'status') || {})
+	for (let iface in radio.interfaces || [])
+		if (iface.ifname && iface.section)
+			sections[iface.ifname] = iface.section;
+
+function flag(section, option) {
+	const v = wifi.get('wireless', section, option);
+	if (v == null || v == '0' || v == 'off' || v == 'false') return false;
+	if (v == '1' || v == 'on' || v == 'true') return true;
+	return null;
+}
+
+function settings(info, section) {
+	const result = { power_dbm: info.txpower, country: info.country };
+	if (!section || wifi.get('wireless', section) != 'wifi-iface') return result;
+	const hidden = flag(section, 'hidden');
+	result.broadcast = hidden == null ? null : !hidden;
+	result.isolation = flag(section, 'isolate');
+	result.encryption = wifi.get('wireless', section, 'encryption') ?? (info.encryption?.enabled == false ? 'none' : null);
+	const policy = wifi.get('wireless', section, 'macfilter') || 'disable';
+	if (policy == 'disable' || policy == 'allow' || policy == 'deny') {
+		let macs = policy == 'disable' ? [] : (wifi.get('wireless', section, 'maclist') || []);
+		if (type(macs) == 'string') macs = split(trim(macs), /\s+/);
+		if (type(macs) == 'array' && length(macs) <= 64 &&
+		    !wifi.get('wireless', section, 'accept_mac_file') && !wifi.get('wireless', section, 'deny_mac_file'))
+			result.filter = { policy, macs };
+	}
+	return result;
+}
+
+let radios = [];
+for (let device in devices.devices) {
+	const info = bus.call('iwinfo', 'info', { device });
+	if (!info) die('Wireless status query failed\n');
+	if (info.mode != 'Master' && info.mode != 'AP') continue;
+	const association = bus.call('iwinfo', 'assoclist', { device });
+	if (type(association?.results) != 'array') die('Wireless associations unavailable\n');
+	push(radios, {
+		device, ssid: info.ssid, channel: info.channel, frequency: info.frequency, mode: info.htmode,
+		settings: settings(info, sections[device]),
+		stations: map(association.results, station => ({
+			mac: uc(station.mac), signal: station.signal, noise: station.noise,
+			connected_seconds: station.connected_time, rx_kbps: station.rx?.rate, tx_kbps: station.tx?.rate
+		}))
+	});
+}
+
+printf('%J\n', { schema: 1, radios });

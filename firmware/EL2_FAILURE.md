@@ -4,6 +4,8 @@
 
 ## 当前状态
 
+**2026-12-26 20:43（北京时间），B41 活动槽的独立首页已升级至 1.0-r23，外接 AP 的数据接入原版 Wi-Fi 页。** 启动 ID 仍为 `4c0a87bf-2049-4245-a946-f1eedabdcaac`。在 1280 和 390 像素宽度的浏览器中通过原导航打开 2.4 / 5 GHz 频段页，使用原网络配置、射频设置及接入控制组件，真实 SSID、广播、隔离、加密方式、信道与功率分别匹配 AP 上报。本次页面样本为信道 7 / 36、发射功率 27 / 23 dBm；原运行状态行按当前接口显示关联终端。刷新和频段切换通过，配置控件只读。旧推送格式仍可读取，缺失字段留空。AP 侧更新了只读采集脚本，前后无线配置文件摘要一致。原始记录见 `log/original-wifi-H490LoIv/` 的 `completion.json`、`template-parity.json`、`receiver-test.log` 和 `browser-result.json`。
+
 **2026-12-26 18:38（北京时间），RG500L-EU 已运行 direct/PPE 41。** 当前为 B 槽、根 MTD42、启动 ID `2af5213e-564d-4816-88aa-7b4b7d938c41`、批次 `9fa97df9d51521871c9abb03fdcc596e`。S99 已完成向 A 槽同步，B41 为 `confirmed / complete / verified`，控制记录 `0e0001000f000100`。A41 的独立启动仍待验收。本轮独立验包和实机证据存于 `log/native-upgrade41-VYZPzkRk/`，完整验收摘要见其中的 `completion.json`。
 
 | 本次标准 sysupgrade | 新启动与根分区 | 本机 S99 完成后的控制记录 |

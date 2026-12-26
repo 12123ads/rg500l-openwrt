@@ -14,12 +14,12 @@ const views = {
   traffic: () => import('./pages/TrafficPage.vue'),
   messages: () => import('./pages/MessagesPage.vue'),
   calls: () => import('./pages/CallsPage.vue'),
-  wifi: () => import('./pages/WifiHome.vue'),
+  wifi: () => import('./pages/WifiPage.vue'),
+  'wifi-2g': () => import('./pages/WifiPage.vue'),
+  'wifi-5g': () => import('./pages/WifiPage.vue'),
+  'wifi-6g': () => import('./pages/WifiPage.vue'),
+  'wifi-mode': () => import('./pages/WifiPage.vue'),
   ...(!wiredOnly && {
-    'wifi-2g': () => import('./pages/WifiPage.vue'),
-    'wifi-5g': () => import('./pages/WifiPage.vue'),
-    'wifi-6g': () => import('./pages/WifiPage.vue'),
-    'wifi-mode': () => import('./pages/WifiPage.vue'),
     auxiliary: () => import('./pages/AuxiliaryButtonPage.vue'),
   }),
 
